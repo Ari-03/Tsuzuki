@@ -1,0 +1,125 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { Workspace } from "../core/store.ts";
+import type { GlossaryEntry } from "../core/types.ts";
+import { EngineError } from "../engines/engine.ts";
+import type { FakeReply } from "../engines/fake.ts";
+import { NOTES_SCHEMA, prepassStep } from "./index.ts";
+import { fakeProvider, oneToOneBook, runStep, tempWorkspace } from "./test-books.ts";
+
+const wangMing: GlossaryEntry = {
+	source: "王明",
+	rendering: "Wang Ming",
+	type: "character",
+	gender: "male",
+	aliases: [],
+	status: "locked",
+	origin: "human",
+	acceptedRenderings: [],
+	reading: null,
+	allowShort: false,
+	chapterCount: 8,
+	firstSeen: 1,
+	note: null,
+};
+
+const notesReply = JSON.stringify({
+	summary: " Wang Ming trains with his master. ",
+	terms: [
+		{ source: "王明", rendering: "Wang M.", type: "character", gender: "male", aliases: [] },
+		{ source: "师父", rendering: "Master", type: "title", gender: "male", aliases: [] },
+	],
+	contentFlags: { sexualContent: "none", minorsInSexualContent: false },
+});
+
+let workspace: Workspace;
+let cleanup: () => void;
+beforeEach(() => {
+	({ workspace, cleanup } = tempWorkspace("zh"));
+	// 10 translated chapters, 4 untranslated; holdout starts at raw 9.
+	oneToOneBook(workspace, 10, 4);
+	workspace.saveLearned({ glossary: { version: 1, sourceLang: "zh", entries: [wangMing] } });
+	workspace.store.setMeta("holdout_raw_from", "9");
+});
+afterEach(() => cleanup());
+
+describe("prepassStep", () => {
+	test("notes every chapter in range, skips noted ones and adds new terms as provisional", async () => {
+		workspace.store.saveNotes({
+			rawIndex: 6,
+			summary: "already done",
+			terms: [],
+			contentFlags: { sexualContent: "none", minorsInSexualContent: false },
+			model: "claude-haiku-5-5",
+		});
+		const { fake, engines } = fakeProvider({ respond: () => ({ kind: "ok", text: notesReply }) });
+		const step = prepassStep(workspace, engines, workspace.store.startRun("prepass"), null);
+
+		// Default range: 9 - 5 summaries = 4, through the last raw chapter (14); 6 is already noted.
+		expect(step.jobs.map((j) => j.id)).toEqual(
+			[4, 5, 7, 8, 9, 10, 11, 12, 13, 14].map((n) => `raw:${n}`),
+		);
+		expect(step.primeFirst).toBe(true);
+		await runStep(step);
+
+		expect(fake.calls).toHaveLength(10);
+		const [firstCall] = fake.calls;
+		for (const call of fake.calls) {
+			expect(call.purpose).toBe("prepass");
+			expect(call.json).toBe(NOTES_SCHEMA);
+			expect(call.prefix).toContain("王明 → Wang Ming (character, male)");
+			expect(call.prefix).toBe(firstCall?.prefix ?? "");
+		}
+		expect(fake.calls[0]?.body).toContain(workspace.store.getChapter("raw", 4)?.text ?? "-");
+
+		const notes = workspace.store.listNotes();
+		expect(notes.map((n) => n.rawIndex)).toEqual([4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+		expect(notes.find((n) => n.rawIndex === 6)?.summary).toBe("already done");
+		expect(notes.find((n) => n.rawIndex === 4)).toMatchObject({
+			summary: "Wang Ming trains with his master.",
+			model: "claude-haiku-5-5",
+		});
+		const [spend] = workspace.store.spendByPurpose();
+		expect(spend).toMatchObject({ purpose: "prepass", calls: 10 });
+
+		const entries = workspace.loadLearned()?.glossary.entries ?? [];
+		expect(entries.find((e) => e.source === "王明")).toEqual(wangMing);
+		expect(entries.find((e) => e.source === "师父")).toMatchObject({
+			rendering: "Master",
+			status: "provisional",
+			origin: "prepass",
+			chapterCount: 10,
+			firstSeen: 4,
+		});
+	});
+
+	test("an explicit range limits the jobs", () => {
+		const { engines } = fakeProvider();
+		const step = prepassStep(workspace, engines, 1, { from: 12, to: 13 });
+		expect(step.jobs.map((j) => j.id)).toEqual(["raw:12", "raw:13"]);
+	});
+
+	test("a worker propagates credit-exhausted and saves nothing", async () => {
+		const { engines } = fakeProvider({
+			respond: (): FakeReply => ({
+				kind: "error",
+				error: new EngineError("credit-exhausted", "Your credit balance is too low", {
+					engine: "claude-api",
+				}),
+			}),
+		});
+		const step = prepassStep(workspace, engines, workspace.store.startRun("prepass"), null);
+		const [job] = step.jobs;
+		if (!job) throw new Error("no jobs");
+		await expect(step.worker(job, new AbortController().signal)).rejects.toMatchObject({
+			kind: "credit-exhausted",
+		});
+		expect(workspace.store.listNotes()).toEqual([]);
+		expect(workspace.store.totalSpendUsd()).toBe(0);
+	});
+
+	test("building with an unavailable engine throws the reason", () => {
+		const engines = () =>
+			({ kind: "unavailable", id: "openai-api", reason: "OPENAI_API_KEY is not set" }) as const;
+		expect(() => prepassStep(workspace, engines, 1, null)).toThrow(/OPENAI_API_KEY is not set/);
+	});
+});

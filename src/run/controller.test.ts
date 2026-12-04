@@ -1,0 +1,347 @@
+import { expect, test } from "bun:test";
+import type { Job, JobResult, RunController, RunOptions, RunSnapshot } from "../core/run.ts";
+import { EngineError, type EngineErrorKind } from "../engines/engine.ts";
+import { createRunController, type RunClock } from "./controller.ts";
+
+type Gate = {
+	job: Job;
+	signal: AbortSignal;
+	resolve: (result: JobResult) => void;
+	reject: (error: unknown) => void;
+};
+
+const jobs = (n: number, estimateUsd = 0.01): Job[] =>
+	Array.from({ length: n }, (_, i) => ({ id: `job:${i + 1}`, label: `job ${i + 1}`, estimateUsd }));
+
+const options = (
+	overrides: Partial<RunOptions<Job>> & Pick<RunOptions<Job>, "jobs" | "worker">,
+) => ({
+	concurrency: 2,
+	budgetUsd: null,
+	spentBeforeUsd: 0,
+	primeFirst: false,
+	maxAttempts: 2,
+	...overrides,
+});
+
+const engineError = (kind: EngineErrorKind, retryAfterMs?: number) =>
+	new EngineError(kind, `${kind} happened`, {
+		engine: "claude-api",
+		...(retryAfterMs !== undefined && { retryAfterMs }),
+	});
+
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+// Flushes until the controller's snapshot satisfies `done`, failing after many rounds.
+async function until(controller: RunController, done: (s: RunSnapshot) => boolean) {
+	for (let i = 0; i < 200; i++) {
+		if (done(controller.snapshot())) return;
+		await flush();
+	}
+	throw new Error(`condition not reached: ${JSON.stringify(controller.snapshot().state)}`);
+}
+
+// A worker whose jobs stay open until the test settles them.
+function gatedWorker() {
+	const gates: Gate[] = [];
+	const open = () => gates.filter((g) => !settledGates.has(g));
+	const settledGates = new Set<Gate>();
+	const worker = (job: Job, signal: AbortSignal) =>
+		new Promise<JobResult>((resolve, reject) => {
+			const gate: Gate = {
+				job,
+				signal,
+				resolve: (r) => {
+					settledGates.add(gate);
+					resolve(r);
+				},
+				reject: (e) => {
+					settledGates.add(gate);
+					reject(e);
+				},
+			};
+			signal.addEventListener("abort", () => gate.reject(engineError("aborted")), { once: true });
+			gates.push(gate);
+		});
+	return { gates, open, worker };
+}
+
+// Asserts on every snapshot that each job is counted exactly once.
+function watch(controller: RunController) {
+	const seen: RunSnapshot[] = [];
+	controller.subscribe((s) => {
+		seen.push(s);
+		const sum =
+			s.pending + s.inFlight + s.done + s.flagged + s.refused + s.blocked + s.failed + s.aborted;
+		expect(sum).toBe(s.total);
+	});
+	return seen;
+}
+
+const ok = (costUsd = 0.01): JobResult => ({ costUsd, mark: "done" });
+
+test("an empty job list finishes at once", async () => {
+	const controller = createRunController(options({ jobs: [], worker: async () => ok() }));
+	const final = await controller.start();
+	expect(final.state.kind).toBe("finished");
+	expect(final.total).toBe(0);
+});
+
+test("never more than `concurrency` jobs in flight", async () => {
+	let running = 0;
+	let peak = 0;
+	const controller = createRunController(
+		options({
+			jobs: jobs(12),
+			concurrency: 3,
+			worker: async () => {
+				running += 1;
+				peak = Math.max(peak, running);
+				await Bun.sleep(1);
+				running -= 1;
+				return ok();
+			},
+		}),
+	);
+	const seen = watch(controller);
+	const final = await controller.start();
+	expect(final.state.kind).toBe("finished");
+	expect(final.done).toBe(12);
+	expect(peak).toBe(3);
+	expect(Math.max(...seen.map((s) => s.inFlight))).toBe(3);
+});
+
+test("with primeFirst the second job starts only after the first has settled", async () => {
+	const { gates, open, worker } = gatedWorker();
+	const controller = createRunController(
+		options({ jobs: jobs(5), concurrency: 3, primeFirst: true, worker }),
+	);
+	watch(controller);
+	const run = controller.start();
+	await flush();
+	expect(gates).toHaveLength(1);
+	await flush();
+	expect(gates).toHaveLength(1);
+	gates[0]?.resolve(ok());
+	await flush();
+	expect(gates).toHaveLength(4);
+	while (open().length > 0) {
+		for (const gate of open()) gate.resolve(ok());
+		await flush();
+	}
+	expect((await run).done).toBe(5);
+});
+
+test("pause drains in-flight jobs, starts nothing new, and resume finishes every job once", async () => {
+	const { gates, open, worker } = gatedWorker();
+	const controller = createRunController(options({ jobs: jobs(6), concurrency: 2, worker }));
+	watch(controller);
+	const run = controller.start();
+	await flush();
+	expect(gates).toHaveLength(2);
+
+	controller.pause();
+	expect(controller.snapshot().state.kind).toBe("draining");
+	for (const gate of open()) gate.resolve(ok());
+	await until(controller, (s) => s.state.kind === "paused");
+	expect(gates).toHaveLength(2);
+	expect(controller.snapshot().done).toBe(2);
+	await flush();
+	expect(gates).toHaveLength(2);
+
+	controller.resume();
+	while (controller.snapshot().state.kind === "running") {
+		for (const gate of open()) gate.resolve(ok());
+		await flush();
+	}
+	const final = await run;
+	expect(final.state.kind).toBe("finished");
+	expect(final.done).toBe(6);
+	const ids = gates.map((g) => g.job.id);
+	expect(new Set(ids).size).toBe(6);
+	expect(ids).toHaveLength(6);
+});
+
+test("stop aborts in-flight jobs and counts them as aborted", async () => {
+	const { gates, worker } = gatedWorker();
+	const controller = createRunController(options({ jobs: jobs(5), concurrency: 2, worker }));
+	watch(controller);
+	const run = controller.start();
+	await flush();
+	controller.stop();
+	expect(gates.every((g) => g.signal.aborted)).toBe(true);
+	const final = await run;
+	expect(final.state.kind).toBe("stopped");
+	expect(final.aborted).toBe(2);
+	expect(final.done).toBe(0);
+	expect(final.failed).toBe(0);
+	expect(final.pending).toBe(3);
+});
+
+test("the budget guard pauses before spend exceeds the budget and counts earlier spend", async () => {
+	const controller = createRunController(
+		options({
+			jobs: jobs(8, 1),
+			concurrency: 1,
+			budgetUsd: 5.5,
+			spentBeforeUsd: 1,
+			worker: async () => ok(1),
+		}),
+	);
+	watch(controller);
+	const run = controller.start();
+	await until(controller, (s) => s.state.kind === "paused");
+	const paused = controller.snapshot();
+	expect(paused.state).toEqual({
+		kind: "paused",
+		reason: { kind: "budget", spentUsd: 5, budgetUsd: 5.5 },
+	});
+	expect(paused.spentUsd).toBeLessThanOrEqual(5.5);
+	expect(paused.done).toBe(4);
+
+	controller.setBudget(100);
+	controller.resume();
+	const final = await run;
+	expect(final.state.kind).toBe("finished");
+	expect(final.done).toBe(8);
+	expect(final.spentUsd).toBe(9);
+});
+
+for (const kind of ["credit-exhausted", "spend-limit", "auth"] as const) {
+	test(`${kind} pauses the run, uses no attempt, and the job runs again after resume`, async () => {
+		const calls: string[] = [];
+		const controller = createRunController(
+			options({
+				jobs: jobs(3),
+				concurrency: 1,
+				maxAttempts: 1,
+				worker: async (job) => {
+					calls.push(job.id);
+					if (job.id === "job:2" && calls.filter((id) => id === "job:2").length === 1) {
+						throw engineError(kind);
+					}
+					return ok();
+				},
+			}),
+		);
+		watch(controller);
+		const run = controller.start();
+		await until(controller, (s) => s.state.kind === "paused");
+		const paused = controller.snapshot();
+		expect(paused.state).toEqual({
+			kind: "paused",
+			reason: { kind: "engine", error: kind, message: `${kind} happened` },
+		});
+		expect(paused.failed).toBe(0);
+		expect(paused.pending).toBe(2);
+
+		controller.resume();
+		const final = await run;
+		expect(final.state.kind).toBe("finished");
+		expect(final.done).toBe(3);
+		expect(final.failed).toBe(0);
+		expect(calls).toEqual(["job:1", "job:2", "job:2", "job:3"]);
+	});
+}
+
+test("rate-limited requeues the job, drops to one in flight, and waits retryAfterMs", async () => {
+	let now = 1_000;
+	const sleeps: { ms: number; wake: () => void }[] = [];
+	const clock: RunClock = {
+		now: () => now,
+		sleep: (ms) => new Promise((resolve) => sleeps.push({ ms, wake: resolve })),
+	};
+	const { gates, open, worker } = gatedWorker();
+	const controller = createRunController(
+		options({ jobs: jobs(4), concurrency: 2, maxAttempts: 1, worker }),
+		clock,
+	);
+	watch(controller);
+	const run = controller.start();
+	await flush();
+	expect(gates.map((g) => g.job.id)).toEqual(["job:1", "job:2"]);
+
+	gates[0]?.reject(engineError("rate-limited", 1_234));
+	await flush();
+	expect(sleeps.map((s) => s.ms)).toEqual([1_234]);
+	expect(gates).toHaveLength(2);
+
+	now += 1_234;
+	sleeps[0]?.wake();
+	await flush();
+	// Effective concurrency is 1 and job 2 is still in flight, so nothing starts.
+	expect(open().map((g) => g.job.id)).toEqual(["job:2"]);
+
+	gates[1]?.resolve(ok());
+	await flush();
+	expect(open().map((g) => g.job.id)).toEqual(["job:1", "job:3"]);
+	while (open().length > 0) {
+		for (const gate of open()) gate.resolve(ok());
+		await flush();
+	}
+	const final = await run;
+	expect(final.state.kind).toBe("finished");
+	expect(final.done).toBe(4);
+	expect(final.failed).toBe(0);
+});
+
+test("transient errors fail a job after maxAttempts", async () => {
+	let calls = 0;
+	const controller = createRunController(
+		options({
+			jobs: jobs(1),
+			maxAttempts: 2,
+			worker: async () => {
+				calls += 1;
+				throw engineError("transient");
+			},
+		}),
+	);
+	watch(controller);
+	const final = await controller.start();
+	expect(final.state.kind).toBe("finished");
+	expect(final.failed).toBe(1);
+	expect(calls).toBe(2);
+});
+
+test("five failed jobs in a row pause the run with reason failures", async () => {
+	const controller = createRunController(
+		options({
+			jobs: jobs(7),
+			concurrency: 1,
+			maxAttempts: 1,
+			worker: async () => {
+				throw new Error("boom");
+			},
+		}),
+	);
+	watch(controller);
+	void controller.start();
+	await until(controller, (s) => s.state.kind === "paused");
+	const paused = controller.snapshot();
+	expect(paused.state).toEqual({
+		kind: "paused",
+		reason: { kind: "failures", consecutive: 5, lastMessage: "boom" },
+	});
+	expect(paused.failed).toBe(5);
+	expect(paused.pending).toBe(2);
+	controller.stop();
+});
+
+test("setConcurrency takes effect immediately", async () => {
+	const { open, worker } = gatedWorker();
+	const controller = createRunController(options({ jobs: jobs(6), concurrency: 1, worker }));
+	watch(controller);
+	const run = controller.start();
+	await flush();
+	expect(open()).toHaveLength(1);
+	controller.setConcurrency(3);
+	await flush();
+	expect(open()).toHaveLength(3);
+	expect(controller.snapshot().concurrency).toBe(3);
+	while (open().length > 0) {
+		for (const gate of open()) gate.resolve(ok());
+		await flush();
+	}
+	expect((await run).done).toBe(6);
+});

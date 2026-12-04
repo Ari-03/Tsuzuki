@@ -1,0 +1,280 @@
+// The run controller (ARCHITECTURE section 8): bounded concurrency, pause as
+// drain, stop as abort, the budget guard and error handling. It knows nothing
+// about chapters, providers or the terminal.
+
+import type {
+	Job,
+	JobResult,
+	RunController,
+	RunOptions,
+	RunSnapshot,
+	RunState,
+} from "../core/run.ts";
+import { EngineError, pausesRun } from "../engines/engine.ts";
+
+/** Time source and timer. Tests pass a fake pair so cooldowns need no real waiting. */
+export type RunClock = {
+	now: () => number;
+	/** Resolves after `ms`, or early once `signal` aborts (the run ended). */
+	sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+};
+
+const REAL_CLOCK: RunClock = {
+	now: () => Date.now(),
+	sleep: (ms, signal) =>
+		new Promise((resolve) => {
+			if (signal.aborted) return resolve();
+			const done = () => {
+				clearTimeout(timer);
+				signal.removeEventListener("abort", done);
+				resolve();
+			};
+			const timer = setTimeout(done, ms);
+			signal.addEventListener("abort", done, { once: true });
+		}),
+};
+
+/** Each job, in flight or next, reserves this multiple of its expected cost. */
+const RESERVE_FACTOR = 1.5;
+/** Cooldown after a slow-down error that carried no retry-after. */
+const DEFAULT_COOLDOWN_MS = 30_000;
+/** A job put back this many times for slow-down errors fails on the next one. */
+const MAX_REQUEUES = 5;
+/** This many failed jobs in a row, with no success between, pause the run. */
+const FAILURE_STREAK = 5;
+
+type Settled = { ok: true; result: JobResult } | { ok: false; error: unknown };
+
+/**
+ * Builds a controller over `options.jobs`. Nothing runs until `start()`.
+ * `clock` replaces real time in tests.
+ */
+export function createRunController<J extends Job>(
+	options: RunOptions<J>,
+	clock: RunClock = REAL_CLOCK,
+): RunController {
+	type Entry = { job: J; attempts: number; requeues: number };
+	type Flight = { entry: Entry; abort: AbortController };
+
+	const queue: Entry[] = options.jobs.map((job) => ({ job, attempts: 0, requeues: 0 }));
+	const flights = new Set<Flight>();
+	const counts = { done: 0, flagged: 0, refused: 0, blocked: 0, failed: 0, aborted: 0 };
+	const listeners = new Set<(snapshot: RunSnapshot) => void>();
+	const ended = Promise.withResolvers<RunSnapshot>();
+	// Aborted when the run ends, so a pending cooldown timer does not keep the process alive.
+	const timers = new AbortController();
+
+	let state: RunState = { kind: "idle" };
+	let budgetUsd = options.budgetUsd;
+	let concurrency = Math.max(1, Math.floor(options.concurrency));
+	let effective = concurrency;
+	let runSpentUsd = 0;
+	let resultCount = 0;
+	let primed = !options.primeFirst;
+	let cooldownUntil = 0;
+	let waking = false;
+	let streak = 0;
+	let startedAt = 0;
+
+	const spentUsd = () => options.spentBeforeUsd + runSpentUsd;
+	const avgCostUsd = () => (resultCount > 0 ? runSpentUsd / resultCount : null);
+	const reserveFor = (job: J) => RESERVE_FACTOR * Math.max(job.estimateUsd, avgCostUsd() ?? 0);
+
+	const snapshot = (): RunSnapshot => {
+		const avg = avgCostUsd();
+		const remaining = [...queue, ...[...flights].map((f) => f.entry)].reduce(
+			(sum, { job }) => sum + (avg ?? job.estimateUsd),
+			0,
+		);
+		return {
+			state,
+			total: options.jobs.length,
+			pending: queue.length,
+			inFlight: flights.size,
+			...counts,
+			spentUsd: spentUsd(),
+			runSpentUsd,
+			budgetUsd,
+			avgCostUsd: avg,
+			projectedUsd: spentUsd() + remaining,
+			concurrency,
+			startedAt,
+		};
+	};
+
+	const end = (kind: "stopped" | "finished") => {
+		state = { kind };
+		timers.abort();
+		ended.resolve(snapshot());
+	};
+
+	// Settles draining and stopping, detects the end, and starts jobs while the rules allow.
+	const pump = () => {
+		if (state.kind === "stopping") {
+			if (flights.size === 0) end("stopped");
+			return;
+		}
+		if (state.kind !== "running" && state.kind !== "draining") return;
+		if (queue.length === 0 && flights.size === 0) return end("finished");
+		if (state.kind === "draining") {
+			if (flights.size === 0) state = { kind: "paused", reason: state.reason };
+			return;
+		}
+		for (let next = queue[0]; next; next = queue[0]) {
+			const wait = cooldownUntil - clock.now();
+			if (wait > 0) return wake(wait);
+			if (flights.size >= (primed ? effective : 1)) return;
+			if (budgetUsd !== null) {
+				const reserved = [...flights].reduce(
+					(sum, f) => sum + reserveFor(f.entry.job),
+					reserveFor(next.job),
+				);
+				if (spentUsd() + reserved > budgetUsd) {
+					if (flights.size === 0) {
+						state = { kind: "paused", reason: { kind: "budget", spentUsd: spentUsd(), budgetUsd } };
+					}
+					return;
+				}
+			}
+			queue.shift();
+			launch(next);
+		}
+	};
+
+	const update = () => {
+		pump();
+		const current = snapshot();
+		for (const listener of listeners) listener(current);
+	};
+
+	const wake = (ms: number) => {
+		if (waking) return;
+		waking = true;
+		void clock.sleep(ms, timers.signal).then(() => {
+			waking = false;
+			update();
+		});
+	};
+
+	const launch = (entry: Entry) => {
+		const flight: Flight = { entry, abort: new AbortController() };
+		flights.add(flight);
+		const run = async (): Promise<Settled> => {
+			try {
+				return { ok: true, result: await options.worker(entry.job, flight.abort.signal) };
+			} catch (error) {
+				return { ok: false, error };
+			}
+		};
+		void run().then((settled) => {
+			flights.delete(flight);
+			settle(flight, settled);
+			update();
+		});
+	};
+
+	const settle = (flight: Flight, settled: Settled) => {
+		// Stop discards whatever an aborted job produced; it stays pending in the database.
+		if (flight.abort.signal.aborted) {
+			counts.aborted += 1;
+			return;
+		}
+		if (settled.ok) {
+			const { result } = settled;
+			primed = true;
+			streak = 0;
+			runSpentUsd += result.costUsd;
+			resultCount += 1;
+			counts[result.mark] += 1;
+			effective = Math.min(concurrency, effective + 1);
+			return;
+		}
+		handleError(flight.entry, settled.error);
+	};
+
+	const handleError = (entry: Entry, error: unknown) => {
+		const message = error instanceof Error ? error.message : String(error);
+		if (error instanceof EngineError && pausesRun(error)) {
+			queue.unshift(entry);
+			if (state.kind === "running" || state.kind === "draining") {
+				state = { kind: "draining", reason: { kind: "engine", error: error.kind, message } };
+			}
+			return;
+		}
+		if (
+			error instanceof EngineError &&
+			(error.kind === "rate-limited" || error.kind === "overloaded")
+		) {
+			entry.requeues += 1;
+			if (entry.requeues > MAX_REQUEUES) return fail(message);
+			queue.unshift(entry);
+			effective = 1;
+			const until = clock.now() + (error.detail.retryAfterMs ?? DEFAULT_COOLDOWN_MS);
+			cooldownUntil = Math.max(cooldownUntil, until);
+			return;
+		}
+		entry.attempts += 1;
+		if (entry.attempts < options.maxAttempts) {
+			queue.push(entry);
+			return;
+		}
+		fail(message);
+	};
+
+	const fail = (message: string) => {
+		counts.failed += 1;
+		streak += 1;
+		if (streak >= FAILURE_STREAK && (state.kind === "running" || state.kind === "draining")) {
+			state = {
+				kind: "draining",
+				reason: { kind: "failures", consecutive: streak, lastMessage: message },
+			};
+		}
+	};
+
+	return {
+		start() {
+			if (state.kind === "idle") {
+				startedAt = clock.now();
+				state = { kind: "running" };
+				update();
+			}
+			return ended.promise;
+		},
+		pause() {
+			if (state.kind !== "running") return;
+			state = { kind: "draining", reason: { kind: "user" } };
+			update();
+		},
+		resume() {
+			if (state.kind !== "draining" && state.kind !== "paused") return;
+			state = { kind: "running" };
+			streak = 0;
+			update();
+		},
+		stop() {
+			if (state.kind === "stopping" || state.kind === "stopped" || state.kind === "finished") {
+				return;
+			}
+			state = { kind: "stopping" };
+			for (const flight of flights) flight.abort.abort();
+			update();
+		},
+		setBudget(next) {
+			budgetUsd = next;
+			update();
+		},
+		setConcurrency(next) {
+			const value = Math.max(1, Math.floor(next));
+			// A slowed-down run stays slow; otherwise the new value applies at once.
+			effective = effective >= concurrency ? value : Math.min(effective, value);
+			concurrency = value;
+			update();
+		},
+		snapshot,
+		subscribe(listener) {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+	};
+}

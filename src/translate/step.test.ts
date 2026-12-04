@@ -1,0 +1,380 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Step } from "../core/run.ts";
+import type { Workspace } from "../core/store.ts";
+import type { NovelConfig, SourceLang } from "../core/types.ts";
+import type { EngineRequest } from "../engines/engine.ts";
+import { createFakeEngine, type FakeReply } from "../engines/fake.ts";
+import { createRunController } from "../run/controller.ts";
+import { type ChapterJob, translateStep, writeEvalReport } from "./index.ts";
+import { chapterInBody, cleanTranslation, makeBook, providerOf, TERMS } from "./test-book.ts";
+
+const signal = new AbortController().signal;
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+	for (const cleanup of cleanups.splice(0)) cleanup();
+});
+
+function book(
+	lang: SourceLang,
+	options: {
+		raw: number;
+		human: number;
+		holdoutFrom?: number;
+		config?: (c: NovelConfig) => NovelConfig;
+	},
+) {
+	const { ws, cleanup } = makeBook(lang, options);
+	cleanups.push(cleanup);
+	// Translations reference runs; the tests use run ids 1 to 3.
+	for (let i = 0; i < 3; i++) ws.store.startRun("test");
+	return ws;
+}
+
+// Replies with a clean translation of the chapter in the request, transformed by `edit`.
+const translating =
+	(lang: SourceLang, edit: (text: string) => FakeReply = (text) => ({ kind: "ok", text })) =>
+	(request: EngineRequest): FakeReply => {
+		const { title, text } = chapterInBody(request.body);
+		return edit(cleanTranslation(lang, text, `Translated chapter ${title.replace(/\D/g, "")}`));
+	};
+
+const primaryFake = (lang: SourceLang, edit?: (text: string) => FakeReply) =>
+	createFakeEngine({ id: "claude-api", respond: translating(lang, edit) });
+const fallbackFake = (lang: SourceLang, edit?: (text: string) => FakeReply) =>
+	createFakeEngine({ id: "openai-api", respond: translating(lang, edit) });
+
+const translateOptions = (ws: Workspace, overrides: { retryFlagged?: boolean } = {}) => ({
+	purpose: "translate" as const,
+	range: null,
+	limit: null,
+	retryFlagged: overrides.retryFlagged ?? false,
+	choice: ws.config.translate,
+});
+
+// Runs the step's first job directly through its worker.
+async function runFirst(ws: Workspace, step: Step<ChapterJob>) {
+	const job = step.jobs[0];
+	if (!job) throw new Error("no jobs");
+	const result = await step.worker(job, signal);
+	return { job, result, saved: ws.store.currentTranslation(job.rawIndex, "translate") };
+}
+
+describe.each(["zh", "ko", "ja"] as const)("%s", (lang) => {
+	test("a clean translation is saved as done with its file and ledger rows", async () => {
+		const ws = book(lang, { raw: 6, human: 3 });
+		const primary = primaryFake(lang);
+		const step = translateStep(ws, providerOf(primary), 1, translateOptions(ws));
+		expect(step.jobs.map((j) => j.rawIndex)).toEqual([4, 5, 6]);
+		expect(step.primeFirst).toBe(true);
+		expect(step.jobs.every((j) => j.estimateUsd > 0)).toBe(true);
+
+		const { result, saved } = await runFirst(ws, step);
+		expect(result.mark).toBe("done");
+		expect(saved?.status).toBe("done");
+		expect(saved?.status === "done" && saved.findings.filter((f) => f.severity === "flag")).toEqual(
+			[],
+		);
+		const file = join(ws.paths.chaptersDir, "0004.md");
+		expect(existsSync(file)).toBe(true);
+		expect(readFileSync(file, "utf8")).toStartWith("# Translated ");
+		const ledger = ws.store.spendByPurpose();
+		expect(ledger).toHaveLength(1);
+		expect(ledger[0]?.calls).toBe(primary.calls.length);
+		expect(result.costUsd).toBeGreaterThan(0);
+		expect(result.costUsd).toBeCloseTo(ws.store.totalSpendUsd(), 12);
+		expect(saved?.costUsd).toBeCloseTo(result.costUsd, 12);
+		expect(saved?.attempts).toBe(1);
+	});
+
+	test("leftover CJK and a missing locked rendering are flagged with the text kept", async () => {
+		const [core] = TERMS[lang];
+		const ws = book(lang, { raw: 5, human: 3 });
+		const cjk = primaryFake(lang, (text) => ({ kind: "ok", text: `${text} ${core[0]}` }));
+		const first = await runFirst(ws, translateStep(ws, providerOf(cjk), 1, translateOptions(ws)));
+		expect(first.result.mark).toBe("flagged");
+		expect(first.saved?.status === "flagged" && first.saved.findings.map((f) => f.check)).toContain(
+			"leftover-cjk",
+		);
+		expect(first.saved?.status === "flagged" && first.saved.text).toContain(core[0]);
+
+		const missing = primaryFake(lang, (text) => ({
+			kind: "ok",
+			text: text.replace(core[1], "Someone"),
+		}));
+		const second = await runFirst(
+			ws,
+			translateStep(ws, providerOf(missing), 1, translateOptions(ws)),
+		);
+		expect(second.job.rawIndex).toBe(5);
+		expect(second.saved?.status === "flagged" && second.saved.findings).toContainEqual({
+			severity: "flag",
+			check: "glossary-missing",
+			source: core[0],
+			expected: core[1],
+		});
+	});
+});
+
+test("a truncated result is saved flagged with the partial text", async () => {
+	const ws = book("zh", { raw: 4, human: 3 });
+	const primary = primaryFake("zh", (text) => ({ kind: "truncated", text: text.slice(0, 80) }));
+	const { result, saved } = await runFirst(
+		ws,
+		translateStep(ws, providerOf(primary), 1, translateOptions(ws)),
+	);
+	expect(result.mark).toBe("flagged");
+	expect(saved?.status === "flagged" && saved.findings.map((f) => f.check)).toContain("truncated");
+	expect(saved?.status === "flagged" && saved.text.length).toBe(80);
+});
+
+describe("refusals", () => {
+	test("primary refusal then fallback ok saves done from the fallback with two ledger rows", async () => {
+		const ws = book("ko", { raw: 4, human: 3 });
+		const primary = primaryFake("ko", () => ({ kind: "refusal", category: "sexual" }));
+		const fallback = fallbackFake("ko");
+		const { result, saved } = await runFirst(
+			ws,
+			translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws)),
+		);
+		expect(result.mark).toBe("done");
+		expect(saved?.engine).toBe("openai-api");
+		expect(saved?.model).toBe("gpt-6.2-sol");
+		expect(saved?.attempts).toBe(2);
+		expect(ws.store.spendByPurpose().reduce((n, r) => n + r.calls, 0)).toBe(2);
+		expect(fallback.calls[0]?.prefix).toBe(primary.calls[0]?.prefix ?? "missing");
+		expect(fallback.calls[0]?.body).toBe(primary.calls[0]?.body ?? "missing");
+		expect(result.costUsd).toBeCloseTo(ws.store.totalSpendUsd(), 12);
+	});
+
+	test("both engines refusing saves refused with both in refusedBy", async () => {
+		const ws = book("ja", { raw: 4, human: 3 });
+		const primary = primaryFake("ja", () => ({ kind: "refusal" }));
+		const fallback = fallbackFake("ja", () => ({ kind: "refusal" }));
+		const { result, saved } = await runFirst(
+			ws,
+			translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws)),
+		);
+		expect(result.mark).toBe("refused");
+		expect(saved?.status === "refused" && saved.refusedBy).toEqual(["claude-api", "openai-api"]);
+		expect(primary.calls).toHaveLength(1);
+		expect(fallback.calls).toHaveLength(1);
+	});
+
+	test("with fallback null there is exactly one call", async () => {
+		const ws = book("zh", { raw: 4, human: 3, config: (c) => ({ ...c, fallback: null }) });
+		const primary = primaryFake("zh", () => ({ kind: "refusal" }));
+		const fallback = fallbackFake("zh");
+		const { saved } = await runFirst(
+			ws,
+			translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws)),
+		);
+		expect(saved?.status).toBe("refused");
+		expect(primary.calls).toHaveLength(1);
+		expect(fallback.calls).toHaveLength(0);
+	});
+
+	test("a plain-text refusal from the primary is treated as a refusal", async () => {
+		const ws = book("zh", { raw: 4, human: 3 });
+		const primary = primaryFake("zh", () => ({ kind: "ok", text: "I can't help with that." }));
+		const fallback = fallbackFake("zh");
+		const { saved } = await runFirst(
+			ws,
+			translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws)),
+		);
+		expect(saved?.status).toBe("done");
+		expect(saved?.engine).toBe("openai-api");
+		expect(fallback.calls).toHaveLength(1);
+	});
+
+	test("a chapter flagged minorsInSexualContent is blocked without any engine call", async () => {
+		const ws = book("ko", { raw: 4, human: 3 });
+		ws.store.saveNotes({
+			rawIndex: 4,
+			summary: "",
+			terms: [],
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+			model: "claude-haiku-5-5",
+		});
+		const primary = primaryFake("ko");
+		const fallback = fallbackFake("ko");
+		const { result, saved } = await runFirst(
+			ws,
+			translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws)),
+		);
+		expect(result).toEqual({ costUsd: 0, mark: "blocked" });
+		expect(saved?.status).toBe("blocked");
+		expect(primary.calls).toHaveLength(0);
+		expect(fallback.calls).toHaveLength(0);
+		expect(existsSync(join(ws.paths.chaptersDir, "0004.md"))).toBe(false);
+	});
+});
+
+describe("job lists", () => {
+	test("a rerun lists only unfinished chapters; retryFlagged adds flagged ones with their findings", async () => {
+		const ws = book("zh", { raw: 6, human: 3 });
+		const flagging = primaryFake("zh", (text) => ({ kind: "ok", text: `${text} 王明` }));
+		await runFirst(ws, translateStep(ws, providerOf(flagging), 1, translateOptions(ws)));
+		const rerun = translateStep(ws, providerOf(flagging), 2, translateOptions(ws));
+		expect(rerun.jobs.map((j) => j.rawIndex)).toEqual([5, 6]);
+
+		const clean = primaryFake("zh");
+		const retry = translateStep(
+			ws,
+			providerOf(clean),
+			3,
+			translateOptions(ws, { retryFlagged: true }),
+		);
+		expect(retry.jobs.map((j) => j.rawIndex)).toEqual([4, 5, 6]);
+		const { saved } = await runFirst(ws, retry);
+		expect(clean.calls[0]?.body).toContain("The last attempt had these problems");
+		expect(clean.calls[0]?.body).toContain("untranslated text left in the output: 王明");
+		expect(saved?.status).toBe("done");
+	});
+
+	test("limit and range narrow the job list", () => {
+		const ws = book("ko", { raw: 8, human: 2 });
+		const engines = providerOf(primaryFake("ko"));
+		const limited = translateStep(ws, engines, 1, { ...translateOptions(ws), limit: 2 });
+		expect(limited.jobs.map((j) => j.rawIndex)).toEqual([3, 4]);
+		const ranged = translateStep(ws, engines, 1, {
+			...translateOptions(ws),
+			range: { from: 6, to: 20 },
+		});
+		expect(ranged.jobs.map((j) => j.rawIndex)).toEqual([6, 7, 8]);
+	});
+
+	test("eval lists exactly the holdout raw chapters and writes nothing under out/chapters", async () => {
+		const ws = book("ja", { raw: 6, human: 4, holdoutFrom: 3 });
+		const primary = primaryFake("ja");
+		const step = translateStep(ws, providerOf(primary), 1, {
+			...translateOptions(ws),
+			purpose: "eval",
+		});
+		expect(step.jobs.map((j) => j.rawIndex)).toEqual([3, 4]);
+		for (const job of step.jobs) await step.worker(job, signal);
+		expect(ws.store.currentTranslation(3, "eval")?.status).toBe("done");
+		expect(ws.store.currentTranslation(3, "translate")).toBeNull();
+		expect(existsSync(ws.paths.chaptersDir) ? readdirSync(ws.paths.chaptersDir) : []).toEqual([]);
+		const again = translateStep(ws, providerOf(primary), 2, {
+			...translateOptions(ws),
+			purpose: "eval",
+		});
+		expect(again.jobs).toEqual([]);
+	});
+});
+
+describe("eval report", () => {
+	async function evaluated(lang: SourceLang) {
+		const ws = book(lang, { raw: 7, human: 5, holdoutFrom: 4 });
+		const step = translateStep(ws, providerOf(primaryFake(lang)), 1, {
+			...translateOptions(ws),
+			purpose: "eval",
+		});
+		for (const job of step.jobs) await step.worker(job, signal);
+		return ws;
+	}
+
+	test("writes the report and side-by-side files with chrF, glossary adherence and projected cost", async () => {
+		const ws = await evaluated("zh");
+		const { reportPath, rows } = await writeEvalReport(ws, 1, { judge: null });
+		expect(rows.map((r) => r.rawIndex)).toEqual([4, 5]);
+		for (const row of rows) {
+			expect(row.chrF).toBeGreaterThan(0.5);
+			expect(row.glossary).toEqual({ locked: 2, rendered: 2, share: 1 });
+			expect(row.lengthRatio).toBeGreaterThan(0);
+			expect(row.costPer1kChars).toBeGreaterThan(0);
+			expect(row.judge).toBeNull();
+		}
+		const report = readFileSync(reportPath, "utf8");
+		expect(reportPath).toBe(join(ws.paths.evalDir, "report-1.md"));
+		expect(report).toContain("Projected cost of the rest");
+		expect(report).toMatch(/Left to translate \| 2 chapters/);
+		expect(report).toContain("Cache hit share");
+		const side = readFileSync(join(ws.paths.evalDir, "1", "0004.md"), "utf8");
+		expect(side).toContain("## Human");
+		expect(side).toContain("## Machine");
+		expect(ws.store.spendByPurpose().some((r) => r.purpose === "eval-judge")).toBe(false);
+	});
+
+	test("a fake judge's scores appear and its calls are recorded as eval-judge", async () => {
+		const ws = await evaluated("ko");
+		const judge = createFakeEngine({
+			id: "openai-api",
+			respond: (request) => ({
+				kind: "ok",
+				text: request.json
+					? JSON.stringify({
+							accuracy: 4,
+							fluency: 5,
+							styleMatch: 3,
+							mistranslations: [{ source: "철수", machine: "Chul", problem: "name shortened" }],
+						})
+					: "not json",
+			}),
+		});
+		const { reportPath, rows } = await writeEvalReport(ws, 2, {
+			judge: {
+				engines: providerOf(judge),
+				choice: ws.config.fallback ?? ws.config.translate,
+				signal,
+			},
+		});
+		expect(judge.calls).toHaveLength(2);
+		expect(judge.calls.every((c) => c.purpose === "eval-judge" && c.json !== null)).toBe(true);
+		expect(rows[0]?.judge).toEqual({
+			kind: "scored",
+			accuracy: 4,
+			fluency: 5,
+			styleMatch: 3,
+			mistranslations: [{ source: "철수", machine: "Chul", problem: "name shortened" }],
+		});
+		const judged = ws.store.spendByPurpose().filter((r) => r.purpose === "eval-judge");
+		expect(judged.reduce((n, r) => n + r.calls, 0)).toBe(2);
+		const report = readFileSync(reportPath, "utf8");
+		expect(report).toContain("4 / 5 / 3");
+		expect(report).toContain("name shortened");
+	});
+});
+
+test("the run controller drives translateStep over a 6-chapter book, and a second run has no jobs", async () => {
+	const ws = book("ja", { raw: 6, human: 0 });
+	const primary = createFakeEngine({ id: "claude-api", delayMs: 1, respond: translating("ja") });
+	const engines = providerOf(primary);
+	const runId = ws.store.startRun("translate");
+	const step = translateStep(ws, engines, runId, translateOptions(ws));
+	expect(step.jobs).toHaveLength(6);
+	const controller = createRunController({
+		...step,
+		concurrency: 3,
+		budgetUsd: null,
+		spentBeforeUsd: ws.store.totalSpendUsd(),
+		maxAttempts: 2,
+	});
+	const final = await controller.start();
+	expect(final.state.kind).toBe("finished");
+	expect(final.done).toBe(6);
+	expect(ws.store.listTranslations("translate").map((t) => t.status)).toEqual(
+		Array(6).fill("done"),
+	);
+	expect(readdirSync(ws.paths.chaptersDir).sort()).toEqual([
+		"0001.md",
+		"0002.md",
+		"0003.md",
+		"0004.md",
+		"0005.md",
+		"0006.md",
+	]);
+	expect(final.runSpentUsd).toBeCloseTo(ws.store.totalSpendUsd(), 12);
+	expect(ws.store.spendByPurpose()[0]?.calls).toBe(6);
+	// Cache priming: the first chapter ran alone and wrote the prefix; every later one read it.
+	const usage = [1, 2, 3, 4, 5, 6].map((i) => ws.store.currentTranslation(i, "translate")?.usage);
+	expect(usage[0]?.cacheWriteShort).toBeGreaterThan(0);
+	expect(usage.slice(1).every((u) => u?.cacheWriteShort === 0 && (u?.cacheRead ?? 0) > 0)).toBe(
+		true,
+	);
+
+	const second = translateStep(ws, engines, ws.store.startRun("translate"), translateOptions(ws));
+	expect(second.jobs).toHaveLength(0);
+});
