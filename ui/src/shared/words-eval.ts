@@ -3,7 +3,7 @@
 // of the data; nothing here names a CLI command.
 
 import type { EvalFacts } from "../../../src/app/index.ts";
-import { count, plural, staleText, usd } from "./words.ts";
+import { blockedPlanText, count, plural, staleText, usd } from "./words.ts";
 
 /** The eval page's opening line. */
 export const EVAL_INTRO =
@@ -94,15 +94,24 @@ export const RUN_EVAL_LABEL = "Run eval…";
 export const START_EVAL_LABEL = "Start the eval";
 
 /**
- * What the eval will translate and cost, from the plan. With the judge, its
- * calls are a separate line (`judgePlanText`), so "nothing is sent" is said
- * only when the judge has nothing to score either.
+ * What the eval will translate and cost, from the plan, and the held-out
+ * chapters it records as blocked at no cost. With the judge, its calls are a
+ * separate line (`judgePlanText`), so "nothing is sent" is said only when the
+ * judge has nothing to score either.
  */
 export function evalPlanText(plan: {
 	jobs: number;
+	blocked: number;
 	estimateUsd: number;
 	judge?: { calls: number } | null;
 }): string {
+	if (plan.blocked > 0) {
+		const sent =
+			plan.jobs === 0
+				? "No held-out chapter is sent."
+				: `This sends ${plural(plan.jobs, "held-out chapter")}, estimated ${usd(plan.estimateUsd, false)}.`;
+		return `${sent} ${blockedPlanText(plan.blocked)}`;
+	}
 	if (plan.jobs === 0 && (plan.judge?.calls ?? 0) > 0) {
 		return "Every held-out chapter already has an eval translation with these settings, so none is translated again.";
 	}

@@ -35,7 +35,10 @@ const REAL_CLOCK: RunClock = {
 		}),
 };
 
-/** Each job, in flight or next, reserves this multiple of its expected cost. */
+/**
+ * Each job, in flight or next, reserves this multiple of its expected cost. A
+ * job expected to cost nothing (saved without a call) reserves nothing.
+ */
 const RESERVE_FACTOR = 1.5;
 /** Cooldown after a slow-down error that carried no retry-after. */
 const DEFAULT_COOLDOWN_MS = 30_000;
@@ -48,21 +51,37 @@ type Settled = { ok: true; result: JobResult } | { ok: false; error: unknown };
 
 /**
  * Paid work after the last job (learn's style and voices calls, the eval
- * judge), run inside the controller so stop aborts its `signal` and pause
- * lets it complete. Resolves null when it is done, or with the reason the run
- * pauses: `resume` then runs it again. `changed` publishes a snapshot, so
- * spend made during it shows before the run ends.
+ * judge), run inside the controller so stop aborts its `signal`. It awaits
+ * `checkpoint()` before each paid call: that publishes a snapshot, so spend
+ * made so far shows, and throws `FinishHalted` once pause or stop was asked
+ * for, so the call in flight settles and no further one starts. The finisher
+ * lets `FinishHalted` through. Resolves null when it is done, or with the
+ * reason the run pauses; after either kind of pause `resume` runs it again
+ * from the start, and it skips the work it saved before.
  */
-export type Finisher = (signal: AbortSignal, changed: () => void) => Promise<PauseReason | null>;
+export type Finisher = (
+	signal: AbortSignal,
+	checkpoint: () => Promise<void>,
+) => Promise<PauseReason | null>;
+
+/** Thrown by a finisher's `checkpoint` once pause or stop was asked for. */
+export class FinishHalted extends Error {
+	override name = "FinishHalted";
+	constructor() {
+		super("The run was paused or stopped before the next finishing call.");
+	}
+}
 
 /**
  * Builds a controller over `options.jobs`. Nothing runs until `start()`.
  * `recordedSpendUsd` reads the novel's recorded spend (the ledger total) live,
  * so a call counts as soon as it is saved, even when its job then fails;
  * without it the controller adds up what finished workers report.
- * `finisher` runs once the queue is empty and nothing is in flight, also while
- * draining; the run is `running` (or `draining`) until it resolves, and a
- * rejection makes `start()` reject. `clock` replaces real time in tests.
+ * `finisher` runs once the queue is empty and nothing is in flight, and not
+ * while draining: a pause asked for before it starts holds it for `resume`.
+ * The run is `running` (or `draining`) until it resolves, and a rejection
+ * other than `FinishHalted` makes `start()` reject. `clock` replaces real
+ * time in tests.
  */
 export function createRunController<J extends Job>(
 	options: RunOptions<J> & { recordedSpendUsd?: () => number; finisher?: Finisher },
@@ -98,12 +117,15 @@ export function createRunController<J extends Job>(
 	const runSpentUsd = () => spentUsd() - options.spentBeforeUsd;
 	// This run's spend, failed jobs' calls included, per finished job.
 	const avgCostUsd = () => (resultCount > 0 ? runSpentUsd() / resultCount : null);
-	const reserveFor = (job: J) => RESERVE_FACTOR * Math.max(job.estimateUsd, avgCostUsd() ?? 0);
+	// What a job not yet finished is expected to cost: nothing for a job priced at nothing.
+	const expectedFor = (job: J) =>
+		job.estimateUsd === 0 ? 0 : Math.max(job.estimateUsd, avgCostUsd() ?? 0);
+	const reserveFor = (job: J) => RESERVE_FACTOR * expectedFor(job);
 
 	const snapshot = (): RunSnapshot => {
 		const avg = avgCostUsd();
 		const remaining = [...queue, ...[...flights].map((f) => f.entry)].reduce(
-			(sum, { job }) => sum + (avg ?? job.estimateUsd),
+			(sum, { job }) => sum + (job.estimateUsd === 0 ? 0 : (avg ?? job.estimateUsd)),
 			0,
 		);
 		return {
@@ -136,13 +158,16 @@ export function createRunController<J extends Job>(
 			return;
 		}
 		if (state.kind !== "running" && state.kind !== "draining") return;
-		if (queue.length === 0 && flights.size === 0) {
-			if (finishDone) return end("finished");
-			if (finishing === null && options.finisher) runFinish(options.finisher);
+		if (queue.length === 0 && flights.size === 0 && finishDone) return end("finished");
+		// Draining before the finisher: a pause holds it until resume, and lets a running one settle.
+		if (state.kind === "draining") {
+			if (flights.size === 0 && finishing === null) {
+				state = { kind: "paused", reason: state.reason };
+			}
 			return;
 		}
-		if (state.kind === "draining") {
-			if (flights.size === 0) state = { kind: "paused", reason: state.reason };
+		if (queue.length === 0 && flights.size === 0) {
+			if (finishing === null && options.finisher) runFinish(options.finisher);
 			return;
 		}
 		for (let next = queue[0]; next; next = queue[0]) {
@@ -198,12 +223,18 @@ export function createRunController<J extends Job>(
 		});
 	};
 
+	// Before each finishing call: publish what was spent, then halt if pause or stop was asked for.
+	const checkpoint = async () => {
+		update();
+		if (state.kind !== "running") throw new FinishHalted();
+	};
+
 	// Starts the finisher outside the current update, so its first call cannot re-enter pump.
 	const runFinish = (finish: Finisher) => {
 		const abort = new AbortController();
 		finishing = abort;
 		void Promise.resolve()
-			.then(() => finish(abort.signal, update))
+			.then(() => finish(abort.signal, checkpoint))
 			.then(
 				(reason) => {
 					finishing = null;
@@ -216,6 +247,8 @@ export function createRunController<J extends Job>(
 				},
 				(error: unknown) => {
 					finishing = null;
+					// Halted at a checkpoint: pump settles the pause or the stop.
+					if (error instanceof FinishHalted) return update();
 					state = { kind: "stopped" };
 					timers.abort();
 					ended.reject(error);

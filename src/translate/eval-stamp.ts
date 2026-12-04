@@ -5,7 +5,8 @@
 // `report-<runId>.md` and the side-by-side files under `eval/<runId>/` are
 // copies for reading in an editor; the UI reads only the record, through
 // `releasedEvalRun`. A record older than the counter may quote a chapter
-// blocked since, so only its numbers are released.
+// blocked since, so only its numbers are released, and `withdrawEvalRecord`
+// rewrites it on disk down to those numbers.
 
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -107,17 +108,24 @@ const isStrings = (value: unknown): value is string[] =>
 	Array.isArray(value) && value.every((item) => typeof item === "string");
 const isNumberOrNull = (value: unknown) => value === null || typeof value === "number";
 
-function isSavedChapter(value: unknown): value is SavedEvalChapter {
+function isChapterNumbers(value: unknown): value is EvalChapterNumbers {
 	if (!isRecord(value)) return false;
-	const field = (key: keyof SavedEvalChapter): unknown => Reflect.get(value, key);
-	const text = field("text");
+	const field = (key: keyof EvalChapterNumbers): unknown => Reflect.get(value, key);
 	return (
 		typeof field("rawIndex") === "number" &&
 		STATUSES.some((status) => status === field("status")) &&
 		ENGINES.some((engine) => engine === field("engine")) &&
 		typeof field("model") === "string" &&
 		typeof field("costUsd") === "number" &&
-		typeof field("costIsEstimate") === "boolean" &&
+		typeof field("costIsEstimate") === "boolean"
+	);
+}
+
+function isSavedChapter(value: unknown): value is SavedEvalChapter {
+	if (!isChapterNumbers(value)) return false;
+	const field = (key: keyof SavedEvalChapter): unknown => Reflect.get(value, key);
+	const text = field("text");
+	return (
 		(text === null || typeof text === "string") &&
 		isStrings(field("problems")) &&
 		isStrings(field("warnings"))
@@ -141,13 +149,26 @@ function isFacts(value: unknown): value is EvalFacts {
 	);
 }
 
-/** The record as saved: a published report, or a round-2 stamp (generation and chapters only). */
+/**
+ * What `withdrawEvalRecord` leaves of a record that is no longer current: its
+ * numbers, with no markdown, chapter text or findings. `generation` is null
+ * for a round-2 stamp, which never had facts.
+ */
+type WithdrawnEval = {
+	withdrawn: true;
+	generation: number | null;
+	facts: EvalFacts | null;
+	chapters: EvalChapterNumbers[];
+};
+
+/** The record as saved: a published report, a round-2 stamp (generation and chapters only), or a withdrawn one. */
 function readRecord(
 	workspace: Workspace,
 	runId: number,
 ):
 	| { kind: "published"; report: PublishedEval }
 	| { kind: "older"; chapters: SavedEvalChapter[] }
+	| { kind: "withdrawn"; record: WithdrawnEval }
 	| null {
 	const { root, evalDir } = workspace.paths;
 	const bytes = readInside(root, evalStampPath(evalDir, runId));
@@ -163,6 +184,12 @@ function readRecord(
 	const markdown: unknown = Reflect.get(value, "markdown");
 	const facts: unknown = Reflect.get(value, "facts");
 	const chapters: unknown = Reflect.get(value, "chapters");
+	if (Reflect.get(value, "withdrawn") === true) {
+		if (!Array.isArray(chapters) || !chapters.every(isChapterNumbers)) return null;
+		if (!(generation === null || typeof generation === "number")) return null;
+		if (!(facts === null || isFacts(facts))) return null;
+		return { kind: "withdrawn", record: { withdrawn: true, generation, facts, chapters } };
+	}
 	if (!Array.isArray(chapters) || !chapters.every(isSavedChapter)) return null;
 	if (typeof generation === "number" && typeof markdown === "string" && isFacts(facts)) {
 		return { kind: "published", report: { generation, markdown, facts, chapters } };
@@ -191,15 +218,17 @@ export function releasedEvalRun(
 	| null {
 	const record = readRecord(workspace, runId);
 	if (record === null) return null;
-	if (record.kind === "older") {
-		return {
-			current: false,
-			reason: "it was made by an older Tsuzuki",
-			facts: null,
-			chapters: record.chapters.map(numbersOf),
-		};
-	}
 	const { store } = workspace;
+	const older = "it was made by an older Tsuzuki";
+	if (record.kind === "older") {
+		return { current: false, reason: older, facts: null, chapters: record.chapters.map(numbersOf) };
+	}
+	if (record.kind === "withdrawn") {
+		const { generation, facts, chapters } = record.record;
+		const reason =
+			generation === null ? older : (store.clearanceReason() ?? "the clearance changed");
+		return { current: false, reason, facts, chapters };
+	}
 	const { report } = record;
 	if (report.generation === store.clearance()) return { current: true, report };
 	return {
@@ -208,4 +237,37 @@ export function releasedEvalRun(
 		facts: report.facts,
 		chapters: report.chapters.map(numbersOf),
 	};
+}
+
+/**
+ * Keeps run `runId`'s record only as far as it is released: a record that is
+ * not current (built at an older generation, or a round-2 stamp) is rewritten,
+ * in one atomic write, down to its facts and its chapters' numbers, so no
+ * markdown, chapter text or finding of it stays on disk. True when the record
+ * is current, so its copies may stay. Throws a plain sentence when the record
+ * is a link that leads out of the novel folder.
+ */
+export async function withdrawEvalRecord(workspace: Workspace, runId: number): Promise<boolean> {
+	const record = readRecord(workspace, runId);
+	if (record === null || record.kind === "withdrawn") return false;
+	if (record.kind === "published" && record.report.generation === workspace.store.clearance()) {
+		return true;
+	}
+	const withdrawn: WithdrawnEval =
+		record.kind === "published"
+			? {
+					withdrawn: true,
+					generation: record.report.generation,
+					facts: record.report.facts,
+					chapters: record.report.chapters.map(numbersOf),
+				}
+			: {
+					withdrawn: true,
+					generation: null,
+					facts: null,
+					chapters: record.chapters.map(numbersOf),
+				};
+	const path = evalStampPath(workspace.paths.evalDir, runId);
+	await writeFileAtomic(path, `${JSON.stringify(withdrawn)}\n`);
+	return false;
 }

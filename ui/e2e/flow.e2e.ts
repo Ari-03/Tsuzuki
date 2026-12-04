@@ -129,8 +129,10 @@ describe("the whole flow", () => {
 		await page.getByRole("button", { name: "Import", exact: true }).click();
 		const imported = page.getByRole("region", { name: "Imported" });
 		await imported.getByText(`Imported ${HARNESS_RAW} raw chapters, from “第1章”`).waitFor();
-		// Fan titles show only once their raw pair is checked, so a first import prints the count.
-		await imported.getByText(`Imported ${HUMAN} fan-translated chapters.`).waitFor();
+		// Fan titles show only once their raw pair is checked, so a first import names them by number.
+		await imported
+			.getByText(`Imported ${HUMAN} fan-translated chapters, from chapter 1 to chapter ${HUMAN}.`)
+			.waitFor();
 
 		// Align: the import result leads to the pairing, which is free.
 		await pipeline(page);
@@ -174,7 +176,7 @@ describe("the whole flow", () => {
 		const calls = app.fake.calls.length;
 		await step(page, "Translate").getByRole("button", { name: "Translate…" }).click();
 		const dialog = page.getByRole("dialog", { name: "Translate" });
-		await dialog.getByText(new RegExp(`^${TO_TRANSLATE} chapters, estimated \\$`)).waitFor();
+		await dialog.getByText(new RegExp(`^Sends ${TO_TRANSLATE} chapters, estimated \\$`)).waitFor();
 		await dialog.getByLabel("Chapters at once").fill("1");
 		await dialog.getByRole("button", { name: "Start translating" }).click();
 		await dialog.waitFor({ state: "hidden" });
@@ -243,7 +245,7 @@ describe("the whole flow", () => {
 		expect(await marked(page)).toBe("Translate");
 		await step(page, "Translate").getByRole("button", { name: "Translate…" }).click();
 		await dialog
-			.getByText(new RegExp(`^${TO_TRANSLATE - before.length} chapters, estimated \\$`))
+			.getByText(new RegExp(`^Sends ${TO_TRANSLATE - before.length} chapters, estimated \\$`))
 			.waitFor();
 		await dialog.getByRole("button", { name: "Start translating" }).click();
 		await dialog.waitFor({ state: "hidden" });

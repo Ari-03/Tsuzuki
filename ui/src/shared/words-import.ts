@@ -43,16 +43,27 @@ export function importedText(side: Side, chapters: number): string {
 		: `Now imported: ${plural(chapters, "fan-translated chapter")}.`;
 }
 
-/** One side of a finished import: the count and the first and last titles. */
-export function importResultText(result: ImportedSide): string {
+/**
+ * One side of a finished import: the count and the first and last chapters.
+ * `titleOf` gives a chapter's title as it may be shown now, or null for one
+ * that may not (blocked, not checked yet, or withdrawn since), which is named
+ * by its number. Without `titleOf` (titles not looked up yet) only the count is given.
+ */
+export function importResultText(
+	result: ImportedSide,
+	titleOf: ((index: number) => string | null) | null,
+): string {
 	const what =
 		result.side === "raw"
 			? plural(result.chapters, "raw chapter")
 			: plural(result.chapters, "fan-translated chapter");
-	// A title that may not be shown yet (a blocked chapter, an unchecked pair) is null.
-	if (result.first === null || result.last === null) return `Imported ${what}.`;
-	if (result.chapters === 1) return `Imported ${what}: “${result.first}”.`;
-	return `Imported ${what}, from “${result.first}” to “${result.last}”.`;
+	if (titleOf === null || result.first === null || result.last === null) return `Imported ${what}.`;
+	const name = (index: number) => {
+		const title = titleOf(index);
+		return title === null ? `chapter ${index}` : `“${title}”`;
+	};
+	if (result.chapters === 1) return `Imported ${what}: ${name(result.first)}.`;
+	return `Imported ${what}, from ${name(result.first)} to ${name(result.last)}.`;
 }
 
 /** The heading over a side's skipped files: "2 files were left out". */

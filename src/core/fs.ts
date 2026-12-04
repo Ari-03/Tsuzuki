@@ -45,7 +45,9 @@ export function staysInside(folder: string, path: string): boolean {
 /**
  * The bytes of the file at `path`, read only when its real path (links
  * followed) stays inside the real `folder`. The resolved path is what is
- * read, so a link swapped after the check cannot redirect the read. Null when
+ * read, so swapping the link at `path` after the check does not redirect the
+ * read; a folder on the resolved path swapped for a link in between could
+ * (known limit, ADR 0002). Null when
  * nothing is there (a dangling link included) or it is not a file. Throws a
  * plain sentence, which never holds the file's text, for a path that leads out.
  */

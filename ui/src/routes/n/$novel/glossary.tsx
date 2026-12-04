@@ -94,8 +94,19 @@ function GlossaryPage() {
 		void navigate({ search: (prev) => ({ ...prev, ...change }), replace: true });
 	const { lock } = layout.useLoaderData();
 	const { activity } = useNovelEvents();
-	// The open dialog: a term to change, or null for a new one.
-	const [editing, setEditing] = useState<{ entry: Entry | null } | null>(null);
+	// The open dialog: the source of the term to change (an entry's id), or null for a new one.
+	// The entry itself is looked up in the released list on every render, never kept.
+	const [editing, setEditing] = useState<{ source: string | null } | null>(null);
+	const edited =
+		editing?.source == null
+			? null
+			: (learned.glossary.find((entry) => entry.source === editing.source) ?? null);
+	// A term that left the released list (hidden by a raise, deleted elsewhere) closes its dialog,
+	// and with it the draft, which may quote the term (U39).
+	const gone = editing !== null && editing.source !== null && edited === null;
+	useEffect(() => {
+		if (gone) setEditing(null);
+	}, [gone]);
 	const [notice, setNotice] = useState<string | null>(null);
 	// Before the page is live a click on Edit would do nothing.
 	const live = useInBrowser();
@@ -159,7 +170,7 @@ function GlossaryPage() {
 						blocked={blocked}
 						onEdit={(entry) => {
 							setNotice(null);
-							setEditing({ entry });
+							setEditing({ source: entry?.source ?? null });
 						}}
 					/>
 				)}
@@ -169,10 +180,11 @@ function GlossaryPage() {
 					<Examples examples={learned.examples} sourceLang={learned.sourceLang} />
 				)}
 			</Tabs>
-			{editing !== null && (
+			{editing !== null && !gone && (
 				<GlossaryEditDialog
+					key={editing.source ?? ""}
 					novel={novel}
-					entry={editing.entry}
+					entry={edited}
 					sourceLang={learned.sourceLang}
 					busy={busyText(activity?.kind === "run" ? activity : null, lockText(lock) !== null)}
 					onClose={() => setEditing(null)}

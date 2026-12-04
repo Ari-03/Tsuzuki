@@ -1,10 +1,13 @@
 // `/n/$novel/import`: the import page (DESIGN sections 8 and 9). Two drop
 // zones, raw and fan translation, upload to the import route, which saves the
-// files inside the novel folder and imports them under the novel's lock.
+// files inside the novel folder and imports them under the novel's lock. The
+// receipt keeps chapter numbers only; their titles are looked up as they may
+// be shown now, again whenever the novel's revision moves (U39).
 
 import { createFileRoute, getRouteApi, Link, useRouter } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Side } from "../../../../../src/core/types.ts";
+import { getImportTitles } from "../../../api/novel.ts";
 import { Button } from "../../../components/button.tsx";
 import { Card } from "../../../components/card.tsx";
 import { DropZone } from "../../../components/drop-zone.tsx";
@@ -52,9 +55,47 @@ async function upload(novel: string, chosen: Record<Side, File[]>, minChars: num
 	}
 }
 
+type Titles = Awaited<ReturnType<typeof getImportTitles>>;
+
+/**
+ * The titles of the receipt's first and last chapters as they may be shown at
+ * `revision`, or null until that answer is in. A title from an older revision
+ * is never returned, so one withdrawn since (a chapter blocked by a terminal
+ * command, say) leaves the page as soon as the layout sees the new revision.
+ */
+function useReceiptTitles(novel: string, sides: ImportedSide[] | null, revision: string) {
+	const chapters = useMemo(
+		() =>
+			(sides ?? []).flatMap(({ side, first, last }) =>
+				[...new Set([first, last])].flatMap((index) => (index === null ? [] : [{ side, index }])),
+			),
+		[sides],
+	);
+	const [answer, setAnswer] = useState<{
+		chapters: typeof chapters;
+		revision: string;
+		titles: Titles;
+	} | null>(null);
+	useEffect(() => {
+		if (chapters.length === 0) return;
+		let live = true;
+		getImportTitles({ data: { novel, chapters } })
+			.then((titles) => {
+				if (live) setAnswer({ chapters, revision, titles });
+			})
+			.catch(() => {
+				// The receipt then gives the counts alone; the next revision asks again.
+			});
+		return () => {
+			live = false;
+		};
+	}, [novel, chapters, revision]);
+	return answer?.chapters === chapters && answer.revision === revision ? answer.titles : null;
+}
+
 function ImportPage() {
 	const { novel } = Route.useParams();
-	const { summary, lock } = layout.useLoaderData();
+	const { summary, lock, revision } = layout.useLoaderData();
 	const { activity } = useNovelEvents();
 	const router = useRouter();
 	const [chosen, setChosen] = useState<Record<Side, File[]>>({ raw: [], human: [] });
@@ -62,6 +103,10 @@ function ImportPage() {
 	const [sending, setSending] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [result, setResult] = useState<ImportedSide[] | null>(null);
+	const titles = useReceiptTitles(novel, result, revision);
+	const titleOf = (side: Side) =>
+		titles &&
+		((index: number) => titles.find((t) => t.side === side && t.index === index)?.title ?? null);
 
 	const chapters = summary.error === null ? summary.chapters : null;
 	const epubChosen = SIDES.some((side) => chosen[side].some(isEpub));
@@ -159,7 +204,9 @@ function ImportPage() {
 						{result.map((side) => (
 							<li key={side.side}>
 								<h3 className="font-medium text-ink text-sm">{SIDE_TITLES[side.side]}</h3>
-								<p className="mt-1 text-ink leading-relaxed">{importResultText(side)}</p>
+								<p className="mt-1 text-ink leading-relaxed">
+									{importResultText(side, titleOf(side.side))}
+								</p>
 								{side.skipped.length > 0 && (
 									<details className="mt-2 text-sm" open={side.skipped.length <= 6}>
 										<summary className="cursor-pointer text-ink-soft">

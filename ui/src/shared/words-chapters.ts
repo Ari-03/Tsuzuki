@@ -5,7 +5,15 @@
 
 import type { getChapters } from "../api/chapters.ts";
 import type { FanWithheld } from "../server/chapters.ts";
-import { count, type Explanation, languageName, modelText, plural, usd } from "./words.ts";
+import {
+	blockedPlanText,
+	count,
+	type Explanation,
+	languageName,
+	modelText,
+	plural,
+	usd,
+} from "./words.ts";
 
 /** One row of the chapter table, as the server sends it. */
 export type ChapterRow = Awaited<ReturnType<typeof getChapters>>[number];
@@ -205,16 +213,23 @@ export function sendToWords(index: number, engine: string): StartWords {
 	};
 }
 
-/** The plan line of a start dialog: how many chapters go, the estimate and the model. */
+/**
+ * The plan line of a start dialog: how many chapters are sent, the estimate
+ * and the model, and how many are recorded as blocked at no cost.
+ */
 export function planText(plan: {
 	jobs: number;
+	blocked: number;
 	estimateUsd: number;
 	choice: { engine: string; model: string; effort: string };
 }): string {
-	if (plan.jobs === 0) {
+	const blocked = blockedPlanText(plan.blocked);
+	if (plan.jobs === 0 && plan.blocked === 0) {
 		return "There is nothing to send: this may have changed since the page loaded. Close this and look again.";
 	}
-	return `${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd, false)}, with ${modelText(plan.choice)}.`;
+	if (plan.jobs === 0) return `Nothing is sent. ${blocked}`;
+	const sent = `Sends ${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd, false)}, with ${modelText(plan.choice)}.`;
+	return blocked === "" ? sent : `${sent} ${blocked}`;
 }
 
 /** In place of the plan line while the server works it out. */

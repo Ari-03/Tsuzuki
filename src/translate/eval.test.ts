@@ -1,12 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Workspace } from "../core/store.ts";
 import type { AlignmentGroup } from "../core/types.ts";
 import { EngineError } from "../engines/engine.ts";
 import { createFakeEngine } from "../engines/fake.ts";
 import { clearanceGate } from "../engines/gate.ts";
-import { planJudge, releasedEvalRun, translateStep, writeEvalReport } from "./index.ts";
+import {
+	evalStampPath,
+	planJudge,
+	releasedEvalRun,
+	translateStep,
+	withdrawEvalRecord,
+	writeEvalReport,
+} from "./index.ts";
 import { chapterInBody, cleanTranslation, makeBook, providerOf, rawChapter } from "./test-book.ts";
 
 const signal = new AbortController().signal;
@@ -340,11 +347,7 @@ describe("U30: the judge plan counts what the report judges", () => {
 		const step = translateStep(ws, providerOf(createFakeEngine()), 1, evalOptions(ws));
 		expect(step.jobs.map((j) => j.rawIndex)).toEqual([4]);
 		expect(step.needsPrepass).toEqual([5]);
-		const plan = planJudge(ws, {
-			choice: ws.config.translate,
-			judge: judgeChoice(ws),
-			translating: new Set([4]),
-		});
+		const plan = planJudge(ws, { choice: ws.config.translate, judge: judgeChoice(ws), step });
 		expect(plan.calls).toBe(0);
 		expect(plan.groups).toEqual({ eligible: 0, scored: 0 });
 	});
@@ -384,11 +387,7 @@ describe("U30: the judge plan counts what the report judges", () => {
 					},
 				});
 				const step = translateStep(ws, providerOf(primary), run, evalOptions(ws));
-				const plan = planJudge(ws, {
-					choice: ws.config.translate,
-					judge: judgeChoice(ws),
-					translating: new Set(step.jobs.map((j) => j.rawIndex)),
-				});
+				const plan = planJudge(ws, { choice: ws.config.translate, judge: judgeChoice(ws), step });
 				for (const job of step.jobs) await step.worker(job, signal).catch(() => undefined);
 				const judge = createFakeEngine({
 					id: "openai-api",
@@ -404,4 +403,32 @@ describe("U30: the judge plan counts what the report judges", () => {
 			}
 		},
 	);
+});
+
+test("U38: a round-2 stamp is withdrawn down to its chapters' numbers and still reads as older", async () => {
+	const { ws, cleanup } = makeBook("zh", { raw: 2, human: 1 });
+	cleanups.push(cleanup);
+	const numbers = {
+		rawIndex: 1,
+		status: "done",
+		engine: "claude-api",
+		model: "claude-opus-5-5",
+		costUsd: 0.2,
+		costIsEstimate: false,
+	} as const;
+	const path = evalStampPath(ws.paths.evalDir, 3);
+	mkdirSync(ws.paths.evalDir, { recursive: true });
+	const stamp = { ...numbers, text: "Old text.", problems: ["Old problem."], warnings: [] };
+	writeFileSync(path, JSON.stringify({ generation: 0, chapters: [stamp] }));
+
+	expect(await withdrawEvalRecord(ws, 3)).toBe(false);
+	const record = readFileSync(path, "utf8");
+	expect(record).not.toContain("Old text.");
+	expect(record).not.toContain("Old problem.");
+	expect(releasedEvalRun(ws, 3)).toEqual({
+		current: false,
+		reason: "it was made by an older Tsuzuki",
+		facts: null,
+		chapters: [numbers],
+	});
 });

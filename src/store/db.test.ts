@@ -651,3 +651,36 @@ describe("while another process writes", () => {
 		await exited;
 	});
 });
+
+describe("snapshot", () => {
+	let dir: string;
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "tsuzuki-snapshot-"));
+	});
+	afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+	test("every read inside sees one state, though another connection commits between them", () => {
+		const path = join(dir, "tsuzuki.db");
+		const reader = openStore(path);
+		const writer = openStore(path);
+		writer.setMeta("probe", "before");
+		const seen = reader.snapshot(() => {
+			const first = reader.getMeta("probe");
+			writer.setMeta("probe", "after");
+			return [first, reader.getMeta("probe")];
+		});
+		expect(seen).toEqual(["before", "before"]);
+		expect(reader.getMeta("probe")).toBe("after");
+		reader.close();
+		writer.close();
+	});
+
+	test("inside a transaction of its own store it runs as part of it", () => {
+		const store = openStore(":memory:");
+		store.replaceChapters("raw", [
+			{ side: "raw", index: 1, title: "t", text: "x", sourceRef: "1.txt", sha256: "a" },
+		]);
+		expect(store.snapshot(() => store.snapshot(() => store.chapterCount("raw")))).toBe(1);
+		store.close();
+	});
+});

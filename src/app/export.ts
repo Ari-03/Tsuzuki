@@ -1,15 +1,17 @@
 // Rewrites out/chapters/*.md and builds the EPUB from released text only
-// (ADR 0002). The CLI's `export` and translate's EPUB rebuilds call it;
-// `exportNovel` adds the remembered "fan-translated chapters first" choice.
-// The caller decides about the lock. An EPUB is published with a manifest of
-// what it holds, and `epubState` is the one read of whether it may be served.
+// (ADR 0002). The CLI's `export`, the web Build and translate's EPUB rebuilds
+// call it; `exportNovel` adds the remembered "fan-translated chapters first"
+// choice. Every caller holds the novel's lock, so no build can publish an EPUB
+// that `withdrawUnreleased` removed meanwhile. An EPUB is published with a
+// manifest of what it holds, and `epubState` is the one read of whether it may
+// be served.
 
 import { createHash } from "node:crypto";
 import { readdir, readFile, rename, rm } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { readInside } from "../core/fs.ts";
 import type { Store, TranslationInfo, Workspace } from "../core/store.ts";
-import type { ChapterNotes } from "../core/types.ts";
+import type { Chapter, ChapterNotes } from "../core/types.ts";
 import {
 	chapterFileName,
 	chapterTitle,
@@ -18,7 +20,7 @@ import {
 	writeEpubTemp,
 } from "../ingest/index.ts";
 import { rangeOf } from "../translate/chapters.ts";
-import { translateStart } from "../translate/index.ts";
+import { translateStart, withdrawEvalRecord } from "../translate/index.ts";
 
 /** Options of `exportBook`. `epubPath` null writes the workspace's default EPUB. */
 export type ExportOptions = { withHuman: boolean; epubPath: string | null };
@@ -35,7 +37,8 @@ export type EpubCounts = {
 
 /**
  * One item of text in an EPUB: a machine chapter by its translation row's id,
- * or a fan chapter by its text's sha256. Placeholders hold no text and are no item.
+ * or a fan chapter by the sha256 of its title and text (`fanItemHash`), since
+ * the EPUB embeds both. Placeholders hold no text and are no item.
  */
 export type EpubItem = { raw: number; row: number } | { human: number; sha256: string };
 
@@ -75,7 +78,13 @@ const CHAPTER_FILE = /^\d{4,}\.md$/;
 // One meta row per EPUB path, so `export --epub` elsewhere never vouches for the default file.
 const buildKey = (path: string) => `epub_build:${resolve(path)}`;
 
-const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+
+// A fan chapter's identity in a manifest: its title and its text, both of which the EPUB
+// embeds (U43). `Chapter.sha256` covers the text alone, so a manifest from before this names
+// its fan items by another hash and reads as invalid.
+const fanItemHash = ({ title, text }: Pick<Chapter, "title" | "text">) =>
+	sha256(JSON.stringify([title, text]));
 
 const COUNT_KINDS = ["human", "translated", "flagged", "refused", "blocked", "pending"] as const;
 
@@ -121,7 +130,8 @@ function stillReleased(store: Store, item: EpubItem): boolean {
 		const info = store.translationInfo(item.raw, "translate");
 		return info?.released === true && info.id === item.row;
 	}
-	return store.releasedChapter("human", item.human)?.sha256 === item.sha256;
+	const chapter = store.releasedChapter("human", item.human);
+	return chapter !== null && fanItemHash(chapter) === item.sha256;
 }
 
 /** One chapter of the book, what it counts as, and the item of text it holds (null for a placeholder). */
@@ -162,10 +172,13 @@ const hasText = (info: TranslationInfo | null) =>
  * is never silent. With `withHuman`, released fan chapters come first; a fan
  * chapter of a pair that is not released is a placeholder (blocked when a raw
  * chapter of its pair is blocked, pending while one is not checked yet), and
- * one outside any pair is left out (H7).
+ * one outside any pair is left out (H7). Read in one `store.snapshot`.
  */
 export function bookContents(workspace: Workspace, withHuman: boolean): BookContents | null {
-	const { store } = workspace;
+	return workspace.store.snapshot(() => readBook(workspace.store, withHuman));
+}
+
+function readBook(store: Store, withHuman: boolean): BookContents | null {
 	const infos = store.listTranslations("translate");
 	if (!infos.some((info) => info.released)) return null;
 	const rawIndexes = new Set(store.listChapters("raw").map((c) => c.index));
@@ -240,7 +253,7 @@ export function bookContents(workspace: Workspace, withHuman: boolean): BookCont
 						title: chapter.title,
 						markdown: `# ${chapter.title}\n\n${chapter.text}`,
 						kind: "human",
-						item: { human: chapter.index, sha256: chapter.sha256 },
+						item: { human: chapter.index, sha256: fanItemHash(chapter) },
 					},
 				];
 			}
@@ -269,8 +282,8 @@ export function bookContents(workspace: Workspace, withHuman: boolean): BookCont
 
 /**
  * Writes a markdown file for every released `done` or `flagged` translation,
- * deletes every other chapter file (the owner's own files are kept), and
- * builds the EPUB from `bookContents`. The file is written to a temp file, its
+ * runs `withdrawUnreleased` (so every other chapter file goes; the owner's own
+ * files are kept), and builds the EPUB from `bookContents`. The file is written to a temp file, its
  * manifest is saved, and then it is renamed into place: any interleaving of
  * two builds, or a crash between the two steps, leaves a file and a manifest
  * whose hashes differ, which `epubState` reads as invalid. Builds nothing, and
@@ -290,14 +303,7 @@ export async function exportBook(
 			await writeChapterFile(paths.chaptersDir, chapter, rawCount);
 		}
 	}
-	// Checked file by file, so a chapter a running translate just saved keeps its file.
-	for (const name of await readdir(paths.chaptersDir).catch(() => [])) {
-		if (!CHAPTER_FILE.test(name)) continue;
-		const index = Number.parseInt(name, 10);
-		const info = store.translationInfo(index, "translate");
-		const keep = name === chapterFileName(index, rawCount) && hasText(info) && info?.released;
-		if (!keep) await rm(join(paths.chaptersDir, name), { force: true });
-	}
+	await withdrawUnreleased(workspace);
 	if (contents === null) {
 		store.setMeta(buildKey(epubPath), "");
 		store.setMeta(buildKey(paths.epub), "");
@@ -327,7 +333,9 @@ export async function exportBook(
  * The one read of a built EPUB (default: the workspace's). Loads the bytes
  * once through `readInside`; the file is valid when they hash to the
  * manifest's sha256 and every item is still released, and up to date when a
- * build with the remembered choice would hold the same items and counts.
+ * build with the remembered choice would hold the same items and counts. The
+ * manifest, the item checks and the build-now comparison are one
+ * `store.snapshot`, so the answer holds for one state of the database (U45).
  */
 export function epubState(workspace: Workspace, path = workspace.paths.epub): EpubState {
 	const { store, config } = workspace;
@@ -338,16 +346,84 @@ export function epubState(workspace: Workspace, path = workspace.paths.epub): Ep
 		return { kind: "invalid" };
 	}
 	if (bytes === null) return { kind: "none" };
-	const manifest = readManifest(store, path);
-	if (manifest === null || sha256(bytes) !== manifest.sha256) return { kind: "invalid" };
-	if (!manifest.items.every((item) => stillReleased(store, item))) return { kind: "invalid" };
-	const now = bookContents(workspace, config.export.withHuman);
-	const upToDate =
-		now !== null &&
-		manifest.withHuman === config.export.withHuman &&
-		JSON.stringify(now.items) === JSON.stringify(manifest.items) &&
-		JSON.stringify(now.counts) === JSON.stringify(manifest.counts);
-	return { kind: "valid", upToDate, name: basename(path), bytes, manifest };
+	const hash = sha256(bytes);
+	return store.snapshot((): EpubState => {
+		const manifest = readManifest(store, path);
+		if (manifest === null || hash !== manifest.sha256) return { kind: "invalid" };
+		if (!manifest.items.every((item) => stillReleased(store, item))) return { kind: "invalid" };
+		const now = bookContents(workspace, config.export.withHuman);
+		const upToDate =
+			now !== null &&
+			manifest.withHuman === config.export.withHuman &&
+			JSON.stringify(now.items) === JSON.stringify(manifest.items) &&
+			JSON.stringify(now.counts) === JSON.stringify(manifest.counts);
+		return { kind: "valid", upToDate, name: basename(path), bytes, manifest };
+	});
+}
+
+/**
+ * Removes every file the owner can open directly that holds text no longer
+ * released (U38): each chapter file in out/chapters/ without a released
+ * `done` or `flagged` row (the owner's own files are kept), the workspace's
+ * EPUB when `epubState` is `invalid`, and the eval copies (`report-<runId>.md`
+ * and `eval/<runId>/`) of a run whose published record is not current, or a
+ * side file whose group is not released now. Such a record is rewritten down
+ * to its numbers (`withdrawEvalRecord`), which the page still shows. Checked
+ * file by file, so a chapter a running translate just saved keeps its file.
+ * Call it under the novel's lock: `driveStep` runs it at the end of every
+ * run, `importSides` and `alignNovel` at their end, `exportBook` in every build.
+ */
+export async function withdrawUnreleased(workspace: Workspace): Promise<void> {
+	const { store, paths } = workspace;
+	const rawCount = store.chapterCount("raw");
+	for (const name of await readdir(paths.chaptersDir).catch(() => [])) {
+		if (!CHAPTER_FILE.test(name)) continue;
+		const index = Number.parseInt(name, 10);
+		const info = store.translationInfo(index, "translate");
+		const keep = name === chapterFileName(index, rawCount) && hasText(info) && info?.released;
+		if (!keep) await rm(join(paths.chaptersDir, name), { force: true });
+	}
+
+	if (epubState(workspace).kind === "invalid") await rm(paths.epub, { force: true });
+
+	const runs = new Set<number>();
+	for (const name of await readdir(paths.evalDir).catch(() => [])) {
+		const run = /^(?:report-)?(\d+)(?:\.md|\.json)?$/.exec(name)?.[1];
+		if (run !== undefined) runs.add(Number(run));
+	}
+	const alignment = store.getAlignment();
+	// A side file is named by its group's first raw chapter, and quotes the whole group.
+	const groupReleased = (rawFrom: number) =>
+		alignment.some(
+			({ raw, human }) =>
+				raw?.from === rawFrom &&
+				human !== null &&
+				rangeOf(raw.from, raw.to).every((i) => store.releasedChapter("raw", i) !== null) &&
+				rangeOf(human.from, human.to).every((i) => store.releasedChapter("human", i) !== null),
+		);
+	for (const runId of runs) {
+		const sideDir = join(paths.evalDir, String(runId));
+		if (!(await currentEvalRecord(workspace, runId))) {
+			await rm(join(paths.evalDir, `report-${runId}.md`), { force: true });
+			await rm(sideDir, { recursive: true, force: true });
+			continue;
+		}
+		for (const name of await readdir(sideDir).catch(() => [])) {
+			if (!CHAPTER_FILE.test(name) || !groupReleased(Number.parseInt(name, 10))) {
+				await rm(join(sideDir, name), { force: true });
+			}
+		}
+	}
+}
+
+// True when run `runId`'s published eval record is current; one that is not is rewritten down
+// to its numbers. A record that leads out of the novel folder, or cannot be read, is not current.
+async function currentEvalRecord(workspace: Workspace, runId: number): Promise<boolean> {
+	try {
+		return await withdrawEvalRecord(workspace, runId);
+	} catch {
+		return false;
+	}
 }
 
 /** Options of `exportNovel`. `withHuman` null keeps the choice tsuzuki.json last saved. */

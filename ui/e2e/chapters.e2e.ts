@@ -261,7 +261,7 @@ describe("chapters", () => {
 		let before = app.fake.calls.length;
 		await page.getByRole("button", { name: "Redo this chapter…" }).click();
 		let dialog = page.getByRole("dialog", { name: "Redo chapter 12" });
-		await dialog.getByText(/^1 chapter, estimated \$/).waitFor();
+		await dialog.getByText(/^Sends 1 chapter, estimated \$/).waitFor();
 		await dialog.getByText(/^No budget: this run can spend without a cap\./).waitFor();
 		await dialog.getByRole("button", { name: "Redo the chapter" }).click();
 		const end = page.getByRole("region", { name: "Last run" });
@@ -278,7 +278,7 @@ describe("chapters", () => {
 		before = app.fake.calls.length;
 		await page.getByRole("button", { name: "Redo flagged chapters…" }).click();
 		dialog = page.getByRole("dialog", { name: "Redo the flagged chapters" });
-		await dialog.getByText(/^2 chapters, estimated \$/).waitFor();
+		await dialog.getByText(/^Sends 2 chapters, estimated \$/).waitFor();
 		await dialog.getByRole("button", { name: "Redo 2 chapters" }).click();
 		await end.getByText("Translate finished. 2 chapters saved.").waitFor({ timeout: 15_000 });
 		expect(translatedSince(before).sort((a, b) => a - b)).toEqual([15, 20]);
@@ -301,7 +301,7 @@ describe("chapters", () => {
 		await dialog
 			.getByText("Chapters not translated yet are left alone.", { exact: false })
 			.waitFor();
-		await dialog.getByText(/^2 chapters, estimated \$/).waitFor();
+		await dialog.getByText(/^Sends 2 chapters, estimated \$/).waitFor();
 		await dialog.getByRole("button", { name: "Redo 2 chapters" }).click();
 		const end = page.getByRole("region", { name: "Last run" });
 		await end.getByText("Translate finished. 2 chapters saved.").waitFor({ timeout: 15_000 });

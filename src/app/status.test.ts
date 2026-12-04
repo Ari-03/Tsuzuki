@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { fakeEngines, prepareNovel, tsuzuki } from "../../tests/e2e/helpers.ts";
 import type { EngineProvider } from "../engines/engine.ts";
 import { openWorkspace } from "../store/index.ts";
-import { statusReport } from "./status.ts";
+import { setAsideChapters, statusReport } from "./status.ts";
 
 let novel: string;
 let cleanup = () => {};
@@ -66,6 +66,23 @@ test("translated rows that are no longer released are set aside, and pending aga
 		expect(exported.stderr).toContain(
 			"2 translated chapters are set aside until translate runs again.",
 		);
+	} finally {
+		workspace.close();
+	}
+});
+
+test("U48: a stale row outside the translate range, such as one fan text covers now, is not set aside", () => {
+	const workspace = openWorkspace(novel);
+	try {
+		const before = setAsideChapters(workspace.store);
+		const saved = workspace.store.latestTranslation(11, "translate");
+		if (!saved) throw new Error("chapter 11 was not translated");
+		const { id: _, ...row } = saved;
+		// Raw chapter 1 has fan text, so translate never acts on it: a stale row there stays stale.
+		workspace.store.saveTranslation({ ...row, rawIndex: 1, generation: 0 }, []);
+		expect(workspace.store.translationInfo(1, "translate")?.released).toBe(false);
+		expect(setAsideChapters(workspace.store)).toEqual(before);
+		expect(statusReport(workspace, engines).chapters.translate.setAside).toBe(before.length);
 	} finally {
 		workspace.close();
 	}

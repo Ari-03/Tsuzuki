@@ -2,19 +2,29 @@
 // match its manifest and every item of text in it is still released.
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
-import { BOOKS, fakeEngines, HUMAN, prepareNovel, RAW, tsuzuki } from "../../tests/e2e/helpers.ts";
+import {
+	BOOKS,
+	fakeEngines,
+	HUMAN,
+	prepareNovel,
+	RAW,
+	reply,
+	tsuzuki,
+} from "../../tests/e2e/helpers.ts";
 import type { Workspace } from "../core/store.ts";
 import type { Chapter, ChapterNotes, Translation } from "../core/types.ts";
 import { ZERO_USAGE } from "../core/types.ts";
 import { chapterFileName } from "../ingest/index.ts";
-import { initWorkspace, openWorkspace } from "../store/index.ts";
+import { initWorkspace, openStore, openWorkspace } from "../store/index.ts";
+import { evalStampPath, publishEval, releasedEvalRun } from "../translate/eval-stamp.ts";
 import { writeChapterOutput } from "../translate/output.ts";
-import { epubState, exportBook, exportNovel } from "./export.ts";
+import { epubState, exportBook, exportNovel, withdrawUnreleased } from "./export.ts";
 
 async function spineTexts(path: string): Promise<string[]> {
 	const epub = await Epub.from(path, { readonly: true });
@@ -27,6 +37,11 @@ async function spineTexts(path: string): Promise<string[]> {
 }
 
 const BLOCKED = HUMAN + 1;
+// A fan item's identity in a manifest: its title and its text (U43).
+const fanHash = (title: string, text: string) =>
+	createHash("sha256")
+		.update(JSON.stringify([title, text]))
+		.digest("hex");
 const machineLine = (n: number) => BOOKS.zh.human(n)[0] ?? "";
 
 describe("exportBook after a translated chapter is blocked (the pipeline)", () => {
@@ -87,6 +102,106 @@ describe("exportBook after a translated chapter is blocked (the pipeline)", () =
 	});
 });
 
+describe("withdrawal after a clearance change outside a run (U38)", () => {
+	const { engines } = fakeEngines("zh");
+	let root = "";
+	let novel = "";
+	let cleanup = () => {};
+
+	beforeEach(async () => {
+		({ root, novel, cleanup } = await prepareNovel("zh", engines));
+		for (const args of [["eval"], ["translate"], ["export"]]) {
+			const result = await tsuzuki([...args, "-C", novel], engines);
+			if (result.code !== 0) throw new Error(result.stderr);
+		}
+	});
+	afterEach(() => cleanup());
+
+	// Every file the owner can open directly that holds released text: the chapter files, the
+	// EPUB, and the eval run's markdown copy and side-by-side files.
+	function ownerFiles(): string[] {
+		const workspace = openWorkspace(novel);
+		try {
+			const { chaptersDir, epub, evalDir } = workspace.paths;
+			const runs = readdirSync(evalDir).filter((name) => /^\d+$/.test(name));
+			return [
+				...readdirSync(chaptersDir).map((name) => join(chaptersDir, name)),
+				...(existsSync(epub) ? [epub] : []),
+				...readdirSync(evalDir)
+					.filter((name) => name.endsWith(".md"))
+					.map((name) => join(evalDir, name)),
+				...runs.flatMap((run) =>
+					readdirSync(join(evalDir, run)).map((name) => join(evalDir, run, name)),
+				),
+			];
+		} finally {
+			workspace.close();
+		}
+	}
+
+	const expectSomeOfEach = (files: string[]) => {
+		expect(files.some((f) => f.endsWith(".epub"))).toBe(true);
+		expect(files.some((f) => /chapters\/\d+\.md$/.test(f))).toBe(true);
+		expect(files.some((f) => /eval\/\d+\/\d+\.md$/.test(f))).toBe(true);
+		expect(files.some((f) => /eval\/report-\d+\.md$/.test(f))).toBe(true);
+	};
+
+	test("a reimport that changes a raw chapter removes every file holding text set aside", async () => {
+		expectSomeOfEach(ownerFiles());
+		writeFileSync(join(root, "raw", "11.txt"), "第十一章\n\n新的文字。");
+		const result = await tsuzuki(["import", "-C", novel, "--raw", join(root, "raw")], engines);
+		expect(result.code).toBe(0);
+		expect(ownerFiles()).toEqual([]);
+	});
+
+	test("a run that ends paused on a clearance change removes every file holding text set aside", async () => {
+		expectSomeOfEach(ownerFiles());
+		// The judge names minors: the eval pauses for clearance-changed. An eval writes no
+		// chapter file or EPUB, so only the run's own ending can withdraw them.
+		const refusing = fakeEngines("zh", (request) =>
+			request.purpose === "eval-judge"
+				? { kind: "refusal", category: "involves a minor" }
+				: reply("zh", request),
+		);
+		const result = await tsuzuki(["eval", "--judge", "-C", novel], refusing.engines);
+		expect(refusing.fake.calls.some((c) => c.purpose === "eval-judge")).toBe(true);
+		expect(result.stdout).toContain("eval paused: raw chapter");
+		expect(ownerFiles()).toEqual([]);
+	});
+
+	test("an alignment change removes every file holding text set aside", async () => {
+		expectSomeOfEach(ownerFiles());
+		const result = await tsuzuki(["align", "-C", novel, "--set", "raw:9-10=human:9-10"], engines);
+		expect(result.code).toBe(0);
+		expect(ownerFiles()).toEqual([]);
+	});
+});
+
+describe("tsuzuki export and the novel's lock", () => {
+	const { engines } = fakeEngines("zh");
+	let novel = "";
+	let cleanup = () => {};
+
+	beforeAll(async () => {
+		({ novel, cleanup } = await prepareNovel("zh", engines));
+		const translated = await tsuzuki(["translate", "-C", novel], engines);
+		if (translated.code !== 0) throw new Error(translated.stderr);
+	});
+	afterAll(() => cleanup());
+
+	test("a bare export waits for no one: it is refused while another command holds the novel", async () => {
+		const holder = openWorkspace(novel, { exclusive: "flag" });
+		try {
+			const result = await tsuzuki(["export", "-C", novel], engines);
+			expect(result.code).not.toBe(0);
+			expect(result.stderr).toContain("Another tsuzuki command (flag");
+		} finally {
+			holder.close();
+		}
+		expect((await tsuzuki(["export", "-C", novel], engines)).code).toBe(0);
+	});
+});
+
 // A novel built straight through the store: raw 1-13, fan 1-10 paired 1:1,
 // every raw chapter checked clean, and raw 11-13 translated with a prompt hash.
 describe("epubState", () => {
@@ -136,7 +251,8 @@ describe("epubState", () => {
 	});
 	const restampAll = () => {
 		for (let i = HUMAN + 1; i <= RAW; i++) {
-			expect(workspace.store.restampTranslation(i, "translate", `prompt-${i}`)).toBe(true);
+			const { store } = workspace;
+			expect(store.restampTranslation(i, "translate", `prompt-${i}`, store.clearance())).toBe(true);
 		}
 	};
 
@@ -183,7 +299,10 @@ describe("epubState", () => {
 		expect(Buffer.from(state.bytes).equals(readFileSync(workspace.paths.epub))).toBe(true);
 		expect(state.manifest.withHuman).toBe(true);
 		expect(state.manifest.counts).toMatchObject({ human: HUMAN, translated: RAW - HUMAN });
-		expect(state.manifest.items).toContainEqual({ human: 9, sha256: "human-9" });
+		expect(state.manifest.items).toContainEqual({
+			human: 9,
+			sha256: fanHash("human 9", "Fan text 9"),
+		});
 		const row11 = workspace.store.translationInfo(11, "translate")?.id;
 		expect(state.manifest.items).toContainEqual({ raw: 11, row: row11 ?? -1 });
 	});
@@ -287,6 +406,133 @@ describe("epubState", () => {
 		expect(epubState(workspace)).toMatchObject({ kind: "invalid" });
 	});
 
+	test("U43: a fan chapter whose title changed, its text not, makes the file invalid", async () => {
+		const { store } = workspace;
+		await exportBook(workspace, { withHuman: true, epubPath: null });
+		const groups = store.getAlignment();
+		// Same text, new title: the file still embeds the old one.
+		store.replaceChapters(
+			"human",
+			Array.from({ length: HUMAN }, (_, i) =>
+				i + 1 === 9 ? { ...chapter("human", 9), title: "A new title" } : chapter("human", i + 1),
+			),
+		);
+		store.saveAlignment(groups);
+		restampAll();
+		expect(store.releasedChapter("human", 9)?.title).toBe("A new title");
+		expect(epubState(workspace).kind).toBe("invalid");
+	});
+
+	test("U43: a manifest that names fan chapters by their text alone reads as invalid", async () => {
+		const { store, paths } = workspace;
+		await exportBook(workspace, { withHuman: true, epubPath: null });
+		const key = `epub_build:${resolve(paths.epub)}`;
+		const manifest = JSON.parse(store.getMeta(key) ?? "{}");
+		manifest.items = manifest.items.map((item: { human?: number }) =>
+			item.human === undefined ? item : { human: item.human, sha256: `human-${item.human}` },
+		);
+		store.setMeta(key, JSON.stringify(manifest));
+		expect(epubState(workspace).kind).toBe("invalid");
+	});
+
+	test("U45: a write from another connection during the read cannot mix two states into one answer", async () => {
+		const { store, paths } = workspace;
+		await exportBook(workspace, { withHuman: false, epubPath: null });
+		// Another connection saves a new row for raw 11 just as the last item is checked: the
+		// file's row 11 is no longer released after that write. One answer must hold for one
+		// state: valid and up to date before the write, invalid after it.
+		const writer = openStore(paths.database);
+		let wrote = false;
+		const racing: Workspace = {
+			...workspace,
+			store: {
+				...store,
+				translationInfo: (rawIndex, purpose) => {
+					if (rawIndex === RAW && !wrote) {
+						wrote = true;
+						writer.saveTranslation(row(11, writer.startRun("translate")), []);
+					}
+					return store.translationInfo(rawIndex, purpose);
+				},
+			},
+		};
+		try {
+			const state = epubState(racing);
+			expect(wrote).toBe(true);
+			expect(state.kind === "invalid" || (state.kind === "valid" && state.upToDate)).toBe(true);
+		} finally {
+			writer.close();
+		}
+	});
+
+	test("withdrawUnreleased keeps what is released and removes the rest", async () => {
+		const { store, paths } = workspace;
+		await exportBook(workspace, { withHuman: true, epubPath: null });
+		writeFileSync(join(paths.chaptersDir, "notes.md"), "The owner's file.");
+		const facts = {
+			chapters: 0,
+			models: null,
+			measuredUsd: 0,
+			perChapterUsd: null,
+			per1kUsd: null,
+			cacheShare: null,
+			leftChapters: 0,
+			projectedUsd: null,
+			hasEstimate: false,
+		};
+		const runId = store.startRun("eval");
+		const chapter = {
+			rawIndex: 9,
+			status: "done",
+			engine: "claude-api",
+			model: "claude-opus-5-5",
+			costUsd: 0.1,
+			costIsEstimate: false,
+		} as const;
+		const quoted = { text: "Eval text 9.", problems: ["Problem 9."], warnings: ["Warning 9."] };
+		const report = {
+			generation: store.clearance(),
+			markdown: "# Report quoting chapter 9",
+			facts,
+			chapters: [{ ...chapter, ...quoted }],
+		};
+		await publishEval(workspace, runId, report, [
+			{ name: "0009.md", content: "Group 9." },
+			{ name: "0012.md", content: "No such group." },
+		]);
+		const side = (name: string) => join(paths.evalDir, String(runId), name);
+
+		await withdrawUnreleased(workspace);
+		expect(epubState(workspace).kind).toBe("valid");
+		expect(existsSync(join(paths.chaptersDir, chapterFileName(11, RAW)))).toBe(true);
+		expect(existsSync(join(paths.chaptersDir, "notes.md"))).toBe(true);
+		expect(existsSync(side("0009.md"))).toBe(true);
+		expect(existsSync(side("0012.md"))).toBe(false);
+
+		store.saveNotes(notes(9, true));
+		await withdrawUnreleased(workspace);
+		expect(existsSync(paths.epub)).toBe(false);
+		expect(existsSync(join(paths.chaptersDir, chapterFileName(11, RAW)))).toBe(false);
+		expect(existsSync(join(paths.chaptersDir, "notes.md"))).toBe(true);
+		expect(existsSync(join(paths.evalDir, String(runId)))).toBe(false);
+		expect(existsSync(join(paths.evalDir, `report-${runId}.md`))).toBe(false);
+		// The record stays as its numbers alone (U38): the page still shows them, nothing else is on disk.
+		const record = readFileSync(evalStampPath(paths.evalDir, runId), "utf8");
+		for (const text of ["# Report", "Eval text 9.", "Problem 9.", "Warning 9."]) {
+			expect(record).not.toContain(text);
+		}
+		expect(releasedEvalRun(workspace, runId)).toEqual({
+			current: false,
+			reason: expect.any(String),
+			facts,
+			chapters: [chapter],
+		});
+		expect(readdirSync(paths.evalDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+		// A second withdrawal leaves the numbers as they are.
+		await withdrawUnreleased(workspace);
+		expect(readFileSync(evalStampPath(paths.evalDir, runId), "utf8")).toBe(record);
+	});
+
 	test("U20: a drained job saved under an old generation writes no chapter file and removes the old one", async () => {
 		const { store, paths } = workspace;
 		const file = join(paths.chaptersDir, chapterFileName(12, RAW));
@@ -311,7 +557,7 @@ describe("epubState", () => {
 		writeFileSync(join(paths.chaptersDir, "0005.md"), "# Old\n\nLeft over.");
 		writeFileSync(join(paths.chaptersDir, "notes.md"), "The owner's file.");
 		store.saveNotes(notes(4, true));
-		expect(store.restampTranslation(11, "translate", "prompt-11")).toBe(true);
+		expect(store.restampTranslation(11, "translate", "prompt-11", store.clearance())).toBe(true);
 		await exportBook(workspace, { withHuman: false, epubPath: null });
 		expect([11, 12, 13].map((i) => existsSync(file(i)))).toEqual([true, false, false]);
 		expect(existsSync(join(paths.chaptersDir, "0005.md"))).toBe(false);

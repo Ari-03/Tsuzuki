@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { RunSnapshot } from "../../../src/core/run.ts";
 import type { RunEnd } from "./events.ts";
 import {
+	budgetLine,
 	busyText,
 	type LastRun,
 	lastRunText,
@@ -96,10 +97,19 @@ describe("words for the pipeline page", () => {
 	});
 
 	test("a plan gives the chapters and the estimate, or says there is nothing to send", () => {
-		expect(planText({ jobs: 462, estimateUsd: 16.6 })).toBe(
-			"462 chapters, estimated $16.60. A rough estimate until the first chapters finish.",
+		expect(planText({ jobs: 462, blocked: 0, estimateUsd: 16.6 })).toBe(
+			"Sends 462 chapters, estimated $16.60. A rough estimate until the first chapters finish.",
 		);
-		expect(planText({ jobs: 0, estimateUsd: 0 })).toMatch(/^Nothing to send/);
+		expect(planText({ jobs: 0, blocked: 0, estimateUsd: 0 })).toMatch(/^Nothing to send/);
+		expect(planText({ jobs: 3, blocked: 2, estimateUsd: 0.1 })).toBe(
+			"Sends 3 chapters, estimated $0.100. 2 chapters are recorded as blocked at no cost: the content check blocks them, so nothing is sent.",
+		);
+		expect(planText({ jobs: 0, blocked: 1, estimateUsd: 0 })).toMatch(
+			/^Nothing is sent\. 1 chapter is recorded as blocked at no cost/,
+		);
+		expect(budgetLine(12)).toBe(
+			"The run pauses when this novel's spend reaches the budget of $12.00.",
+		);
 		expect(needsPrepassText(0)).toBeNull();
 		expect(needsPrepassText(1)).toBe(
 			"1 chapter has no current notes and will be skipped. Run the prepass first to include it.",

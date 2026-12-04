@@ -54,7 +54,10 @@ describe("import", () => {
 
 		const result = page.getByRole("region", { name: "Imported" });
 		await result.getByText(/^Imported 13 raw chapters, from “.+” to “.+”\.$/).waitFor();
-		await result.getByText(/^Imported 10 fan-translated chapters\.$/).waitFor();
+		// No fan chapter is cleared before its pair is checked (H7), so each is named by its number.
+		await result
+			.getByText("Imported 10 fan-translated chapters, from chapter 1 to chapter 10.")
+			.waitFor();
 		await result.getByText("notes.pdf").waitFor();
 		await result.getByText(/only \.epub, \.txt, \.md, \.html and \.htm files are read/).waitFor();
 		await page.getByText(`Now imported: ${RAW} raw chapters.`).waitFor();
@@ -71,6 +74,47 @@ describe("import", () => {
 		}
 		// The owner's files are only read.
 		expect([hashes(rawDir), hashes(humanDir)]).toEqual(before);
+		expect(app.errors).toEqual([]);
+	});
+
+	test("U39: a title blocked after the import leaves the open receipt at the next revision poll", async () => {
+		const id = await app.makeNovel("created", "imp-withdrawn", "Withdrawn Novel");
+		const { page } = app;
+		await page.goto(`${app.url}/n/${id}/import`);
+		const rawDir = join(fixtures.root, "raw");
+		const rawFiles = readdirSync(rawDir)
+			.filter((name) => name.endsWith(".txt"))
+			.map((name) => join(rawDir, name));
+		await page.getByLabel("Raw novel: choose files").setInputFiles(rawFiles);
+		const importButton = page.getByRole("button", { name: "Import", exact: true });
+		while (!(await importButton.isEnabled())) await Bun.sleep(20);
+		await importButton.click();
+		const result = page.getByRole("region", { name: "Imported" });
+		await result.getByText(`Imported ${RAW} raw chapters, from “第1章” to “第${RAW}章”.`).waitFor();
+
+		// A terminal command's content check blocks the last chapter while the receipt is open.
+		const workspace = openWorkspace(join(app.library, id));
+		try {
+			workspace.store.saveNotes({
+				rawIndex: RAW,
+				summary: "",
+				terms: [],
+				contentFlags: {
+					sexualContent: "explicit",
+					minorsInSexualContent: true,
+					checkRefused: false,
+				},
+				model: "claude-haiku-5-5",
+				generation: workspace.store.clearance(),
+				promptHash: null,
+			});
+		} finally {
+			workspace.close();
+		}
+		await result
+			.getByText(`Imported ${RAW} raw chapters, from “第1章” to chapter ${RAW}.`)
+			.waitFor({ timeout: 10_000 });
+		expect(await page.content()).not.toContain(`第${RAW}章`);
 		expect(app.errors).toEqual([]);
 	});
 

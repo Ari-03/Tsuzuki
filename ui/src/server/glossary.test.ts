@@ -277,6 +277,71 @@ test("U29: a clash with a learned entry hidden by a stale bundle names nothing f
 	expect(bundle(novel).entries).toEqual(before.entries.map((e) => (e === sect ? withAlias : e)));
 });
 
+test("U44: a hand-broken glossary names nothing from it while the bundle is stale", async () => {
+	const { novel } = await learnedNovel();
+	const path = `${novel}/learned/glossary.json`;
+	const good = readFileSync(path, "utf8");
+	const { entries } = bundle(novel);
+	const sect = bundle(novel).entry("青云宗");
+	if (!sect) throw new Error("the fixture has no 青云宗");
+	const twice = `${JSON.stringify({ version: 1, sourceLang: "zh", entries: [...entries, sect] }, null, 2)}\n`;
+	// The learned entry's source left unquoted, as a slip in an editor would.
+	const unparsable = good.replace(`"${sect.source}"`, sect.source);
+	const errorOf = (edit: GlossaryEdit) => {
+		const workspace = openWorkspace(novel);
+		try {
+			checkGlossaryChange(workspace, { save: edit });
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		} finally {
+			workspace.close();
+		}
+		return null;
+	};
+
+	// While the bundle is current, everything in it may be shown, so the fault is named.
+	writeFileSync(path, twice);
+	expect(errorOf(newTerm())).toContain(`${sect.source} is listed twice.`);
+
+	writeFileSync(path, good);
+	expect((await tsuzuki(["translate", "-C", novel, "--concurrency", "1"], refusing)).code).toBe(0);
+	expect(bundle(novel).stamp).not.toBe(bundle(novel).clearance);
+	for (const broken of [twice, unparsable]) {
+		writeFileSync(path, broken);
+		const text = errorOf(newTerm());
+		expect(text).toBe(GLOSSARY_REFUSALS.unreadableWhileStale);
+		for (const leaked of [sect.source, sect.rendering, sect.source.slice(0, 1)]) {
+			expect(text).not.toContain(leaked);
+		}
+		const saved = await locked(novel, (workspace) => saveGlossaryEntry(workspace, newTerm())).catch(
+			(e: unknown) => (e instanceof Error ? e.message : String(e)),
+		);
+		expect(saved).toBe(GLOSSARY_REFUSALS.unreadableWhileStale);
+		expect(readFileSync(path, "utf8")).toBe(broken);
+	}
+});
+
+test("U44: the glossary page refuses an unparsable glossary with a sentence that quotes nothing from it", async () => {
+	const { novel } = await learnedNovel();
+	const path = `${novel}/learned/glossary.json`;
+	writeFileSync(path, readFileSync(path, "utf8").replace(`"青云宗"`, "青云宗"));
+	const workspace = openWorkspace(novel);
+	try {
+		let text = "";
+		try {
+			learnedView(workspace);
+		} catch (error) {
+			text = error instanceof Error ? error.message : String(error);
+		}
+		expect(text).toBe(
+			"learned/glossary.json in the novel folder is not valid JSON. Fix it by hand, or run learn again to write it.",
+		);
+		expect(text).not.toContain("青");
+	} finally {
+		workspace.close();
+	}
+});
+
 test("U23: a glossary file linked out of the novel is refused and none of its text is read", async () => {
 	const { root, novel } = await learnedNovel();
 	const secret = "外面的秘密";

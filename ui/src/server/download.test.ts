@@ -71,7 +71,14 @@ const row = (rawIndex: number, runId: number): Translation => ({
 // Every machine row raised to the current generation, so only the fan chapters can make a file invalid.
 const restampAll = () => {
 	for (let i = HUMAN + 1; i <= RAW; i++) {
-		expect(workspace.store.restampTranslation(i, "translate", `prompt-${i}`)).toBe(true);
+		expect(
+			workspace.store.restampTranslation(
+				i,
+				"translate",
+				`prompt-${i}`,
+				workspace.store.clearance(),
+			),
+		).toBe(true);
 	}
 };
 

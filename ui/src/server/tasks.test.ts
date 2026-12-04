@@ -21,7 +21,7 @@ import { decodeImportReply } from "../shared/imports.ts";
 import { novelDir } from "./library.ts";
 import { createRunManager, type RunManager } from "./runs.ts";
 import { createTasks, type Settings } from "./tasks.ts";
-import { alignmentView } from "./views.ts";
+import { alignmentView, importTitles } from "./views.ts";
 
 const NOVEL = "novel"; // the folder makeFixtures puts the novel in, inside its temp root
 
@@ -109,8 +109,8 @@ describe("import by upload", () => {
 			["raw", RAW],
 			["human", HUMAN],
 		]);
-		expect(sides[0]?.first).toBe("第1章");
-		expect(sides[0]?.last).toBe(`第${RAW}章`);
+		expect(sides[0]?.first).toBe(1);
+		expect(sides[0]?.last).toBe(RAW);
 		expect(sides[0]?.skipped.map((s) => s.sourceRef)).toEqual(["notes.pdf"]);
 		expect(sides[0]).not.toHaveProperty("path");
 		expect(read(novel, ({ store }) => store.chapterCount("raw"))).toBe(RAW);
@@ -124,7 +124,7 @@ describe("import by upload", () => {
 		});
 	});
 
-	test("U24: the reply names no title of a blocked chapter", async () => {
+	test("U24, U39: the reply names no title; the receipt's lookup withholds a blocked one", async () => {
 		const { root, novel } = await emptyNovel();
 		const { tasks } = over(root);
 		const upload = () =>
@@ -150,10 +150,18 @@ describe("import by upload", () => {
 			workspace.close();
 		}
 		const sides = await upload();
-		expect(sides).toMatchObject([{ side: "raw", chapters: RAW, first: "第1章", last: null }]);
+		expect(sides).toMatchObject([{ side: "raw", chapters: RAW, first: 1, last: RAW }]);
 		const reply = JSON.stringify({ ok: true, sides });
-		expect(reply).not.toContain(`第${RAW}章`);
+		expect(reply).not.toContain("第");
 		expect(decodeImportReply(JSON.parse(reply))).toEqual({ ok: true, sides });
+		const refs = [
+			{ side: "raw", index: 1 },
+			{ side: "raw", index: RAW },
+		] as const;
+		expect(read(novel, (workspace) => importTitles(workspace, [...refs]))).toEqual([
+			{ side: "raw", index: 1, title: "第1章" },
+			{ side: "raw", index: RAW, title: null },
+		]);
 	});
 
 	test("a bad upload is refused before the lock is taken", async () => {
@@ -175,6 +183,33 @@ describe("import by upload", () => {
 		expect(String(error)).toContain("No chapters were found in the files for the raw novel");
 		expect(String(error)).not.toContain("--min-chars");
 		expect(read(novel, ({ store }) => store.chapterCount("raw"))).toBe(0);
+	});
+
+	test("U38: an upload that changes a raw chapter removes every file holding text set aside", async () => {
+		const { root, novel } = await preparedNovel();
+		const engines = fakeEngines("zh").engines;
+		for (const args of [["eval"], ["translate"], ["export"]]) {
+			expect((await tsuzuki([...args, "-C", novel], engines)).code).toBe(0);
+		}
+		// The chapter files, the EPUB, and the eval run's markdown copy and side files.
+		const ownerFiles = () =>
+			read(novel, ({ paths }) => [
+				...readdirSync(paths.chaptersDir),
+				...(existsSync(paths.epub) ? ["book.epub"] : []),
+				...readdirSync(paths.evalDir, { recursive: true, encoding: "utf8" }).filter((name) =>
+					name.endsWith(".md"),
+				),
+			]);
+		const before = ownerFiles();
+		expect(before).toContain("book.epub");
+		expect(before.some((name) => /^\d+\.md$/.test(name))).toBe(true);
+		expect(before.some((name) => /^report-\d+\.md$/.test(name))).toBe(true);
+		expect(before.some((name) => /^\d+\/\d+\.md$/.test(name))).toBe(true);
+
+		writeFileSync(join(root, "raw", "11.txt"), "第十一章\n\n新的文字。");
+		const { tasks } = over(root, engines);
+		await tasks.importUploads(NOVEL, { raw: folderFiles(root, "raw"), human: [], minChars: null });
+		expect(ownerFiles()).toEqual([]);
 	});
 });
 
@@ -239,33 +274,52 @@ describe("export", () => {
 	});
 	afterAll(() => cleanup());
 
-	test("builds the EPUB and remembers a changed choice", async () => {
+	test("builds the EPUB and remembers a changed choice, each build a locked task", async () => {
 		const { tasks, events } = over(root);
 		const epub = read(novel, ({ paths }) => paths.epub);
 		const machineOnly = await tasks.buildEpub(NOVEL, false);
-		// The remembered choice did not change, so no lock was taken and no task shown.
-		expect(events.filter((e) => e.type !== "hello")).toEqual([]);
 		expect(readFileSync(epub).subarray(0, 2).toString()).toBe("PK");
 		const withHuman = await tasks.buildEpub(NOVEL, true);
 		expect(withHuman.chapters).toBe(machineOnly.chapters + HUMAN);
 		expect(read(novel, ({ config }) => config.export.withHuman)).toBe(true);
-		expect(ends(events).map((end) => [end.command, end.outcome])).toEqual([["export", "done"]]);
+		expect(ends(events).map((end) => [end.command, end.outcome])).toEqual([
+			["export", "done"],
+			["export", "done"],
+		]);
+		expect(lockStatus(novel)).toBeNull();
 	});
 
-	test("two Build presses at once both finish with a whole book", async () => {
+	test("Build takes the novel's lock, as tsuzuki export does: refused while a terminal command holds it", async () => {
 		const { tasks } = over(root);
 		const remembered = read(novel, ({ config }) => config.export.withHuman);
-		const [first, second] = await Promise.all([
+		const terminal = openWorkspace(novel, { exclusive: "translate" });
+		try {
+			await expect(tasks.buildEpub(NOVEL, remembered)).rejects.toThrow(
+				"Another tsuzuki command (translate",
+			);
+		} finally {
+			terminal.close();
+		}
+		expect((await tasks.buildEpub(NOVEL, remembered)).chapters).toBeGreaterThan(0);
+	});
+
+	test("a second Build press while one builds is refused in plain words; the first finishes", async () => {
+		const { tasks } = over(root);
+		const remembered = read(novel, ({ config }) => config.export.withHuman);
+		const [first, second] = await Promise.allSettled([
 			tasks.buildEpub(NOVEL, remembered),
 			tasks.buildEpub(NOVEL, remembered),
 		]);
-		expect(second).toEqual(first);
+		expect(first.status).toBe("fulfilled");
+		expect(second.status === "rejected" && String(second.reason)).toContain(
+			"Tsuzuki is still busy with export on this novel.",
+		);
 		const epub = read(novel, ({ paths }) => paths.epub);
-		expect(readFileSync(epub).subarray(0, 2).toString()).toBe("PK");
+		expect(read(novel, (w) => epubState(w).kind)).toBe("valid");
 		expect(readdirSync(dirname(epub)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
 	});
 
-	test("Build works while a translate run rebuilds the EPUB too; an overlap is caught, not prevented", async () => {
+	test("Build during a run is refused with the run's sentence; the run rebuilds the EPUB itself", async () => {
 		const { root: other, novel: dir } = await preparedNovel();
 		const slow = createFakeEngine({ delayMs: 200, respond: (r) => reply("zh", r) });
 		const { runs, tasks } = over(other, () => ({ kind: "ready", engine: slow }));
@@ -278,9 +332,11 @@ describe("export", () => {
 			run: { concurrency: 1 },
 		});
 		await waitFor(() => read(dir, ({ store }) => store.listTranslations("translate").length > 0));
-		expect((await tasks.buildEpub(NOVEL, false)).chapters).toBeGreaterThan(0);
-		// Whatever the order of the two builds, the file is one a manifest vouches for, or invalid.
-		expect(["valid", "invalid"]).toContain(read(dir, (w) => epubState(w).kind));
+		await expect(tasks.buildEpub(NOVEL, false)).rejects.toThrow(
+			"A translate run is already going for this novel.",
+		);
+		await waitFor(() => runs.activity(NOVEL) === null);
+		expect(read(dir, (w) => epubState(w).kind)).toBe("valid");
 	});
 
 	test("with nothing translated there is no book to build", async () => {

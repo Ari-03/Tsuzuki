@@ -92,9 +92,26 @@ const issueText = (error: z.ZodError) => error.issues[0]?.message ?? "";
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-// The glossary on disk, checked. Refuses before learn, for a link that leads
-// out of the novel folder, and when the file does not pass the check.
-function readGlossary(workspace: Workspace): Glossary {
+// What of the bundle the owner may see (`releasedLearned`): whether it is current, and
+// which entries it hides. A bundle that cannot be read releases nothing.
+function released(workspace: Workspace) {
+	try {
+		const { current, glossary } = releasedLearned(workspace);
+		const shown = new Set(glossary.map((entry) => entry.source));
+		return { current, hidden: (entry: GlossaryEntry) => !shown.has(entry.source) };
+	} catch {
+		return { current: false, hidden: () => true };
+	}
+}
+
+type Released = ReturnType<typeof released>;
+
+// The glossary on disk, checked, and what of it is released. Refuses before
+// learn, for a link that leads out of the novel folder, and when the file does
+// not pass the check. While the bundle is not released, the file may hold terms
+// the owner cannot see, and a parse or check error can quote one, so the
+// refusal is one sentence that names nothing from the file (U44).
+function readGlossary(workspace: Workspace): { glossary: Glossary; bundle: Released } {
 	let bytes: Buffer | null;
 	try {
 		bytes = readInside(workspace.paths.root, workspace.paths.glossary);
@@ -102,22 +119,18 @@ function readGlossary(workspace: Workspace): Glossary {
 		throw new Error(unreadableText(messageOf(error)));
 	}
 	if (bytes === null) throw new Error(GLOSSARY_REFUSALS.notLearned);
+	const bundle = released(workspace);
+	const unreadable = (detail: string) =>
+		new Error(bundle.current ? unreadableText(detail) : GLOSSARY_REFUSALS.unreadableWhileStale);
 	let json: unknown;
 	try {
 		json = JSON.parse(bytes.toString("utf8"));
 	} catch (error) {
-		throw new Error(unreadableText(messageOf(error)));
+		throw unreadable(messageOf(error));
 	}
 	const parsed = glossarySchema.safeParse(json);
-	if (!parsed.success) throw new Error(unreadableText(issueText(parsed.error)));
-	return parsed.data;
-}
-
-// Whether the bundle is current, and which entries `releasedLearned` hides from the owner.
-function released(workspace: Workspace) {
-	const { current, glossary } = releasedLearned(workspace);
-	const shown = new Set(glossary.map((entry) => entry.source));
-	return { current, hidden: (entry: GlossaryEntry) => !shown.has(entry.source) };
+	if (!parsed.success) throw unreadable(issueText(parsed.error));
+	return { glossary: parsed.data, bundle };
 }
 
 // The changed glossary, sorted and checked as a whole.
@@ -137,13 +150,12 @@ async function writeGlossary(workspace: Workspace, glossary: Glossary): Promise<
 
 // The glossary with `edit` applied, and the saved entry. Throws the refusals; writes nothing.
 function edited(workspace: Workspace, edit: GlossaryEdit) {
-	const glossary = readGlossary(workspace);
+	const { glossary, bundle } = readGlossary(workspace);
 	const source = tidy(edit.source);
 	const rendering = edit.rendering.trim();
 	if (source === "") throw new Error(GLOSSARY_REFUSALS.noSource);
 	if (rendering === "") throw new Error(GLOSSARY_REFUSALS.noRendering);
 
-	const bundle = released(workspace);
 	// A refusal that would name an entry the owner cannot see names nothing.
 	const clash = (entry: GlossaryEntry, text: string) =>
 		new Error(bundle.hidden(entry) ? GLOSSARY_REFUSALS.hiddenClash : text);
@@ -183,7 +195,7 @@ function edited(workspace: Workspace, edit: GlossaryEdit) {
 
 // The glossary without the entry for `source`. Throws the refusals; writes nothing.
 function without(workspace: Workspace, source: string): Glossary {
-	const glossary = readGlossary(workspace);
+	const { glossary } = readGlossary(workspace);
 	const current = glossary.entries.find((entry) => entry.source === tidy(source));
 	if (!current) throw new Error(goneText(tidy(source)));
 	if (current.origin !== "manual") throw new Error(GLOSSARY_REFUSALS.onlyManual);

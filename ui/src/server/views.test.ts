@@ -224,11 +224,13 @@ describe("novelSummary", () => {
 	test("a readable novel has its counts", () => {
 		const summary = novelSummary("novel", root);
 		if (summary.error !== null) throw new Error(summary.error);
+		// The holdout change above raised the generation, so every translated chapter is
+		// set aside until translate runs again, and none counts as translated (U49).
 		expect(summary).toMatchObject({
 			title: "Test zh",
 			sourceLang: "zh",
 			chapters: { raw: RAW, human: HUMAN },
-			translate: { translated: RAW - HUMAN, total: RAW - HUMAN },
+			translate: { translated: 0, total: RAW - HUMAN },
 			lock: null,
 		});
 	});

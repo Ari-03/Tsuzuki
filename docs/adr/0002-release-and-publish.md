@@ -20,7 +20,7 @@ Raw text is released on "not blocked" and human text on "known clean". The diffe
 
 A raise makes every translation stale, and stale rows are work for translate. Buying the whole book again on every flag is not acceptable.
 
-ADR 0001 already has the answer for notes: a reply is a function of its prompt, so it may be reused whenever a prompt built now, from data that is current now, hashes the same. Translations get the same column, `translations.prompt_hash`, holding the sha256 of the prefix and body that produced the saved text. Before listing jobs, the translate step builds each stale row's prompt as it would send it now. When the hash is the row's, `restampTranslation` raises the row to the current generation without a call.
+ADR 0001 already has the answer for notes: a reply is a function of its prompt, so it may be reused whenever a prompt built now, from data that is current now, hashes the same. Translations get the same column, `translations.prompt_hash`, holding the sha256 of the prefix and body that produced the saved text. Before listing jobs, the translate step builds each stale row's prompt as it would send it now. When the hash is the row's, `restampTranslation` raises the row to that generation without a call. The step passes the generation it built the prompt at, and the write happens only while the counter still equals it, so a raise that lands between the comparison and the write leaves the row stale.
 
 The hash leaves out the model choice. Whether text may be shown depends on what the prompt carried, not on which model answered.
 
@@ -32,9 +32,15 @@ A row saved with a retry note never matches, because the comparison prompt has n
 
 The EPUB's stamp was the generation of its build. That is wrong in both directions. A chapter blocked at its first check raises nothing, so a file holding its fan translation stayed valid. And a file whose rows were all restamped is fine but read as stale.
 
-The record becomes a manifest: the sha256 of the file, and every item of text in it, as `{ raw, row }` for a machine chapter (the translation row's id) or `{ human, sha256 }` for a fan chapter. The file is valid when its bytes hash to the manifest's value and every item is still released. It is up to date when the items also equal what a build would hold now.
+The record becomes a manifest: the sha256 of the file, and every item of text in it, as `{ raw, row }` for a machine chapter (the translation row's id) or `{ human, sha256 }` for a fan chapter, where the hash covers the chapter's title and text, since the file embeds both. A manifest from before that rule names fan chapters by their text alone, so it reads as invalid. The file is valid when its bytes hash to the manifest's value and every item is still released. It is up to date when the items also equal what a build would hold now. Both are decided inside one read transaction (`store.snapshot`), so the answer holds for one state of the database.
 
-The hash also settles which build a file belongs to. The manifest is written, then the file is renamed into place. Any interleaving of two builds, in one process or several, or a crash between the two steps, leaves either a matching pair or a mismatch, and a mismatch is invalid. No build lock is needed.
+The hash also settles which build a file belongs to. The manifest is written, then the file is renamed into place. Any interleaving of two builds, in one process or several, or a crash between the two steps, leaves either a matching pair or a mismatch, and a mismatch is invalid.
+
+## Withdrawal
+
+Release reads guard what Tsuzuki shows. The owner also opens files directly: `out/chapters/NNNN.md`, the EPUB, and an eval run's `.md` copy and side files. `withdrawUnreleased(workspace)` is the one function that removes those whose text is no longer released: a chapter file without a released `done` or `flagged` row, the EPUB when `epubState` is `invalid`, and an eval run's copies when its record is not current (a side file also when its group is not released now). A record that is not current is itself rewritten down to its numbers (cost facts, chapter statuses and costs), since its markdown, chapter text and findings may quote a chapter blocked since. It runs under the novel's lock at the end of every run whatever its outcome, at the end of import and align, and inside every build.
+
+A build that started before a withdrawal could rename its file into place after it, and bring back an EPUB that was just removed. So every builder holds the novel's lock: `tsuzuki export`, the web Build, and translate's rebuilds inside its run. The manifest still matters, for a crash between the manifest and the rename, and for a file the owner replaced.
 
 The eval report keeps a generation stamp, because nothing restamps a judge's quotes. Its content moves into the stamp file, so the report and its record are one atomic write.
 
@@ -46,7 +52,7 @@ The eval report keeps a generation stamp, because nothing restamps a judge's quo
 
 **Restamp by components (prefix hash, context chapter list).** Rejected. That is the per-artifact basis ADR 0001 removed. The prompt hash needs no list of inputs.
 
-**Serialize EPUB builds with a lock.** Rejected. A bare export takes no lock today so it can run beside a translate, and translate rebuilds the EPUB itself. Detecting a mismatch is simpler than making every builder wait, and it also covers a crash.
+**Serialize EPUB builds with a lock.** First rejected: a bare export took no lock so it could run beside a translate, and the manifest detects a mismatch. Adopted with withdrawal (above): a late build would otherwise publish a file withdrawn meanwhile. A bare export now waits for a running command, like every other command that writes to the novel folder.
 
 **Allowlist raw text for display too.** Rejected. The owner could not read an imported book until learn and the prepass had run.
 
@@ -56,4 +62,5 @@ The eval report keeps a generation stamp, because nothing restamps a judge's quo
 - A changed alignment or holdout changes the learned bundle and so the prefix. No row restamps and every translated chapter is bought again. The start dialog shows that count and cost first.
 - Fan chapters are shown and exported only after their raw pair has been checked.
 - Rows saved before schema 5 have no prompt hash and cannot be restamped.
-- Two overlapping EPUB builds can leave an invalid file. The page says to build it again.
+- `tsuzuki export` fails while another command holds the novel. A crash between the manifest and the rename leaves an invalid file, and the page says to build it again.
+- **Known limit.** `readInside` resolves the real path and then opens it, so a folder on that path swapped for a link between the two could still redirect the read; under the local, single-user threat model only the owner can do that.

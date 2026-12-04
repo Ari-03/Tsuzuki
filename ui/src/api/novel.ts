@@ -12,6 +12,7 @@ import {
 	evalReport,
 	evalReports,
 	exportView,
+	importTitles,
 	learnedView,
 	pipelineView,
 	revisionView,
@@ -53,6 +54,19 @@ export const getAlignment = createServerFn({ method: "GET" })
 export const getLearned = createServerFn({ method: "GET" })
 	.validator(NovelInput)
 	.handler(({ data }) => readNovel(data.novel, learnedView));
+
+/** The titles an import receipt names, as they may be shown now; null for one that may not. */
+export const getImportTitles = createServerFn({ method: "GET" })
+	.validator(
+		NovelInput.extend({
+			chapters: z
+				.array(z.object({ side: z.enum(["raw", "human"]), index: z.number().int().positive() }))
+				.max(4),
+		}),
+	)
+	.handler(({ data }) =>
+		readNovel(data.novel, (workspace) => importTitles(workspace, data.chapters)),
+	);
 
 /** The eval runs that wrote a report, newest first. */
 export const getEvalReports = createServerFn({ method: "GET" })

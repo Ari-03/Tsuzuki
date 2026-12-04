@@ -94,9 +94,15 @@ export const NO_EPUB_YET =
 export const WITH_HUMAN_HINT =
 	"The book then starts with the fan translation and goes on with Tsuzuki's chapters where it ends. Without it, the book holds only Tsuzuki's chapters. Your choice is remembered for later builds.";
 
-/** Why Build waits: a changed choice is saved to the novel's settings, which a run is using. */
-export const CHOICE_DURING_RUN =
-	"A run is going, so the choice cannot be changed now. Build with the remembered choice, or wait until the run ends.";
+/**
+ * Why Build waits. A build takes the novel's lock, as `tsuzuki export` does,
+ * and a run or another change in this window holds it; a translate run builds
+ * the EPUB again by itself as it goes.
+ */
+export const buildWaitsText = (run: boolean) =>
+	run
+		? "A run is going, so the EPUB can be built once it ends. A translate run builds it again by itself as it goes."
+		: "Tsuzuki is busy with another change to this novel, so the EPUB can be built once that is done.";
 
 /** After chapters were saved since the last build. */
 export const STALE_EPUB =

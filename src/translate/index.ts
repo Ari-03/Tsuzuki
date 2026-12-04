@@ -21,6 +21,7 @@ export {
 	releasedEvalRun,
 	type SavedEvalChapter,
 	savedEvalChapter,
+	withdrawEvalRecord,
 } from "./eval-stamp.ts";
 export { writeChapterOutput } from "./output.ts";
 export {

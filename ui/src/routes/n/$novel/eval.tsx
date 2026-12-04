@@ -257,6 +257,8 @@ function StartDialog({
 	const request = { command: "eval", judge, run: {} } as const;
 	const { state: planState, replan } = usePlan(novel, request);
 	const plan = planState.kind === "ready" ? planState.plan : null;
+	// The budget the run starts under, as the plan states it once there is one.
+	const budget = plan === null ? spend : { ...spend, budgetUsd: plan.budgetUsd };
 	const { start, error, pending: starting } = useStart(novel, onClose, replan);
 
 	return (
@@ -303,8 +305,8 @@ function StartDialog({
 					)}
 				</>
 			)}
-			<p className={spend.budgetUsd === null ? "text-ochre" : "text-ink-soft"}>
-				{budgetLine(spend)}
+			<p className={budget.budgetUsd === null ? "text-ochre" : "text-ink-soft"}>
+				{budgetLine(budget)}
 			</p>
 			<label className="flex items-start gap-2.5 pt-1">
 				<input

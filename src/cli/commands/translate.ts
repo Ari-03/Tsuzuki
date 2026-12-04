@@ -67,18 +67,35 @@ export function asUsage<T>(fn: () => T): T {
 	}
 }
 
-/** Prints what a run would do without calling any engine. */
+/**
+ * Prints what a run would do without calling any engine: the chapters it
+ * sends, those it records as blocked without a call, the estimate, and the
+ * budget it runs under.
+ */
 function printDryRun(cli: CliContext, plan: TranslatePlan): number {
 	const warning = needsPrepassWarning(plan.needsPrepass);
 	if (warning !== null) warn(cli, warning);
 	const { choice } = plan;
 	print(
 		cli,
-		`Dry run: ${plan.jobs} chapters to translate with ${choice.engine} · ${choice.model} · ${choice.effort}.`,
+		`Dry run: ${plan.jobs} chapters to translate, sent to ${choice.engine} · ${choice.model} · ${choice.effort}.`,
 	);
+	if (plan.blocked > 0) {
+		const one = plan.blocked === 1;
+		print(
+			cli,
+			`${plan.blocked} ${one ? "chapter is" : "chapters are"} recorded as blocked at no cost: the content check blocks ${one ? "it" : "them"}, so nothing is sent.`,
+		);
+	}
 	print(
 		cli,
 		`Estimated cost: ${formatUsd(plan.estimateUsd)} (a rough estimate; measured costs replace it once chapters finish).`,
+	);
+	print(
+		cli,
+		plan.budgetUsd === null
+			? "Budget: none, so this run can spend without a cap."
+			: `Budget: ${formatUsd(plan.budgetUsd)} on this novel's total spend; the run pauses when it is reached.`,
 	);
 	if (plan.restamped + plan.retranslated > 0) {
 		print(

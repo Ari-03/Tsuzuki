@@ -23,6 +23,8 @@ const stem = (name: string) => basename(name, extname(name));
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
+// `sha256` covers the text alone: the store compares titles on their own, and an EPUB
+// manifest names a fan chapter by its title and text together (app/export.ts).
 const toChapters = (side: Side, drafts: Draft[]): Chapter[] =>
 	drafts.map((draft, i) => ({ side, index: i + 1, ...draft, sha256: sha256(draft.text) }));
 

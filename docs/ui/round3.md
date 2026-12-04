@@ -58,7 +58,7 @@ The generation is no longer in the EPUB's record. It is implied: a flag makes ev
 Closes:
 
 - **U21, first half.** A first block does not raise the generation, but `releasedChapter` for the pair's fan chapter is null from that moment, so the item check fails and the download is refused.
-- **U27, and the build-during-translate partial.** Two builds that overlap, in one process or several, end with a file and a manifest from different builds at worst. Their hashes differ, the file is invalid, and the page says to build again. Nothing has to serialize builds, so the in-process queue and the "not while translate runs" refusal are deleted.
+- **U27, and the build-during-translate partial.** Two builds that overlap, in one process or several, end with a file and a manifest from different builds at worst. Their hashes differ, the file is invalid, and the page says to build again. Nothing has to serialize builds, so the in-process queue and the "not while translate runs" refusal are deleted. *Superseded in round 4:* withdrawal (U38) needs every build under the novel's lock, so builds are serialized after all; see [round4.md](round4.md).
 - **U22**, the atomic half: a report and its stamp can no longer be two files from two writes.
 
 ### B4. Run end: the clearance check sits where a run can end
@@ -338,7 +338,7 @@ Failing-first tests:
 2. **Fan chapters show only once their raw pair is checked.** The reader's fan column and the EPUB's fan chapters need clean notes on every raw chapter of the pair. Before learn has run, the reader shows the raw text and "the fan translation shows once this chapter is checked". The import receipt shows fan titles only on a later reimport, never on the first.
 3. **After a flag, `out/` is emptied until translate runs again.** The run-end export finds no released row, so it removes the chapter files and the EPUB. They come back, mostly without cost, at the next translate.
 4. **Rows saved before this round have no prompt hash.** They are translated again after the next raise. No real book has been translated yet.
-5. **Overlapping EPUB builds are detected, not prevented.** The loser is an invalid file and a "build it again" line. Preventing them would need a second lock that a bare `export` takes, which today takes none.
+5. **Overlapping EPUB builds are detected, not prevented.** The loser is an invalid file and a "build it again" line. Preventing them would need a second lock that a bare `export` takes, which today takes none. *Superseded in round 4:* every build, a bare `export` included, now takes the novel's lock ([round4.md](round4.md)).
 
 ## 6. As built
 

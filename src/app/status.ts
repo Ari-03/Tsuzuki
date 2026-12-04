@@ -35,11 +35,19 @@ export type StatusReport = {
 	engines: EngineReadiness[];
 };
 
-/** Raw chapters whose translate row has text that is not released: set aside until translate runs again. */
+/**
+ * Raw chapters in the translate range whose translate row has text that is
+ * not released: set aside until translate runs again. A stale row before the
+ * range (fan text covers that chapter now) is not counted, since no
+ * translate run acts on it.
+ */
 export function setAsideChapters(store: Store): number[] {
+	const start = translateStart(store.getAlignment());
 	return store
 		.listTranslations("translate")
-		.filter((t) => !t.released && (t.status === "done" || t.status === "flagged"))
+		.filter(
+			(t) => t.rawIndex >= start && !t.released && (t.status === "done" || t.status === "flagged"),
+		)
 		.map((t) => t.rawIndex);
 }
 

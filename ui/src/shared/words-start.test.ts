@@ -21,9 +21,13 @@ import {
 describe("a judged eval", () => {
 	test("never says nothing is sent while the judge has groups to score", () => {
 		const judge = { calls: 2, estimateUsd: 0.04, groups: { eligible: 3, scored: 1 } };
-		expect(evalPlanText({ jobs: 0, estimateUsd: 0, judge })).not.toContain("nothing is sent");
-		expect(evalPlanText({ jobs: 0, estimateUsd: 0, judge })).toContain("none is translated again");
-		expect(planText({ jobs: 0, estimateUsd: 0, judge })).toBe(
+		expect(evalPlanText({ jobs: 0, blocked: 0, estimateUsd: 0, judge })).not.toContain(
+			"nothing is sent",
+		);
+		expect(evalPlanText({ jobs: 0, blocked: 0, estimateUsd: 0, judge })).toContain(
+			"none is translated again",
+		);
+		expect(planText({ jobs: 0, blocked: 0, estimateUsd: 0, judge })).toBe(
 			"No chapter to translate: every one is already done.",
 		);
 		expect(judgePlanText(judge)).toBe(
@@ -33,8 +37,10 @@ describe("a judged eval", () => {
 
 	test("says so when the judge has scored everything already", () => {
 		const judge = { calls: 0, estimateUsd: 0, groups: { eligible: 3, scored: 3 } };
-		expect(evalPlanText({ jobs: 0, estimateUsd: 0, judge })).toContain("nothing is sent");
-		expect(planText({ jobs: 0, estimateUsd: 0, judge })).toMatch(/^Nothing to send/);
+		expect(evalPlanText({ jobs: 0, blocked: 0, estimateUsd: 0, judge })).toContain(
+			"nothing is sent",
+		);
+		expect(planText({ jobs: 0, blocked: 0, estimateUsd: 0, judge })).toMatch(/^Nothing to send/);
 		expect(judgePlanText(judge)).toBe(
 			"The second model has already scored these chapters, so it is not asked again.",
 		);
@@ -75,7 +81,7 @@ test("the clearance card's link to the Alignment page says why", () => {
 
 test("no new sentence names a CLI command", () => {
 	const sentences = [
-		evalPlanText({ jobs: 0, estimateUsd: 0, judge: { calls: 1 } }),
+		evalPlanText({ jobs: 0, blocked: 0, estimateUsd: 0, judge: { calls: 1 } }),
 		judgePlanText({ calls: 1, estimateUsd: 0.01, groups: { eligible: 1, scored: 0 } }),
 		judgePlanText({ calls: 0, estimateUsd: 0, groups: { eligible: 0, scored: 0 } }),
 		JUDGE_HINT,

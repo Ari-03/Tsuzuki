@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import * as words from "./words-export.ts";
 import {
+	buildWaitsText,
 	builtText,
-	CHOICE_DURING_RUN,
 	contentLines,
 	epubInvalidText,
 	fileSize,
@@ -52,8 +52,11 @@ describe("export words", () => {
 			"This EPUB is not the file its last build recorded, or it holds something that may not be shown now. Build it again to download it.",
 		);
 		expect(epubInvalidText).not.toMatch(/translat/i);
-		expect(CHOICE_DURING_RUN).not.toMatch(/translat/i);
-		// Builds may overlap a translate run now; nothing refuses them for it.
+		// Build waits for any run or change that holds the lock, and says why in plain words.
+		expect(buildWaitsText(true)).toBe(
+			"A run is going, so the EPUB can be built once it ends. A translate run builds it again by itself as it goes.",
+		);
+		expect(buildWaitsText(false)).toContain("once that is done");
 		expect(Object.keys(words)).not.toContain("BUILD_DURING_TRANSLATE");
 		expect(Object.keys(words)).not.toContain("buildBlockText");
 	});

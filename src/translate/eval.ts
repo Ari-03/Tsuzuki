@@ -18,10 +18,10 @@ import { EngineError, type EngineProvider, type JsonSchema } from "../engines/en
 import { chapterFileName } from "../ingest/index.ts";
 import { assertClearance, isSendable } from "../knowledge/index.ts";
 import { chrF, matchGlossary, stripRuby } from "../text/index.ts";
-import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
+import { holdoutRawIndexes, rangeOf } from "./chapters.ts";
 import { type EvalFacts, publishEval, savedEvalChapter } from "./eval-stamp.ts";
 import { describeFinding } from "./prompt.ts";
-import { estimateTokens, sameChoice } from "./step.ts";
+import { estimateTokens, type ProjectedRow, sameChoice, translateStep } from "./step.ts";
 
 /** One mistranslation the judge pointed out. */
 export type Mistranslation = { source: string; machine: string; problem: string };
@@ -160,6 +160,9 @@ function savedVerdict(store: Store, key: string): JudgeScores | null {
 	return isJudgeScores(scores) ? scores : null;
 }
 
+// The translate projection in the report retries no refusal, so it asks no engine.
+const NO_ENGINES: EngineProvider = (id) => ({ kind: "unavailable", id, reason: "only planning" });
+
 // A rough guess at a judge reply's length in tokens, for the plan's estimate.
 const JUDGE_OUTPUT_ESTIMATE = 1_500;
 
@@ -196,7 +199,7 @@ export type JudgePlan = {
 type JudgeGroup = {
 	raw: ChapterRange;
 	human: string;
-	chapters: { chapter: Chapter; row: SavedTranslation | null }[];
+	chapters: { chapter: Chapter; row: SavedTranslation | null; translating: boolean }[];
 	state:
 		| { kind: "not-sendable" }
 		| { kind: "incomplete" }
@@ -205,14 +208,21 @@ type JudgeGroup = {
 };
 
 /**
+ * What the eval leaves for one raw chapter: its released row (or null), or
+ * `translating` when the eval is about to translate it.
+ */
+type EvalRowOf = (rawIndex: number) => SavedTranslation | "translating" | null;
+
+/**
  * The held-out groups in reading order. `planJudge` and `writeEvalReport`
  * both walk this, so the plan cannot count a group the report would skip.
- * `translating` holds the raw chapters an eval is about to translate.
+ * `rowOf` says what each raw chapter has: the plan projects it from the
+ * eval step, the report reads the released rows.
  */
 function* judgeGroups(
 	workspace: Workspace,
 	choice: ModelChoice,
-	translating: ReadonlySet<number>,
+	rowOf: EvalRowOf,
 ): Generator<JudgeGroup> {
 	const { store } = workspace;
 	const holdout = new Set(holdoutRawIndexes(store));
@@ -225,17 +235,18 @@ function* judgeGroups(
 		const chapters = rangeOf(raw.from, raw.to).flatMap((rawIndex) => {
 			const chapter = store.getChapter("raw", rawIndex);
 			if (!chapter) return [];
-			const found = store.releasedTranslation(rawIndex, "eval");
-			const row = found && sameChoice(found.requested, choice) ? found : null;
-			return [{ chapter, row }];
+			const found = rowOf(rawIndex);
+			const translating = found === "translating";
+			const row = !translating && found && sameChoice(found.requested, choice) ? found : null;
+			return [{ chapter, row, translating }];
 		});
 		const base = { raw, human, chapters };
 		if (!isSendable(store, raw) || fan.some((c) => c === null)) {
 			yield { ...base, state: { kind: "not-sendable" } };
 			continue;
 		}
-		const texts = chapters.map(({ chapter, row }) =>
-			translating.has(chapter.index)
+		const texts = chapters.map(({ row, translating }) =>
+			translating
 				? null
 				: row?.status === "done" || row?.status === "flagged"
 					? withoutTitle(row.text).trim()
@@ -257,17 +268,19 @@ function* judgeGroups(
 }
 
 /**
- * The judge calls `writeEvalReport` would make once the eval has translated
- * `translating`, without a call or a write: one per held-out group that is
- * `fresh`, or `ready` without a saved verdict (`judgeGroups`). A fresh
- * group's machine translation is guessed at the length of the fan translation.
+ * The judge calls `writeEvalReport` would make once the eval `step` has run,
+ * without a call or a write: one per held-out group that is `fresh`, or
+ * `ready` without a saved verdict (`judgeGroups`). Rows come from the step's
+ * projection, so a stale row the run restamps counts as released, with its
+ * text, and a job counts as being translated. A fresh group's machine
+ * translation is guessed at the length of the fan translation.
  */
 export function planJudge(
 	workspace: Workspace,
 	options: {
 		choice: ModelChoice;
 		judge: ModelChoice;
-		translating: ReadonlySet<number>;
+		step: { jobs: { rawIndex: number }[]; project: (rawIndex: number) => ProjectedRow };
 	},
 ): JudgePlan {
 	const { store } = workspace;
@@ -283,7 +296,14 @@ export function planJudge(
 		choice: options.judge,
 		groups: { eligible: 0, scored: 0 },
 	};
-	for (const { state } of judgeGroups(workspace, options.choice, options.translating)) {
+	const { jobs, project } = options.step;
+	const translating = new Set(jobs.map((job) => job.rawIndex));
+	const rowOf: EvalRowOf = (rawIndex) => {
+		if (translating.has(rawIndex)) return "translating";
+		const { row, released } = project(rawIndex);
+		return released ? row : null;
+	};
+	for (const { state } of judgeGroups(workspace, options.choice, rowOf)) {
 		if (state.kind !== "fresh" && state.kind !== "ready") continue;
 		plan.groups.eligible++;
 		if (state.kind === "ready" && savedVerdict(store, judgeKey(options.judge, state.body))) {
@@ -320,7 +340,6 @@ export async function writeEvalReport(
 	const { generation, choice } = options;
 	assertClearance(store, generation, choice.engine);
 	const glossary = workspace.loadLearned()?.glossary ?? null;
-	const alignment = store.getAlignment();
 	const rawCount = store.chapterCount("raw");
 	const judge = options.judge;
 	const judgeEngine = judge ? judge.engines(judge.choice.engine) : null;
@@ -333,7 +352,8 @@ export async function writeEvalReport(
 	const unsentGroups: ChapterRange[] = [];
 	const sideFiles: { name: string; content: string }[] = [];
 	const translations: SavedTranslation[] = [];
-	for (const { raw, human, chapters, state } of judgeGroups(workspace, choice, new Set())) {
+	const released: EvalRowOf = (rawIndex) => store.releasedTranslation(rawIndex, "eval");
+	for (const { raw, human, chapters, state } of judgeGroups(workspace, choice, released)) {
 		const groupRows: EvalRow[] = [];
 		for (const { chapter, row: translation } of chapters) {
 			if (!translation) continue;
@@ -449,7 +469,8 @@ export async function writeEvalReport(
 		});
 	}
 
-	// Cost: measured on the holdout, projected over what is left to translate.
+	// Cost: measured on the holdout, projected over what a translate run would still send: the
+	// translate step's own pending and restamp rules, so the report agrees with its plan.
 	const totalCost = rows.reduce((sum, r) => sum + r.costUsd, 0);
 	const totalChars = rows.reduce((sum, r) => sum + r.sourceChars, 0);
 	const usage = translations.map((t) => t.usage);
@@ -458,10 +479,19 @@ export async function writeEvalReport(
 		(sum, u) => sum + u.inputUncached + u.cacheRead + u.cacheWriteShort + u.cacheWriteLong,
 		0,
 	);
-	const start = translateStart(alignment);
-	const remaining = store
-		.listChapters("raw", { from: start, to: Math.max(start, rawCount) })
-		.filter((c) => store.translationInfo(c.index, "translate") === null);
+	const translate = translateStep(workspace, NO_ENGINES, runId, {
+		purpose: "translate",
+		range: null,
+		limit: null,
+		retryFlagged: false,
+		choice: workspace.config.translate,
+		planOnly: true,
+	});
+	const left = new Set([
+		...translate.jobs.filter((job) => !job.local).map((job) => job.rawIndex),
+		...translate.needsPrepass,
+	]);
+	const remaining = store.listChapters("raw").filter((c) => left.has(c.index));
 	const remainingChars = remaining.reduce((sum, c) => sum + c.charCount, 0);
 	const facts: EvalFacts = {
 		chapters: rows.length,

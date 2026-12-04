@@ -5,7 +5,7 @@
 
 import type { getNovel } from "../api/novel.ts";
 import type { Activity, RunEnd } from "./events.ts";
-import { commandName, plural, problemText, taskText, usd } from "./words.ts";
+import { blockedPlanText, commandName, plural, problemText, taskText, usd } from "./words.ts";
 
 /** The pipeline as `getNovel` returns it. */
 export type Pipeline = Awaited<ReturnType<typeof getNovel>>["pipeline"];
@@ -141,7 +141,7 @@ export function moneyText(spend: { totalUsd: number; hasEstimate: boolean }): st
 export const budgetHint = (spend: { totalUsd: number; hasEstimate: boolean }) =>
 	`A cap on this novel's total spend. ${moneyText(spend)}`;
 
-/** The budget line of a learn or prepass dialog, which has no budget field. */
+/** The budget line of a learn or prepass dialog, and of a translate plan that has a budget. */
 export const budgetLine = (budgetUsd: number | null) =>
 	budgetUsd === null
 		? "No budget: this run can spend without a cap. Set one in Settings."
@@ -155,20 +155,29 @@ export const KEEP_CAP_TEXT =
 	"Enter an amount. To run with no cap, remove the budget in Settings first.";
 
 /**
- * What a planned translate or eval run will send and cost. A judged eval
- * can have no chapter to translate and still ask the judge; its calls have
- * their own line (`judgePlanText`).
+ * What a planned translate or eval run will send and cost, and the chapters
+ * it records as blocked at no cost. A judged eval can have no chapter to
+ * translate and still ask the judge; its calls have their own line
+ * (`judgePlanText`). The budget has its own line too.
  */
 export function planText(plan: {
 	jobs: number;
+	blocked: number;
 	estimateUsd: number;
 	judge?: { calls: number } | null;
 }): string {
+	if (plan.blocked > 0) {
+		const sent =
+			plan.jobs === 0
+				? "Nothing is sent."
+				: `Sends ${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd, false)}.`;
+		return `${sent} ${blockedPlanText(plan.blocked)}`;
+	}
 	if (plan.jobs === 0 && (plan.judge?.calls ?? 0) > 0) {
 		return "No chapter to translate: every one is already done.";
 	}
 	if (plan.jobs === 0) return "Nothing to send: every chapter in this range is already done.";
-	return `${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd, false)}. A rough estimate until the first chapters finish.`;
+	return `Sends ${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd, false)}. A rough estimate until the first chapters finish.`;
 }
 
 /**

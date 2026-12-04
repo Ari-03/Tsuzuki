@@ -264,7 +264,7 @@ function buildRequest(
 	fields: Fields,
 	pipeline: Pipeline,
 	config: Settings["config"],
-): { request: PlanRequest; noCap: boolean } | { error: string } {
+): { request: PlanRequest } | { error: string } {
 	const base = config.translate;
 	const choices = [config.translate, config.cheap, ...(config.fallback ? [config.fallback] : [])];
 	const concurrency = wholeNumber(fields.concurrency);
@@ -284,8 +284,7 @@ function buildRequest(
 		...(budget.budgetUsd !== null &&
 			budget.budgetUsd !== config.budgetUsd && { budgetUsd: budget.budgetUsd }),
 	};
-	const noCap = budget.budgetUsd === null;
-	if (command === "eval") return { request: { command, judge: fields.judge, run }, noCap };
+	if (command === "eval") return { request: { command, judge: fields.judge, run } };
 
 	const first = pipeline.numbers.align.start;
 	const last = pipeline.numbers.import.raw;
@@ -311,13 +310,13 @@ function buildRequest(
 			retryRefused: fields.retryRefused,
 			run,
 		},
-		noCap,
 	};
 }
 
-// The request without the overrides a plan does not use.
-function withoutRunOnly(request: PlanRequest): PlanRequest {
-	const { budgetUsd: _budget, concurrency: _concurrency, ...run } = request.run;
+// The request without chapters at once, which a plan does not use. The budget stays: the
+// plan's revision covers it, so a start whose budget the plan did not see is refused (U41).
+function withoutConcurrency(request: PlanRequest): PlanRequest {
+	const { concurrency: _concurrency, ...run } = request.run;
 	return { ...request, run };
 }
 
@@ -395,8 +394,8 @@ function PlannedDialog({
 		setFields((current) => ({ ...current, [key]: value }));
 
 	const built = buildRequest(command, fields, pipeline, config);
-	// Planning ignores the budget and chapters at once, so typing in them does not plan again.
-	const planned = "request" in built ? withoutRunOnly(built.request) : null;
+	// Planning ignores chapters at once, so typing in it does not plan again; a budget does.
+	const planned = "request" in built ? withoutConcurrency(built.request) : null;
 	const { state: plan, replan } = usePlan(novel, planned);
 	const { start, error, pending } = useStart(novel, onClose, replan);
 	const offered = models.filter((model) => engineFor(model, choices) !== null);
@@ -539,7 +538,7 @@ function PlannedDialog({
 				) : plan.kind === "error" ? (
 					<Note tone="error">{plan.message}</Note>
 				) : (
-					<PlanSummary plan={plan.plan} noCap={built.noCap} />
+					<PlanSummary plan={plan.plan} />
 				)}
 			</div>
 			{busy && <Note tone="warn">{busy}</Note>}
@@ -548,7 +547,7 @@ function PlannedDialog({
 	);
 }
 
-function PlanSummary({ plan, noCap }: { plan: Plan; noCap: boolean }) {
+function PlanSummary({ plan }: { plan: Plan }) {
 	const skipped = needsPrepassText(plan.needsPrepass.length);
 	return (
 		<>
@@ -559,7 +558,11 @@ function PlanSummary({ plan, noCap }: { plan: Plan; noCap: boolean }) {
 				</p>
 			))}
 			{plan.judge && <p className="tabular text-ink">{judgePlanText(plan.judge)}</p>}
-			{noCap && <Note tone="warn">{NO_BUDGET_TEXT}</Note>}
+			{plan.budgetUsd === null ? (
+				<Note tone="warn">{NO_BUDGET_TEXT}</Note>
+			) : (
+				<p className="tabular text-ink-soft">{budgetLine(plan.budgetUsd)}</p>
+			)}
 			{skipped && <Note tone="warn">{skipped}</Note>}
 			{plan.prompt && (
 				<details className="group">

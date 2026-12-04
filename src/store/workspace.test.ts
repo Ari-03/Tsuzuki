@@ -3,6 +3,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
@@ -12,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CONFIG, type Glossary } from "../core/types.ts";
 import { initWorkspace, lockStatus, openWorkspace, parseConfig, workspacePaths } from "./index.ts";
-import { novelRevision, readLearned } from "./workspace.ts";
+import { acquireLock, novelRevision, readLearned } from "./workspace.ts";
 
 let dir: string;
 beforeEach(() => {
@@ -218,6 +219,27 @@ test("a lock left by a dead process is taken over", () => {
 	expect(existsSync(lock)).toBe(false);
 });
 
+test("U46: of two reclaimers of one dead lock, exactly one holds the novel", () => {
+	initWorkspace(dir, book).close();
+	const lock = join(workspacePaths(dir).root, "tsuzuki.lock");
+	const dead = Bun.spawnSync(["true"]).pid;
+	writeFileSync(lock, JSON.stringify({ pid: dead, command: "translate", startedAt: "x" }));
+	// Both read the dead holder. The second reclaims and takes the lock while the first waits
+	// between its read and its reclaim, then the first goes on.
+	let raced = false;
+	const first = () =>
+		acquireLock(lock, "first", () => {
+			if (raced) return;
+			raced = true;
+			acquireLock(lock, "second");
+		});
+	expect(first).toThrow(/^Another tsuzuki command \(second, started/);
+	expect(JSON.parse(readFileSync(lock, "utf8"))).toMatchObject({ command: "second" });
+	expect(readdirSync(join(lock, "..")).filter((name) => name.startsWith("tsuzuki.lock."))).toEqual(
+		[],
+	);
+});
+
 test("lockStatus is null without a lock and names this process while it holds one", () => {
 	initWorkspace(dir, book).close();
 	expect(lockStatus(dir)).toBeNull();
@@ -312,6 +334,26 @@ describe("loadLearned reads only inside the novel folder (U23)", () => {
 	});
 });
 
+test("U44: a learned file that is not valid JSON throws a sentence naming the file and quoting nothing", () => {
+	const ws = initWorkspace(dir, book);
+	try {
+		ws.saveLearned({ glossary, voices: [] }, 1);
+		for (const [path, name] of [
+			[ws.paths.glossary, "learned/glossary.json"],
+			[ws.paths.voices, "learned/voices.json"],
+		] as const) {
+			const good = readFileSync(path, "utf8");
+			writeFileSync(path, '{"secret term": 青云宗');
+			expect(() => ws.loadLearned()).toThrow(
+				`${name} in the novel folder is not valid JSON. Fix it by hand, or run learn again to write it.`,
+			);
+			writeFileSync(path, good);
+		}
+	} finally {
+		ws.close();
+	}
+});
+
 test("U29: a save at the same generation between the two stamp reads makes the bundle stale", () => {
 	const ws = initWorkspace(dir, book);
 	try {
@@ -364,4 +406,19 @@ test("novelRevision changes with a store write and a learned file, and opens no 
 	mkdirSync(empty);
 	novelRevision(empty);
 	expect(existsSync(join(empty, "tsuzuki.db"))).toBe(false);
+});
+
+test("U40: novelRevision reports a link's own metadata, never its target's", () => {
+	const ws = initWorkspace(dir, book);
+	try {
+		const outside = join(dir, "..", "outside.md");
+		writeFileSync(outside, "Outside.");
+		rmSync(ws.paths.styleGuide, { force: true });
+		symlinkSync(outside, ws.paths.styleGuide);
+		const before = novelRevision(dir);
+		writeFileSync(outside, "Outside, and longer than it was.");
+		expect(novelRevision(dir)).toBe(before);
+	} finally {
+		ws.close();
+	}
 });

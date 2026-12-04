@@ -1,6 +1,8 @@
 // Read models for the novel pages other than the chapter table and reader.
 // Each is a plain function of an open workspace (or a novel id), so it is
-// tested without a browser. They read only: no lock, no store write, no engine call.
+// tested without a browser. They read only: no lock, no store write, no engine
+// call. A view that puts clearance state next to text, a title or a count of
+// released rows reads the store inside one `store.snapshot` (U45).
 
 import { statSync } from "node:fs";
 import { basename } from "node:path";
@@ -32,6 +34,7 @@ import {
 	isClean,
 	type ModelChoice,
 	type Purpose,
+	type Side,
 } from "../../../src/core/types.ts";
 import type { EngineProvider } from "../../../src/engines/engine.ts";
 import { openWorkspace } from "../../../src/store/index.ts";
@@ -56,29 +59,37 @@ export type NovelSummary =
 	  }
 	| { id: string; error: string };
 
-/** The library card of an open novel. */
+/**
+ * The library card of an open novel. `translated` counts released `done` and
+ * `flagged` rows only: a row saved before the clearance last changed is set
+ * aside until translate runs again (U49).
+ */
 export function workspaceSummary(id: string, workspace: Workspace): NovelSummary {
 	const { store, config } = workspace;
-	const rawCount = store.chapterCount("raw");
-	const start = translateStart(store.getAlignment());
-	const translated = store
-		.listTranslations("translate")
-		.filter((t) => t.rawIndex >= start && (t.status === "done" || t.status === "flagged")).length;
-	const lock = lockStatus(workspace.paths.root);
-	return {
-		id,
-		error: null,
-		title: config.book.title,
-		sourceLang: config.book.sourceLang,
-		chapters: { raw: rawCount, human: store.chapterCount("human") },
-		translate: { translated, total: Math.max(0, rawCount - start + 1) },
-		spend: {
-			totalUsd: store.totalSpendUsd(),
-			hasEstimate: store.spendByPurpose().some((r) => r.hasEstimate),
-			budgetUsd: config.budgetUsd,
-		},
-		lock: lock?.alive ? lock : null,
-	};
+	return store.snapshot(() => {
+		const rawCount = store.chapterCount("raw");
+		const start = translateStart(store.getAlignment());
+		const translated = store
+			.listTranslations("translate")
+			.filter(
+				(t) => t.released && t.rawIndex >= start && (t.status === "done" || t.status === "flagged"),
+			).length;
+		const lock = lockStatus(workspace.paths.root);
+		return {
+			id,
+			error: null,
+			title: config.book.title,
+			sourceLang: config.book.sourceLang,
+			chapters: { raw: rawCount, human: store.chapterCount("human") },
+			translate: { translated, total: Math.max(0, rawCount - start + 1) },
+			spend: {
+				totalUsd: store.totalSpendUsd(),
+				hasEstimate: store.spendByPurpose().some((r) => r.hasEstimate),
+				budgetUsd: config.budgetUsd,
+			},
+			lock: lock?.alive ? lock : null,
+		};
+	});
 }
 
 /**
@@ -212,6 +223,11 @@ function currencyOf(state: EpubState): EpubCurrency | null {
  * live process holds the novel), the spend and whether the fake engine was used here.
  */
 export function pipelineView(workspace: Workspace, engines: EngineProvider) {
+	return workspace.store.snapshot(() => pipelineOf(workspace, engines));
+}
+
+// `pipelineView`'s body, run inside its snapshot.
+function pipelineOf(workspace: Workspace, engines: EngineProvider) {
 	const { store, config } = workspace;
 	const status = statusReport(workspace, engines);
 	const { raw, human } = status.chapters;
@@ -439,10 +455,33 @@ export function alignmentView(workspace: Workspace) {
  * hold passages and terms from a chapter that is blocked now, so only the
  * owner's own (`manual`) entries are returned then, with how many others are
  * `hidden`, and the style guide, voices and examples are withheld. Throws a
- * plain sentence when a learned file is a link that leads out of the novel.
+ * plain sentence when a learned file is a link that leads out of the novel,
+ * and the store's sentence, which names the file and quotes nothing from it,
+ * when a learned file is not valid JSON (U44).
  */
 export function learnedView(workspace: Workspace) {
-	return { ...releasedLearned(workspace), sourceLang: workspace.config.book.sourceLang };
+	const learned = workspace.store.snapshot(() => releasedLearned(workspace));
+	return { ...learned, sourceLang: workspace.config.book.sourceLang };
+}
+
+/** A chapter the import receipt names: its side and number, never its title. */
+export type ChapterRef = { side: Side; index: number };
+
+/**
+ * The titles of the chapters an import receipt names, as they may be shown
+ * now (`releasedChapter`): null for one blocked or not cleared since, or gone.
+ * The page asks again whenever the novel's revision moves, so a receipt never
+ * keeps a title that was withdrawn after the import (U39).
+ */
+export function importTitles(workspace: Workspace, chapters: ChapterRef[]) {
+	const { store } = workspace;
+	return store.snapshot(() =>
+		chapters.map(({ side, index }) => ({
+			side,
+			index,
+			title: store.releasedChapter(side, index)?.title ?? null,
+		})),
+	);
 }
 
 /** Eval runs that wrote a report, newest first. */
@@ -497,6 +536,11 @@ export function evalReport(workspace: Workspace, runId: number) {
  * the database holds anything to build.
  */
 export function exportView(workspace: Workspace) {
+	return workspace.store.snapshot(() => exportOf(workspace));
+}
+
+// `exportView`'s body, run inside its snapshot.
+function exportOf(workspace: Workspace) {
 	const { store, config } = workspace;
 	const epub = epubFile(workspace);
 	const state = epubState(workspace);

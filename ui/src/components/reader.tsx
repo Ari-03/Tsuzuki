@@ -333,7 +333,7 @@ export function StartDialog({
 					<Button onClick={onClose}>Cancel</Button>
 					<Button
 						variant="primary"
-						disabled={plan === null || plan.jobs === 0 || starting || busy !== null}
+						disabled={plan === null || plan.jobs + plan.blocked === 0 || starting || busy !== null}
 						onClick={() => void start()}
 					>
 						{words.start}
@@ -361,7 +361,11 @@ export function StartDialog({
 					</>
 				)}
 				{summary.error === null && (
-					<p className="text-ink-soft not-first:mt-1">{budgetLine(summary.spend)}</p>
+					<p className="text-ink-soft not-first:mt-1">
+						{budgetLine(
+							plan === null ? summary.spend : { ...summary.spend, budgetUsd: plan.budgetUsd },
+						)}
+					</p>
 				)}
 			</div>
 			{busy && <p className="text-ochre">{busy}</p>}

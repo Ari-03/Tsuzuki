@@ -13,10 +13,11 @@ import {
 	reply,
 	tsuzuki,
 } from "../../tests/e2e/helpers.ts";
+import type { RunController } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
 import type { EngineProvider } from "../engines/engine.ts";
 import { createFakeEngine } from "../engines/fake.ts";
-import { NOTES_SCHEMA } from "../knowledge/index.ts";
+import { NOTES_SCHEMA, STYLE_SCHEMA, VOICES_SCHEMA } from "../knowledge/index.ts";
 import { openWorkspace } from "../store/index.ts";
 import type { JobOutcome } from "./drive.ts";
 import {
@@ -76,7 +77,9 @@ const unavailable: EngineProvider = (id) => ({
 });
 
 /** A translate request over the default range with `run`'s overrides. */
-function translateRequest(run: RunOverrides = {}): TranslateRequest {
+function translateRequest(
+	run: RunOverrides = {},
+): Extract<TranslateRequest, { command: "translate" }> {
 	return {
 		command: "translate",
 		range: null,
@@ -333,25 +336,38 @@ describe("runs", () => {
 		);
 		const workspace = open(await learnedNovel(engines));
 		const plan = planTranslate(workspace, engines, translateRequest());
-		expect(plan.jobs).toBe(RAW - HUMAN);
+		// U50: the blocked chapter is saved without a call, so it is neither sent nor priced.
+		expect(plan.jobs).toBe(RAW - HUMAN - 1);
+		expect(plan.blocked).toBe(1);
+		const sent = planTranslate(workspace, engines, {
+			...translateRequest(),
+			range: { from: HUMAN + 2, to: RAW },
+		});
+		expect(plan.estimateUsd).toBe(sent.estimateUsd);
 		expect(plan.prompt?.rawIndex).toBe(HUMAN + 2);
 		expect(plan.prompt?.body).not.toContain(`第${HUMAN + 1}章`);
 	});
 });
 
+const SCORES = JSON.stringify({ accuracy: 4, fluency: 4, styleMatch: 4, mistranslations: [] });
+
+// Flags raw chapter `n`'s clean notes for minors, which raises the generation.
+function flag(workspace: Workspace, n: number) {
+	const notes = workspace.store.getNotes(n);
+	if (!notes) throw new Error(`no notes for raw chapter ${n}`);
+	workspace.store.saveNotes({
+		...notes,
+		contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+	});
+}
+
+// `tsuzuki learn` then `tsuzuki prepass`, as after a raise.
+async function rebuild(workspace: Workspace, engines: EngineProvider) {
+	await prepareRun(workspace, engines, { command: "learn", holdout: null }).run(quietHooks());
+	await prepareRun(workspace, engines, { command: "prepass", range: null }).run(quietHooks());
+}
+
 describe("round 3", () => {
-	const SCORES = JSON.stringify({ accuracy: 4, fluency: 4, styleMatch: 4, mistranslations: [] });
-
-	// Flags raw chapter `n`'s clean notes for minors, which raises the generation.
-	function flag(workspace: Workspace, n: number) {
-		const notes = workspace.store.getNotes(n);
-		if (!notes) throw new Error(`no notes for raw chapter ${n}`);
-		workspace.store.saveNotes({
-			...notes,
-			contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
-		});
-	}
-
 	test("U28: a start confirmed before a flag is refused and records nothing; the plan as it is now starts", async () => {
 		const workspace = open(await learnedNovel());
 		const { engines, fake } = fakeEngines("zh");
@@ -433,5 +449,142 @@ describe("round 3", () => {
 		const plan = planTranslate(workspace, engines, translateRequest());
 		expect(plan.restamped + plan.retranslated).toBe(RAW - HUMAN);
 		expect(plan.jobs).toBe(plan.retranslated);
+	});
+});
+
+describe("round 4", () => {
+	const plain: TranslateRequest = { command: "eval", judge: false, run: {} };
+	const judged: TranslateRequest = { command: "eval", judge: true, run: {} };
+	const scoring = () =>
+		fakeEngines("zh", (request) =>
+			request.purpose === "eval-judge" ? { kind: "ok", text: SCORES } : reply("zh", request),
+		);
+
+	test("U37: an eval whose rows restamp plans the judge calls it makes, and finds saved verdicts", async () => {
+		const { engines, fake } = scoring();
+		const judgeCalls = () => fake.calls.filter((c) => c.purpose === "eval-judge").length;
+		const workspace = open(await learnedNovel());
+		await prepareRun(workspace, engines, plain).run(quietHooks());
+		// A chapter after the holdout is flagged: the holdout's eval rows go stale and restamp.
+		flag(workspace, RAW);
+		await rebuild(workspace, engines);
+
+		const plan = planTranslate(workspace, engines, judged);
+		expect(plan.jobs).toBe(0);
+		expect(plan.restamped).toBe(HOLDOUT);
+		expect(plan.judge).toMatchObject({ calls: HOLDOUT, groups: { eligible: HOLDOUT, scored: 0 } });
+		await prepareRun(workspace, engines, { ...judged, confirmed: plan.revision }).run(quietHooks());
+		expect(judgeCalls()).toBe(plan.judge?.calls ?? -1);
+
+		// After another raise the verdicts are found through the rows that will restamp.
+		flag(workspace, RAW - 1);
+		await rebuild(workspace, engines);
+		expect(planTranslate(workspace, engines, judged).judge).toMatchObject({
+			calls: 0,
+			groups: { eligible: HOLDOUT, scored: HOLDOUT },
+		});
+	});
+
+	test("U41: a budget changed after the plan was confirmed refuses the start", async () => {
+		const workspace = open(await learnedNovel());
+		const { engines } = fakeEngines("zh");
+		workspace.saveConfig({ ...workspace.config, budgetUsd: 5 });
+		const request = translateRequest();
+		const plan = planTranslate(workspace, engines, request);
+		workspace.saveConfig({ ...workspace.config, budgetUsd: null });
+		const runs = workspace.store.listRuns().length;
+		expect(() => prepareRun(workspace, engines, { ...request, confirmed: plan.revision })).toThrow(
+			PlanChanged,
+		);
+		expect(workspace.store.listRuns()).toHaveLength(runs);
+		// A start that sets the budget the plan showed is the plan confirmed.
+		const capped = { ...translateRequest({ budgetUsd: 5 }) };
+		expect(planTranslate(workspace, engines, capped).revision).toBe(plan.revision);
+	});
+
+	test("U42: a pause between judge calls makes no further call; the next eval judges the rest", async () => {
+		const held: { controller: RunController | null } = { controller: null };
+		const { engines, fake } = fakeEngines("zh", (request) => {
+			if (request.purpose !== "eval-judge") return reply("zh", request);
+			held.controller?.pause();
+			return { kind: "ok", text: SCORES };
+		});
+		const judgeCalls = () => fake.calls.filter((c) => c.purpose === "eval-judge").length;
+		const workspace = open(await learnedNovel());
+		const first = await prepareRun(workspace, engines, judged).run({
+			...quietHooks(),
+			attach: (controller) => {
+				held.controller = controller;
+				return () => {};
+			},
+		});
+		expect(first.outcome).toMatchObject({ kind: "paused", reason: { kind: "user" } });
+		expect(judgeCalls()).toBe(1);
+		expect(first.lines).toEqual([]);
+
+		held.controller = null;
+		const second = await prepareRun(workspace, engines, judged).run(quietHooks());
+		expect(second.outcome.kind).toBe("finished");
+		// The first group's verdict comes from the cache.
+		expect(judgeCalls()).toBe(HOLDOUT);
+	});
+
+	test("U42: a pause during learn's style call sends no voices call; learn again finishes", async () => {
+		const held: { controller: RunController | null } = { controller: null };
+		const { engines, fake } = fakeEngines("zh", (request) => {
+			if (request.json === STYLE_SCHEMA) held.controller?.pause();
+			return reply("zh", request);
+		});
+		const schemas = () => fake.calls.map((c) => c.json);
+		const workspace = open(await importedNovel());
+		const learn: RunRequest = { command: "learn", holdout: HOLDOUT };
+		const first = await prepareRun(workspace, engines, learn).run({
+			...quietHooks(),
+			attach: (controller) => {
+				held.controller = controller;
+				return () => {};
+			},
+		});
+		expect(first.outcome).toMatchObject({ kind: "paused", reason: { kind: "user" } });
+		expect(schemas().filter((s) => s === STYLE_SCHEMA)).toHaveLength(1);
+		expect(schemas()).not.toContain(VOICES_SCHEMA);
+
+		held.controller = null;
+		const second = await prepareRun(workspace, engines, learn).run(quietHooks());
+		expect(second.outcome.kind).toBe("finished");
+		expect(schemas().filter((s) => s === STYLE_SCHEMA)).toHaveLength(1);
+		expect(schemas()).toContain(VOICES_SCHEMA);
+	});
+
+	test("U47: Redo's preview after a restamp is the prompt the run sends first", async () => {
+		const flagged = new Set([HUMAN + 1, RAW]);
+		const flagging = fakeEngines("zh", (request) => {
+			const n = Number(/## Chapter to translate\n\n\D*(\d+)/.exec(request.body)?.[1] ?? 0);
+			return request.purpose === "translate" && flagged.has(n)
+				? { kind: "ok", text: `${machineChapter("zh", n)}\n\n${BOOKS.zh.raw(n).join("\n\n")}` }
+				: reply("zh", request);
+		});
+		const workspace = open(await learnedNovel());
+		await prepareRun(workspace, flagging.engines, translateRequest()).run(quietHooks());
+		// Chapter 12 is flagged; chapter 11's prompt does not carry it, so its flagged row restamps.
+		flag(workspace, HUMAN + 2);
+		await rebuild(workspace, flagging.engines);
+
+		const { engines, fake } = fakeEngines("zh");
+		const redo = {
+			command: "translate",
+			range: { from: HUMAN + 1, to: RAW },
+			limit: null,
+			retryFlagged: true,
+			retryRefused: false,
+			onlyFlagged: true,
+			run: {},
+		} satisfies TranslateRequest;
+		const plan = planTranslate(workspace, engines, redo);
+		expect(plan.prompt?.rawIndex).toBe(HUMAN + 1);
+		await prepareRun(workspace, engines, redo).run(quietHooks());
+		const [first] = fake.calls.filter((c) => c.purpose === "translate");
+		expect(first?.body).toContain("problems");
+		expect(plan.prompt?.body).toBe(first?.body ?? "");
 	});
 });

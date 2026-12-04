@@ -192,33 +192,53 @@ describe("translate runs", () => {
 });
 
 describe("one command per novel", () => {
-	test("a second translate during a run exits 1 without calls; status and export still work", async () => {
+	test("a second translate or a bare export during a run exits 1 without calls; status still works", async () => {
 		const novel = await novelWithLearned();
-		const slow = createFakeEngine({ respond: (request) => reply("zh", request), delayMs: 300 });
+		// Set in `finally`: the run's next call fails with a pausing error, so a failed
+		// expectation ends the run before afterEach removes its folder.
+		const halt = { now: false };
+		const slow = createFakeEngine({
+			respond: (request) =>
+				halt.now
+					? {
+							kind: "error",
+							error: new EngineError("auth", "Stopped by the test.", { engine: "claude-api" }),
+						}
+					: reply("zh", request),
+			delayMs: 300,
+		});
 		const first = tsuzuki(["translate", "-C", novel, "--concurrency", "1"], () => ({
 			kind: "ready",
 			engine: slow,
 		}));
-		// Wait until the run holds the lock and has saved its first chapter, so export has one.
-		const lock = join(novel, "tsuzuki.lock");
-		const chapters = join(novel, "out", "chapters");
-		while (!existsSync(lock) || readdirSync(chapters).length === 0) await Bun.sleep(5);
+		try {
+			// Wait until the run holds the lock and has saved its first chapter.
+			const lock = join(novel, "tsuzuki.lock");
+			const chapters = join(novel, "out", "chapters");
+			while (!existsSync(lock) || readdirSync(chapters).length === 0) await Bun.sleep(5);
 
-		const other = fakeEngines("zh");
-		const second = await tsuzuki(["translate", "-C", novel], other.engines);
-		expect(second.code).toBe(1);
-		expect(second.stderr).toMatch(
-			/^Another tsuzuki command \(translate, started \d\d:\d\d\) is using this novel\. Wait for it, or stop it first\.\n$/,
-		);
-		expect(other.fake.calls).toHaveLength(0);
-		expect((await tsuzuki(["status", "-C", novel])).code).toBe(0);
-		expect((await tsuzuki(["export", "-C", novel])).code).toBe(0);
-		expect((await tsuzuki(["translate", "-C", novel, "--dry-run"], other.engines)).code).toBe(0);
-		expect(existsSync(lock)).toBe(true);
+			const busy =
+				/^Another tsuzuki command \(translate, started \d\d:\d\d\) is using this novel\. Wait for it, or stop it first\.\n$/;
+			const other = fakeEngines("zh");
+			const second = await tsuzuki(["translate", "-C", novel], other.engines);
+			expect(second.code).toBe(1);
+			expect(second.stderr).toMatch(busy);
+			expect(other.fake.calls).toHaveLength(0);
+			// Export takes the lock too, so it cannot publish an EPUB the run withdraws (U38).
+			const exported = await tsuzuki(["export", "-C", novel]);
+			expect(exported.code).toBe(1);
+			expect(exported.stderr).toMatch(busy);
+			expect((await tsuzuki(["status", "-C", novel])).code).toBe(0);
+			expect((await tsuzuki(["translate", "-C", novel, "--dry-run"], other.engines)).code).toBe(0);
+			expect(existsSync(lock)).toBe(true);
 
-		expect((await first).code).toBe(0);
-		expect(slow.calls).toHaveLength(3);
-		expect(existsSync(lock)).toBe(false);
+			expect((await first).code).toBe(0);
+			expect(slow.calls).toHaveLength(3);
+			expect(existsSync(lock)).toBe(false);
+		} finally {
+			halt.now = true;
+			await first;
+		}
 	});
 });
 
@@ -534,6 +554,19 @@ describe("content check", () => {
 		const prepass = await tsuzuki(["prepass", "-C", novel], again.engines);
 		expect(prepass.code).toBe(0);
 		expect(again.fake.calls).toHaveLength(0);
+
+		// The dry run counts the blocked chapter apart from those it sends, and names the budget.
+		const dry = await tsuzuki(
+			["translate", "-C", novel, "--dry-run", "--budget", "7"],
+			again.engines,
+		);
+		expect(dry.stdout).toContain("Dry run: 2 chapters to translate, sent to");
+		expect(dry.stdout).toContain(
+			"1 chapter is recorded as blocked at no cost: the content check blocks it, so nothing is sent.",
+		);
+		expect(dry.stdout).toContain("Budget: $7.00 on this novel's total spend");
+		const uncapped = await tsuzuki(["translate", "-C", novel, "--dry-run"], again.engines);
+		expect(uncapped.stdout).toContain("Budget: none, so this run can spend without a cap.");
 
 		const translate = await tsuzuki(["translate", "-C", novel], again.engines);
 		expect(translate.stdout).toContain("translate finished: 2 done");

@@ -67,6 +67,12 @@ export const GLOSSARY_REFUSALS = {
 	/** A clash with a learned entry that is hidden while the bundle is stale. Names nothing from that entry. */
 	hiddenClash:
 		"This term clashes with a learned entry that is set aside until Learn runs again, so it cannot be saved now. Run Learn on the pipeline page first.",
+	/**
+	 * The glossary file does not read or check while the bundle is stale. Names
+	 * nothing from the file, since what is wrong may be a hidden entry (U44).
+	 */
+	unreadableWhileStale:
+		"The glossary file could not be read, so nothing was changed. Fix it by hand, or run Learn on the pipeline page to write it again.",
 };
 
 /** The glossary file on disk could not be read; nothing was changed. */

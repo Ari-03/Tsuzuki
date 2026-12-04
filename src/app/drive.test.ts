@@ -322,29 +322,37 @@ describe("driveStep", () => {
 		expect(workspace.store.listRuns().at(-1)?.outcome).toBe("stopped");
 	});
 
-	test("a pause during finish lets it complete and the run finishes", async () => {
-		const { workspace, engines } = setup();
+	test("U42: a pause during a finishing call makes no further call; resume runs finish again", async () => {
+		const { workspace, engines, fake } = setup();
 		const states: string[] = [];
-		const { options } = recorder(workspace, engines, {
-			attach: (controller) => controller.subscribe((s) => states.push(s.state.kind)),
-		});
 		const controllers: RunController[] = [];
+		const { options } = recorder(workspace, engines, {
+			attach: (controller) => {
+				controllers.push(controller);
+				return controller.subscribe((s) => {
+					states.push(s.state.kind);
+					if (s.state.kind === "paused") queueMicrotask(() => controller.resume());
+				});
+			},
+		});
+		let finishes = 0;
 		const step = scriptedStep(workspace, {
 			jobs: 2,
 			finish: async (signal, call) => {
-				controllers.at(0)?.pause();
+				finishes += 1;
+				const first = call(signal);
+				// Pressed while the first finishing call is in flight, on the first pass only.
+				if (finishes === 1) controllers.at(0)?.pause();
+				await first;
 				await call(signal);
 			},
 		});
-		const outcome = await driveStep(step, {
-			...options,
-			attach: (controller, run) => {
-				controllers.push(controller);
-				return options.attach?.(controller, run) ?? (() => {});
-			},
-		});
+		const outcome = await driveStep(step, options);
 		expect(outcome.kind).toBe("finished");
-		expect(states).toContain("draining");
+		expect(states).toContain("paused");
+		expect(finishes).toBe(2);
+		// Two jobs, the first pass's one call, then the second pass's two.
+		expect(fake.calls).toHaveLength(2 + 1 + 2);
 	});
 
 	test("a budget finish cannot cover pauses the run; a new budget and resume run finish again", async () => {

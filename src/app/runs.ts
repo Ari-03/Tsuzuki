@@ -10,7 +10,7 @@ import type { Job } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
 import type { ChapterRange, ModelChoice, NovelConfig } from "../core/types.ts";
 import type { EngineProvider } from "../engines/engine.ts";
-import { currentLearned, isClean, learnStep, prepassStep } from "../knowledge/index.ts";
+import { currentLearned, learnStep, prepassStep } from "../knowledge/index.ts";
 import { parseConfig } from "../store/index.ts";
 import {
 	buildChapterPrompt,
@@ -74,8 +74,13 @@ export type PreparedRun = {
 
 /** What a translate or eval run would do, computed without a store write or an engine call. */
 export type TranslatePlan = {
+	/** Chapters the run sends to a provider. */
 	jobs: number;
+	/** Chapters the run saves as blocked without a call, since their notes block them. They cost nothing. */
+	blocked: number;
 	estimateUsd: number;
+	/** The budget the run starts under: the request's `budgetUsd`, else the novel's. Null: no cap. */
+	budgetUsd: number | null;
 	/** Chapters in the plan that a provider refused before. */
 	refusedBefore: number[];
 	/** Pending chapters left out until a prepass checks them. */
@@ -92,7 +97,7 @@ export type TranslatePlan = {
 	/**
 	 * sha256 of everything above plus the job list and the clearance
 	 * generation. A start request carries it as `confirmed`, so a run whose
-	 * jobs, cost or prompt moved since the owner looked is refused.
+	 * jobs, cost, budget or prompt moved since the owner looked is refused.
 	 */
 	revision: string;
 };
@@ -141,44 +146,48 @@ export function prepareRun(
  * after the same preconditions `prepareRun` checks except the engine's
  * availability, and for an eval with `judge` the judge calls it would add.
  * Counts the stale rows the run would restamp and those it buys again, and
- * hashes it all into `revision`. Saves nothing, not even the budget or a
- * restamp.
+ * hashes it all with the budget the run would start under into `revision`.
+ * Every read is in one store snapshot, and everything after the restamps
+ * (judge calls, first prompt) comes from the step's projection of them.
+ * Saves nothing, not even the budget or a restamp.
  */
 export function planTranslate(
 	workspace: Workspace,
 	engines: EngineProvider,
 	request: TranslateRequest,
 ): TranslatePlan {
-	const { store } = workspace;
-	const { choice, options } = translateSetup(workspace, request);
-	const step = translateStep(workspace, engines, 0, { ...options, planOnly: true });
-	const refusedBefore = step.jobs
-		.filter((job) => store.latestTranslation(job.rawIndex, options.purpose)?.status === "refused")
-		.map((job) => job.rawIndex);
-	const judge =
-		request.command === "eval" && request.judge
-			? planJudge(workspace, {
-					choice,
-					judge: judgeChoiceOf(workspace.config, engines, choice),
-					translating: new Set(step.jobs.map((job) => job.rawIndex)),
-				})
-			: null;
-	const plan = {
-		jobs: step.jobs.length,
-		estimateUsd: step.jobs.reduce((sum, job) => sum + job.estimateUsd, 0),
-		refusedBefore,
-		needsPrepass: step.needsPrepass,
-		choice,
-		judge,
-		prompt: firstPrompt(workspace, step, options),
-		restamped: step.restamped.length,
-		retranslated: step.retranslated.length,
-	};
-	const jobs = step.jobs.map((job) => [job.id, job.estimateUsd]);
-	const revision = createHash("sha256")
-		.update(JSON.stringify({ generation: step.generation, jobs, plan }))
-		.digest("hex");
-	return { ...plan, revision };
+	return workspace.store.snapshot(() => {
+		const { choice, options } = translateSetup(workspace, request);
+		const step = translateStep(workspace, engines, 0, { ...options, planOnly: true });
+		const sent = step.jobs.filter((job) => !job.local);
+		const plan = {
+			jobs: sent.length,
+			blocked: step.jobs.length - sent.length,
+			estimateUsd: sent.reduce((sum, job) => sum + job.estimateUsd, 0),
+			budgetUsd: request.run.budgetUsd ?? workspace.config.budgetUsd,
+			refusedBefore: sent
+				.filter((job) => step.project(job.rawIndex).row?.status === "refused")
+				.map((job) => job.rawIndex),
+			needsPrepass: step.needsPrepass,
+			choice,
+			judge:
+				request.command === "eval" && request.judge
+					? planJudge(workspace, {
+							choice,
+							judge: judgeChoiceOf(workspace.config, engines, choice),
+							step,
+						})
+					: null,
+			prompt: firstPrompt(workspace, step, options),
+			restamped: step.restamped.length,
+			retranslated: step.retranslated.length,
+		};
+		const jobs = step.jobs.map((job) => [job.id, job.estimateUsd]);
+		const revision = createHash("sha256")
+			.update(JSON.stringify({ generation: step.generation, jobs, plan }))
+			.digest("hex");
+		return { ...plan, revision };
+	});
 }
 
 /** The first prompt a translate or eval step would send, as its worker builds it, or null. */
@@ -189,15 +198,14 @@ function firstPrompt(
 ): TranslatePlan["prompt"] {
 	const { store, config } = workspace;
 	// The first job that is sent: a blocked chapter is saved as blocked, never sent or shown.
-	const first = step.jobs.find((job) => isClean(store.getNotes(job.rawIndex)));
+	const first = step.jobs.find((job) => !job.local);
 	const { generation } = step;
 	const learned = currentLearned(workspace, generation);
 	const chapter = first ? store.getChapter("raw", first.rawIndex) : null;
 	if (!learned || !chapter) return null;
 
-	// The same inputs the worker uses for its prompt.
+	// The same inputs the worker uses for its prompt, the retry note from the row as restamped.
 	const { prefix, prefixHash } = buildPrefix(learned, config);
-	const previousRow = store.latestTranslation(chapter.index, options.purpose);
 	const prompt = buildChapterPrompt({
 		prefix,
 		prefixHash,
@@ -205,7 +213,11 @@ function firstPrompt(
 		config,
 		chapter,
 		...contextOf(workspace, chapter.index, generation),
-		retryFindings: retryFindingsOf(previousRow, options.retryFlagged, generation),
+		retryFindings: retryFindingsOf(
+			step.project(chapter.index).row,
+			options.retryFlagged,
+			generation,
+		),
 	});
 	return { rawIndex: chapter.index, prefix: prompt.prefix, body: prompt.body };
 }

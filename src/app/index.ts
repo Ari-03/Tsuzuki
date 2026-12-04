@@ -57,6 +57,7 @@ export {
 	epubState,
 	exportBook,
 	exportNovel,
+	withdrawUnreleased,
 } from "./export.ts";
 export {
 	type AlignNovelOptions,

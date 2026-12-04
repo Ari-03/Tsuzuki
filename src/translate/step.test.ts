@@ -18,7 +18,7 @@ import {
 	VOICES_SCHEMA,
 } from "../knowledge/index.ts";
 import { createRunController } from "../run/controller.ts";
-import { type ChapterJob, translateStep, writeEvalReport } from "./index.ts";
+import { type ChapterJob, releasedEvalRun, translateStep, writeEvalReport } from "./index.ts";
 import {
 	chapterInBody,
 	cleanTranslation,
@@ -451,6 +451,55 @@ describe("retryRefused", () => {
 		expect(jobsOf(ws, providerOf(claude, openai))).toEqual([]);
 	});
 
+	test("U36: a retry after a raise keeps who refused but not what an older refusal said", async () => {
+		const ws = book("zh", { raw: 4, human: 3, config: (c) => ({ ...c, fallback: null }) });
+		const openai = fallbackFake("zh", () => ({ kind: "refusal" }));
+		await runFirst(
+			ws,
+			translateStep(ws, providerOf(openai), 1, { ...translateOptions(ws), choice: openaiChoice }),
+		);
+		const earlier = ws.store.latestTranslation(4, "translate");
+		expect(earlier?.status === "refused" && earlier.detail).toContain("openai-api");
+		// Training chapter 2 is flagged: the raise makes the refused row stale.
+		ws.store.blockForMinors([{ from: 2, to: 2 }], "refused-prompt", "test-model");
+		await rebuild(ws);
+
+		const claude = primaryFake("zh", () => ({ kind: "refusal" }));
+		const { saved } = await runFirst(
+			ws,
+			translateStep(
+				ws,
+				providerOf(claude, openai),
+				2,
+				translateOptions(ws, { retryRefused: true }),
+			),
+		);
+		if (saved?.status !== "refused") throw new Error("not refused");
+		expect(saved.refusedBy).toEqual(["openai-api", "claude-api"]);
+		expect(saved.detail).not.toContain("openai-api");
+		expect(saved.detail).toContain("claude-api");
+	});
+
+	test("a retry at the same generation keeps what the earlier refusal said", async () => {
+		const ws = book("zh", { raw: 4, human: 3, config: (c) => ({ ...c, fallback: null }) });
+		const openai = fallbackFake("zh", () => ({ kind: "refusal" }));
+		await runFirst(
+			ws,
+			translateStep(ws, providerOf(openai), 1, { ...translateOptions(ws), choice: openaiChoice }),
+		);
+		const claude = primaryFake("zh", () => ({ kind: "refusal" }));
+		const { saved } = await runFirst(
+			ws,
+			translateStep(
+				ws,
+				providerOf(claude, openai),
+				2,
+				translateOptions(ws, { retryRefused: true }),
+			),
+		);
+		expect(saved?.status === "refused" && saved.detail).toMatch(/^openai-api .*; claude-api /);
+	});
+
 	test("a blocked chapter is never pending", async () => {
 		const ws = book("zh", { raw: 6, human: 3, blocked: { 4: "minors", 5: "refused" } });
 		const primary = primaryFake("zh");
@@ -637,6 +686,15 @@ describe("job lists", () => {
 		expect(clean.calls[0]?.body).toContain("The last attempt had these problems");
 		expect(clean.calls[0]?.body).toContain("untranslated text left in the output: 王明");
 		expect(saved?.status).toBe("done");
+	});
+
+	test("U50: a chapter saved blocked without a call is a local job that costs nothing", () => {
+		const ws = book("zh", { raw: 6, human: 3, blocked: { 4: "minors" } });
+		const step = translateStep(ws, providerOf(primaryFake("zh")), 1, translateOptions(ws));
+		const [blocked, sent] = step.jobs;
+		expect(blocked).toMatchObject({ rawIndex: 4, local: true, estimateUsd: 0 });
+		expect(sent).toMatchObject({ rawIndex: 5, local: false });
+		expect(sent?.estimateUsd).toBeGreaterThan(0);
 	});
 
 	test("chapters without prepass notes are not jobs and are listed in needsPrepass", () => {
@@ -856,7 +914,9 @@ describe("eval report", () => {
 		expect(readdirSync(sideDir).sort()).toEqual(["0004.md", "0005.md"]);
 
 		// The flag raises the generation: no eval row is released, so no side file is written (U22).
+		// The bundle and notes are stamped current again, as the eval step requires.
 		flagForMinors(ws, 5);
+		restamp(ws);
 		await write();
 		expect(existsSync(sideDir) ? readdirSync(sideDir) : []).toEqual([]);
 	});
@@ -1311,6 +1371,21 @@ describe("restamp after a raise (U20)", () => {
 		expect(titles(primary.calls.slice(sent))).toEqual(
 			range(5, 13).map((n) => rawChapter("zh", n).title),
 		);
+	});
+
+	test("U49: the eval report's chapters left are those translate would still buy", async () => {
+		const { ws } = await flaggedBook();
+		await rebuild(ws);
+		ws.store.startRun("eval");
+		await writeEvalReport(ws, 4, {
+			choice: ws.config.translate,
+			judge: null,
+			generation: ws.store.clearance(),
+		});
+		const published = releasedEvalRun(ws, 4);
+		if (!published?.current) throw new Error("no current report");
+		// 5 to 7 are bought again; 8 to 13 restamp for free; 4 is saved blocked without a call.
+		expect(published.report.facts.leftChapters).toBe(3);
 	});
 
 	test("a saved row records the hash of the prompt that produced it", async () => {

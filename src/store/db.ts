@@ -738,17 +738,24 @@ function createStore(db: Database): Store {
 				.all({ purpose })
 				.map(toTranslationInfo),
 
-		// Raises only a stale current done or flagged row whose prompt hash is the one given,
-		// and never one of a blocked chapter, so a restamped row is always released.
-		restampTranslation: (rawIndex, purpose, promptHash) =>
+		// Raises only a stale current done or flagged row whose prompt hash is the one given, only
+		// while the counter is still `generation`, and never one of a blocked chapter, so a
+		// restamped row is always released. One statement, so the counter check and the write
+		// cannot be split by another connection's raise.
+		restampTranslation: (rawIndex, purpose, promptHash, generation) =>
 			exec(
-				`UPDATE translations SET generation = (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'clearance_generation')
+				`UPDATE translations SET generation = $generation
 				 WHERE raw_idx = $rawIdx AND purpose = $purpose AND is_current = 1
 				   AND status IN ('done', 'flagged') AND prompt_hash = $promptHash
-				   AND generation IS NOT (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'clearance_generation')
+				   AND generation IS NOT $generation
+				   AND $generation = (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'clearance_generation')
 				   AND NOT EXISTS (SELECT 1 FROM chapter_notes n WHERE n.raw_idx = translations.raw_idx AND ${NOT_CLEAN})`,
-				{ rawIdx: rawIndex, purpose, promptHash },
+				{ rawIdx: rawIndex, purpose, promptHash, generation },
 			).changes > 0,
+
+		// BEGIN DEFERRED takes its read snapshot at the first read and holds it to COMMIT. Inside
+		// another transaction it becomes a savepoint of that one, which already sees one state.
+		snapshot: (read) => db.transaction(read).deferred(),
 
 		addLedger: db.transaction(appendLedger),
 

@@ -5,8 +5,18 @@
 import { z } from "zod";
 import type { SideImport } from "../../../src/app/index.ts";
 
-/** One imported side: chapter count, first and last titles, and what was left out (upload and importer). */
-export type ImportedSide = Omit<SideImport, "path">;
+/**
+ * One imported side: chapter count, the numbers of its first and last
+ * chapters, and what was left out (upload and importer). It carries no title:
+ * the page looks titles up as they may be shown now (`importTitles`), so a
+ * receipt left open never keeps one that was withdrawn since (U39).
+ */
+export type ImportedSide = Omit<SideImport, "path" | "first" | "last"> & {
+	/** The first chapter's number; null when the side has none. */
+	first: number | null;
+	/** The last chapter's number; null when the side has none. */
+	last: number | null;
+};
 
 /** The upload route's JSON body: the imported sides, raw first, or the sentence that says why not. */
 export type ImportReply = { ok: true; sides: ImportedSide[] } | { ok: false; error: string };
@@ -18,8 +28,8 @@ const importReply: z.ZodType<ImportReply> = z.union([
 			z.object({
 				side: z.enum(["raw", "human"]),
 				chapters: z.number(),
-				first: z.string().nullable(),
-				last: z.string().nullable(),
+				first: z.number().int().nullable(),
+				last: z.number().int().nullable(),
 				skipped: z.array(z.object({ sourceRef: z.string(), reason: z.string() })),
 			}),
 		),

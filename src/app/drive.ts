@@ -17,8 +17,9 @@ import type {
 import type { Workspace } from "../core/store.ts";
 import { EngineError, type EngineProvider, pausesRun } from "../engines/engine.ts";
 import { BudgetReached, budgetGuard } from "../knowledge/index.ts";
-import { createRunController, type Finisher } from "../run/controller.ts";
+import { createRunController, type Finisher, FinishHalted } from "../run/controller.ts";
 import { workspaceEngines } from "./engines.ts";
+import { withdrawUnreleased } from "./export.ts";
 
 /** A job whose last attempt failed, with that attempt's error message. */
 export type JobFailure = { label: string; message: string };
@@ -98,8 +99,11 @@ const savedOf = (s: RunSnapshot) => s.done + s.flagged + s.refused + s.blocked;
  * refusal naming minors there flags chapters) the run ends `paused` for
  * `clearance-changed`, as when the gate stops it. While `finish` runs the run
  * stays `running` with `snapshot.finishing` set: stop aborts its signal and
- * ends the run `stopped`, pause lets it complete, and each of its paid calls
- * publishes a snapshot first. Its calls go through `budgetGuard` with the
+ * ends the run `stopped`. Each of its paid calls first passes the
+ * controller's checkpoint, which publishes a snapshot and, once pause or stop
+ * was asked for, starts no further call: the call in flight settles, the run
+ * pauses (or stops), and resume runs `finish` again, which skips what it saved
+ * (judge verdicts, learn's cached replies). Its calls go through `budgetGuard` with the
  * controller's live budget; a call the budget cannot cover pauses the run with
  * reason budget, and an engine error that pauses runs (credit, spend limit,
  * auth) pauses it with that reason. Resume runs `finish` again. Any other
@@ -107,6 +111,8 @@ const savedOf = (s: RunSnapshot) => s.done + s.flagged + s.refused + s.blocked;
  * A pause the caller keeps in the process (`endOnPause` false) rebuilds the
  * EPUB and waits for resume or stop; a `clearance-changed` pause always ends
  * the run, since nothing in this process can fix it and learn needs the lock.
+ * However the run ends (finished, paused, stopped or an error),
+ * `withdrawUnreleased` runs last, so its files hold released text only.
  */
 export async function driveStep<J extends Job>(
 	build: (runId: number, engines: EngineProvider) => Step<J>,
@@ -120,8 +126,8 @@ export async function driveStep<J extends Job>(
 	let outcome: StepOutcome | null = null;
 	try {
 		const meter = { cacheRead: 0, prompt: 0, estimate: false };
-		// Set while `step.finish` runs: publishes a snapshot before each of its paid calls.
-		let finishing: (() => void) | null = null;
+		// Set while `step.finish` runs: the controller's checkpoint, passed before each paid call.
+		let checkpoint: (() => Promise<void>) | null = null;
 		const metered: EngineProvider = (id) => {
 			const availability = source(id);
 			if (availability.kind === "unavailable") return availability;
@@ -132,7 +138,7 @@ export async function driveStep<J extends Job>(
 					id: engine.id,
 					async complete(request, signal) {
 						// Every earlier call is in the ledger by now, so the snapshot shows its spend.
-						finishing?.();
+						await checkpoint?.();
 						const result = await engine.complete(request, signal);
 						const u = result.usage;
 						meter.cacheRead += u.cacheRead;
@@ -145,7 +151,7 @@ export async function driveStep<J extends Job>(
 		};
 		// No budget for the jobs, which the controller guards; its live budget once `finish` runs.
 		const engines = budgetGuard(metered, store, () =>
-			finishing ? controller.snapshot().budgetUsd : null,
+			checkpoint ? controller.snapshot().budgetUsd : null,
 		);
 
 		const step = build(runId, engines);
@@ -205,11 +211,11 @@ export async function driveStep<J extends Job>(
 		});
 		// Holds the error of a `step.finish` that failed for a reason no pause covers; rethrown at the end.
 		const finishErrors: { error: unknown }[] = [];
-		const finisher: Finisher = async (signal, changed) => {
+		const finisher: Finisher = async (signal, passed) => {
 			// A job may raise the generation with no later attempt left for the gate to stop.
 			if (store.clearance() !== generation) return clearancePause();
 			if (!step.finish) return null;
-			finishing = changed;
+			checkpoint = passed;
 			try {
 				await step.finish(signal);
 				// What finish built may be published already; the next run builds it again.
@@ -218,6 +224,8 @@ export async function driveStep<J extends Job>(
 				// A refusal naming minors flagged chapters (or another write moved the generation):
 				// what finish was building is stale, so the run pauses for a rebuild.
 				if (store.clearance() !== generation) return clearancePause();
+				// Pause or stop at a checkpoint: the controller settles it.
+				if (error instanceof FinishHalted) throw error;
 				if (error instanceof BudgetReached) {
 					return { kind: "budget", spentUsd: error.spentUsd, budgetUsd: error.budgetUsd };
 				}
@@ -229,7 +237,7 @@ export async function driveStep<J extends Job>(
 				if (!signal.aborted) finishErrors.push({ error });
 				return null;
 			} finally {
-				finishing = null;
+				checkpoint = null;
 			}
 		};
 
@@ -334,5 +342,10 @@ export async function driveStep<J extends Job>(
 		return outcome;
 	} finally {
 		store.endRun(runId, outcome?.kind ?? "error");
+		// Every outcome, the caller still holding the lock: a run that flagged or blocked a
+		// chapter leaves no file the owner can open that holds text set aside (U38).
+		await withdrawUnreleased(workspace).catch((error: unknown) => {
+			options.warn(`Could not remove the files of chapters set aside: ${messageOf(error)}`);
+		});
 	}
 }

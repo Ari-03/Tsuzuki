@@ -109,13 +109,13 @@ describe("pipeline page", () => {
 		await page.getByRole("button", { name: "Translate…" }).click();
 		const dialog = page.getByRole("dialog", { name: "Translate" });
 		await dialog
-			.getByText(new RegExp(`^${TO_TRANSLATE} chapters, estimated \\$[\\d.]+\\.`))
+			.getByText(new RegExp(`^Sends ${TO_TRANSLATE} chapters, estimated \\$[\\d.]+\\.`))
 			.waitFor();
 		await dialog.getByText("No budget: this run can spend without a cap.").waitFor();
 
 		// A smaller range is planned again.
 		await dialog.getByLabel("at most").fill("3");
-		await dialog.getByText(/^3 chapters, estimated/).waitFor();
+		await dialog.getByText(/^Sends 3 chapters, estimated/).waitFor();
 		await dialog.getByLabel("to", { exact: true }).fill("40");
 		await dialog.getByText("The book has 30 raw chapters.").waitFor();
 		expect(await dialog.getByRole("button", { name: "Start translating" }).isDisabled()).toBe(true);
@@ -124,6 +124,29 @@ describe("pipeline page", () => {
 		await dialog.waitFor({ state: "hidden" });
 		expect(app.fake.calls.length).toBe(calls);
 		expect(app.runs.activity("dialog")).toBeNull();
+		expect(app.errors).toEqual([]);
+	});
+
+	test("a budget typed in the dialog is planned, shown and confirmed: Start starts the run under it", async () => {
+		const id = await app.makeNovel("prepassed", "typed-budget");
+		const page = await open(id);
+		await page.getByRole("button", { name: "Translate…" }).click();
+		const dialog = page.getByRole("dialog", { name: "Translate" });
+		await dialog.getByText("No budget: this run can spend without a cap.").waitFor();
+		await dialog.getByLabel("Budget in dollars").fill("40");
+		await dialog
+			.getByText("The run pauses when this novel's spend reaches the budget of $40.00.")
+			.waitFor();
+		await dialog.getByRole("button", { name: "Start translating" }).click();
+		// Refused as a changed plan, the dialog would stay open with planChangedText.
+		await dialog.waitFor({ state: "hidden" });
+		await stepIs(page, "Translate", "Done");
+		const workspace = openWorkspace(join(app.library, id));
+		try {
+			expect(workspace.config.budgetUsd).toBe(40);
+		} finally {
+			workspace.close();
+		}
 		expect(app.errors).toEqual([]);
 	});
 
@@ -183,7 +206,7 @@ describe("pipeline page", () => {
 		const page = await open(id);
 		await page.getByRole("button", { name: "Translate…" }).click();
 		const dialog = page.getByRole("dialog", { name: "Translate" });
-		await dialog.getByText(new RegExp(`^${TO_TRANSLATE} chapters, estimated`)).waitFor();
+		await dialog.getByText(new RegExp(`^Sends ${TO_TRANSLATE} chapters, estimated`)).waitFor();
 		const calls = app.fake.calls.length;
 
 		// The page's revision polls are held, so it cannot notice the change before Start does:
@@ -201,7 +224,9 @@ describe("pipeline page", () => {
 			await dialog.getByRole("button", { name: "Start translating" }).click();
 			await dialog.getByText(planChangedText).waitFor();
 			// Planned again: chapter 11 is no longer in the run.
-			await dialog.getByText(new RegExp(`^${TO_TRANSLATE - 1} chapters, estimated`)).waitFor();
+			await dialog
+				.getByText(new RegExp(`^Sends ${TO_TRANSLATE - 1} chapters, estimated`))
+				.waitFor();
 		} finally {
 			await page.unroute(isPoll);
 			for (const release of held.splice(0)) await release();

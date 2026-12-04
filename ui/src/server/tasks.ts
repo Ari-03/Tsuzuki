@@ -9,14 +9,13 @@ import {
 	type AlignOverride,
 	alignNovel,
 	BudgetReached,
-	type ExportResult,
 	exportNovel,
 	importSides,
 	type SideImport,
 } from "../../../src/app/index.ts";
 import type { Side } from "../../../src/core/types.ts";
 import type { EngineProvider } from "../../../src/engines/engine.ts";
-import { openWorkspace, parseConfig } from "../../../src/store/index.ts";
+import { parseConfig } from "../../../src/store/index.ts";
 import type { RunChoice } from "../shared/events.ts";
 import type { ImportedSide } from "../shared/imports.ts";
 import { novelDir } from "./library.ts";
@@ -84,9 +83,9 @@ export function createTasks(deps: TaskDeps) {
 	 * Saves the uploaded files under the novel folder and imports them, raw
 	 * first. Files are sorted (and a bad upload refused) before the lock is
 	 * taken. Each side's `skipped` lists the files the upload left out, then
-	 * what the importer skipped. A side's `first` and `last` titles are null
-	 * when that chapter may not be shown (`releasedChapter`), so the reply
-	 * carries no title of a blocked chapter. If the import then fails, the
+	 * what the importer skipped. A side's `first` and `last` are chapter
+	 * numbers: the reply carries no title, and the page looks titles up as
+	 * they may be shown now (`importTitles`). If the import then fails, the
 	 * novel's chapters stay as they were; the next upload replaces the saved files.
 	 */
 	async function importUploads(novel: string, input: UploadInput): Promise<ImportedSide[]> {
@@ -113,13 +112,16 @@ export function createTasks(deps: TaskDeps) {
 			} catch (error) {
 				throw plainImportError(error, paths);
 			}
-			return imported.map(({ side, chapters, first, last, skipped }) => ({
-				side,
-				chapters,
-				first,
-				last,
-				skipped: [...(dropped.get(side) ?? []), ...skipped],
-			}));
+			return imported.map(({ side, chapters, skipped }) => {
+				const numbers = workspace.store.listChapters(side).map((chapter) => chapter.index);
+				return {
+					side,
+					chapters,
+					first: numbers[0] ?? null,
+					last: numbers.at(-1) ?? null,
+					skipped: [...(dropped.get(side) ?? []), ...skipped],
+				};
+			});
 		});
 	}
 
@@ -159,32 +161,19 @@ export function createTasks(deps: TaskDeps) {
 		});
 	}
 
-	// The build without the lock when `withHuman` is the remembered choice; null when it changes it.
-	async function buildUnlocked(novel: string, withHuman: boolean): Promise<ExportResult | null> {
-		const workspace = openWorkspace(deps.novelDir(novel));
-		try {
-			if (workspace.config.export.withHuman !== withHuman) return null;
-			return await exportNovel(workspace, { withHuman: null, epubPath: null });
-		} finally {
-			workspace.close();
-		}
-	}
-
 	/**
-	 * Builds the EPUB. A changed "fan-translated chapters first" choice is
-	 * saved to tsuzuki.json, so that build is a task holding the lock; a build
-	 * with the remembered choice takes no lock, as `tsuzuki export` does, and
-	 * may overlap another build or a translate run's rebuild. Nothing has to
-	 * wait: a file and manifest from two overlapping builds do not match, so
-	 * the file reads as invalid and the page says to build again (ADR 0002).
+	 * Builds the EPUB with `exportNovel`, as `tsuzuki export` does, under the
+	 * novel's lock: an `export` task. So no build can publish an EPUB that a
+	 * command withdrew meanwhile, and a changed "fan-translated chapters first"
+	 * choice is saved to tsuzuki.json under the same lock. While a run, another
+	 * task or a terminal command holds the novel, it is refused with that
+	 * holder's sentence; a translate run rebuilds the EPUB itself as it goes.
 	 * Throws a plain sentence when nothing is translated yet.
 	 */
 	async function buildEpub(novel: string, withHuman: boolean): Promise<{ chapters: number }> {
-		const result =
-			(await buildUnlocked(novel, withHuman)) ??
-			(await deps.runs.task(novel, "export", (locked) =>
-				exportNovel(locked, { withHuman, epubPath: null }),
-			));
+		const result = await deps.runs.task(novel, "export", (workspace) =>
+			exportNovel(workspace, { withHuman, epubPath: null }),
+		);
 		if (result.epubPath === null) {
 			throw new Error("Nothing is translated yet, so there is no book to build.");
 		}

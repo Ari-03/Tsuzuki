@@ -65,8 +65,10 @@ const keyOf = <K extends string>(names: Record<K, string>, value: string): value
 
 /**
  * The edit dialog for `entry`, or for a new term when `entry` is null.
- * `busy` is why nothing can be saved right now (a run, another change, a
- * terminal command), or null. `onDone` gets the sentence to show after a
+ * `entry` is the released entry as the page's data has it now: the page
+ * keeps only its source and unmounts the dialog, draft and all, once that
+ * source leaves the released list (U39). `busy` is why nothing can be saved
+ * right now (a run, another change, a terminal command), or null. `onDone` gets the sentence to show after a
  * save or delete; the page's data is reloaded first.
  */
 export function GlossaryEditDialog({

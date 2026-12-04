@@ -1,9 +1,13 @@
 // Glossary editing in a real browser (P16): a changed rendering is saved as
 // set by the owner and is still there after a reload; a new term can be added
-// and deleted again; nothing is sent to an engine.
+// and deleted again; an open edit of a term hidden since closes with its
+// draft (U39); nothing is sent to an engine.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { join } from "node:path";
 import type { Locator } from "playwright-core";
+import { HOLDOUT_META_KEY } from "../../src/app/index.ts";
+import { openWorkspace } from "../../src/store/index.ts";
 import { type App, startApp } from "./harness.ts";
 
 // Waits until the page is live and `button` can be clicked: an early click does nothing.
@@ -85,5 +89,34 @@ test("a new term can be added, and deleted again after a confirmation", async ()
 	await dialog.getByLabel("In English", { exact: true }).waitFor();
 	expect(await dialog.getByRole("button", { name: "Delete…" }).count()).toBe(0);
 	await dialog.getByRole("button", { name: "Cancel" }).click();
+	expect(app.errors).toEqual([]);
+});
+
+test("U39: an open edit of a learned term closes, draft and all, once a raise hides the term", async () => {
+	const id = await app.makeNovel("learned", "hidden-edit", "Hidden Edit");
+	const { page } = app;
+	await page.goto(`${app.url}/n/${id}/glossary`);
+	const edit = page.getByRole("button", { name: "Edit 青云宗" });
+	await live(edit);
+	await edit.click();
+	const dialog = page.getByRole("dialog");
+	const draft = "A draft rendering";
+	await dialog.getByLabel("In English", { exact: true }).fill(draft);
+
+	// A terminal command changes the holdout, which raises the generation: learned terms are hidden.
+	const workspace = openWorkspace(join(app.library, id));
+	try {
+		const from = Number(workspace.store.getMeta(HOLDOUT_META_KEY));
+		workspace.store.setHoldout(from - 1);
+	} finally {
+		workspace.close();
+	}
+	await page
+		.getByRole("button", { name: "Edit 青云宗" })
+		.waitFor({ state: "detached", timeout: 10_000 });
+	await dialog.waitFor({ state: "detached" });
+	const text = await page.content();
+	expect(text).not.toContain("青云宗");
+	expect(text).not.toContain(draft);
 	expect(app.errors).toEqual([]);
 });

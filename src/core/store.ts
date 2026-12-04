@@ -135,15 +135,23 @@ export interface Store {
 	/** The latest row of every chapter for `purpose`, without text, in chapter order. */
 	listTranslations(purpose: Translation["purpose"]): TranslationInfo[];
 	/**
-	 * Raises a stale `done` or `flagged` row to the store's current generation
-	 * when `promptHash` is the row's. True when it did. A row of a blocked
-	 * chapter is never raised.
+	 * Raises a stale `done` or `flagged` row to `generation` when `promptHash`
+	 * is the row's and the counter still equals `generation` (the generation
+	 * the caller built the comparison prompt at). True when it did; false when
+	 * the counter moved meanwhile. A row of a blocked chapter is never raised.
 	 */
 	restampTranslation(
 		rawIndex: number,
 		purpose: Translation["purpose"],
 		promptHash: string,
+		generation: number,
 	): boolean;
+	/**
+	 * Runs `read` inside one SQLite read transaction, so every read in it sees
+	 * one consistent state of the database. Writes from other connections that
+	 * commit meanwhile are not seen. Returns what `read` returns.
+	 */
+	snapshot<T>(read: () => T): T;
 
 	/** Records calls that belong to no translation (align, learn, prepass, judge). */
 	addLedger(entries: LedgerEntry[]): void;

@@ -36,16 +36,29 @@ describe("words-import", () => {
 	});
 
 	test("importResultText gives the count and the first and last titles", () => {
-		const side: ImportedSide = {
-			side: "raw",
-			chapters: 3,
-			first: "第1章",
-			last: "第3章",
-			skipped: [],
-		};
-		expect(importResultText(side)).toBe("Imported 3 raw chapters, from “第1章” to “第3章”.");
-		expect(importResultText({ ...side, side: "human", chapters: 1, last: "第1章" })).toBe(
+		const side: ImportedSide = { side: "raw", chapters: 3, first: 1, last: 3, skipped: [] };
+		const titles = new Map([
+			[1, "第1章"],
+			[3, "第3章"],
+		]);
+		const titleOf = (index: number) => titles.get(index) ?? null;
+		expect(importResultText(side, titleOf)).toBe(
+			"Imported 3 raw chapters, from “第1章” to “第3章”.",
+		);
+		expect(importResultText({ ...side, side: "human", chapters: 1, last: 1 }, titleOf)).toBe(
 			"Imported 1 fan-translated chapter: “第1章”.",
+		);
+	});
+
+	test("importResultText names a title that may not be shown by its number, and waits for titles", () => {
+		const side: ImportedSide = { side: "raw", chapters: 3, first: 1, last: 3, skipped: [] };
+		const titleOf = (index: number) => (index === 1 ? "第1章" : null);
+		expect(importResultText(side, titleOf)).toBe(
+			"Imported 3 raw chapters, from “第1章” to chapter 3.",
+		);
+		expect(importResultText(side, null)).toBe("Imported 3 raw chapters.");
+		expect(importResultText({ ...side, chapters: 0, first: null, last: null }, titleOf)).toBe(
+			"Imported 0 raw chapters.",
 		);
 	});
 

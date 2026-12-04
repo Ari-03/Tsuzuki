@@ -1,6 +1,8 @@
 // What init, import and align do without a terminal: create a novel folder,
 // load chapters into it, and pair raw with fan-translated chapters. The CLI
 // commands and the web UI both call these; the caller holds the novel's lock.
+// Import and align end with `withdrawUnreleased`, since a changed chapter or
+// pairing can set text aside, so every caller removes its files the same way.
 
 import { existsSync } from "node:fs";
 import { basename, resolve } from "node:path";
@@ -17,6 +19,7 @@ import { importPath } from "../ingest/index.ts";
 import { type AlignOverride, align, budgetGuard } from "../knowledge/index.ts";
 import { initWorkspace, workspacePaths } from "../store/index.ts";
 import { workspaceEngines } from "./engines.ts";
+import { withdrawUnreleased } from "./export.ts";
 
 /** The source languages a novel can have. */
 export const SOURCE_LANGS = ["zh", "ko", "ja"] as const satisfies readonly SourceLang[];
@@ -102,12 +105,24 @@ const SIDES = ["raw", "human"] as const satisfies readonly Side[];
 /**
  * Reads each given side from an EPUB or a folder and replaces that side's chapters, raw first.
  * Every side is read before any is replaced, so a side with no chapters (which throws a plain
- * sentence) leaves the novel as it was.
+ * sentence) leaves the novel as it was. Ends with `withdrawUnreleased`, success or not (U38).
  */
 export async function importSides(
 	workspace: Workspace,
 	sides: Partial<Record<Side, string>>,
 	options: { minChars?: number } = {},
+): Promise<SideImport[]> {
+	try {
+		return await replaceSides(workspace, sides, options);
+	} finally {
+		await withdrawUnreleased(workspace);
+	}
+}
+
+async function replaceSides(
+	workspace: Workspace,
+	sides: Partial<Record<Side, string>>,
+	options: { minChars?: number },
 ): Promise<SideImport[]> {
 	const loaded: { side: Side; path: string; result: ImportResult }[] = [];
 	for (const side of SIDES) {
@@ -150,6 +165,8 @@ export type AlignResult = Awaited<ReturnType<typeof align>>;
  * Pairs raw and fan-translated chapters and saves the alignment. With `verify`, a run row is
  * opened and closed around the checks, and the cheap model is reached only through the novel's
  * gated provider behind the budget guard. Throws a plain sentence when a side is not imported.
+ * Ends with `withdrawUnreleased`, success or not: a new pairing, or a chapter verify flagged,
+ * can set text aside (U38).
  */
 export async function alignNovel(
 	workspace: Workspace,
@@ -185,5 +202,7 @@ export async function alignNovel(
 	} catch (error) {
 		if (runId !== null) store.endRun(runId, "error");
 		throw error;
+	} finally {
+		await withdrawUnreleased(workspace);
 	}
 }

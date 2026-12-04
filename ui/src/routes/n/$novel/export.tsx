@@ -1,5 +1,7 @@
 // `/n/$novel/export`: build the EPUB and take it away (DESIGN section 9,
-// "Export"). The "fan-translated chapters first" choice is saved by the build
+// "Export"). A build is a task under the novel's lock, as `tsuzuki export`
+// is, so it waits while a run, another change or a terminal command holds the
+// novel. The "fan-translated chapters first" choice is saved by the build
 // that uses it; the file's facts, its path and the download follow.
 
 import { createFileRoute, getRouteApi, useRouter } from "@tanstack/react-router";
@@ -9,11 +11,11 @@ import { buildEpub } from "../../../api/tasks.ts";
 import { Button } from "../../../components/button.tsx";
 import { Card } from "../../../components/card.tsx";
 import { useNovelEvents } from "../../../components/novel-events.tsx";
-import { problemText } from "../../../shared/words.ts";
+import { lockText, problemText } from "../../../shared/words.ts";
 import {
+	buildWaitsText,
 	builtNote,
 	builtText,
-	CHOICE_DURING_RUN,
 	COPIED,
 	COPY_FAILED,
 	contentLines,
@@ -52,7 +54,7 @@ function useNow(): number | null {
 function ExportPage() {
 	const { novel } = Route.useParams();
 	const view = Route.useLoaderData();
-	const { summary } = layout.useLoaderData();
+	const { summary, lock } = layout.useLoaderData();
 	const { activity } = useNovelEvents();
 	const router = useRouter();
 	const choiceId = useId();
@@ -62,9 +64,14 @@ function ExportPage() {
 	const [building, setBuilding] = useState(false);
 	const [note, setNote] = useState<{ tone: "good" | "bad"; text: string } | null>(null);
 
-	// A changed choice is written to tsuzuki.json, which any activity in this novel holds. A build
-	// may overlap a run: a file and manifest from two builds read as invalid, and the page says so.
-	const blocked = withHuman !== view.withHuman && activity !== null ? CHOICE_DURING_RUN : null;
+	// A build takes the novel's lock. While this window's run or change holds it, Build waits
+	// and says why; a terminal command holding it is named by the layout's banner.
+	const blocked =
+		activity !== null && !building
+			? buildWaitsText(activity.kind === "run")
+			: lockText(lock) !== null
+				? buildWaitsText(false)
+				: null;
 	// `now` is set once the page is live; a click before that would do nothing.
 	const canBuild = now !== null && view.buildable && blocked === null && !building;
 

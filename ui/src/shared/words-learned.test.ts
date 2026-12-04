@@ -82,14 +82,17 @@ describe("eval words", () => {
 	});
 
 	test("evalPlanText for chapters to send and for none", () => {
-		expect(evalPlanText({ jobs: 8, estimateUsd: 0.29 })).toBe(
+		expect(evalPlanText({ jobs: 8, blocked: 0, estimateUsd: 0.29 })).toBe(
 			"This sends 8 held-out chapters. Estimated cost: $0.290, a rough guess until the first chapters finish.",
 		);
-		expect(evalPlanText({ jobs: 1, estimateUsd: 0.036 })).toStartWith(
+		expect(evalPlanText({ jobs: 1, blocked: 0, estimateUsd: 0.036 })).toStartWith(
 			"This sends 1 held-out chapter.",
 		);
-		expect(evalPlanText({ jobs: 0, estimateUsd: 0 })).toStartWith(
+		expect(evalPlanText({ jobs: 0, blocked: 0, estimateUsd: 0 })).toStartWith(
 			"Every held-out chapter already has an eval translation",
+		);
+		expect(evalPlanText({ jobs: 1, blocked: 1, estimateUsd: 0.036 })).toBe(
+			"This sends 1 held-out chapter, estimated $0.036. 1 chapter is recorded as blocked at no cost: the content check blocks it, so nothing is sent.",
 		);
 	});
 
@@ -149,7 +152,7 @@ test("no sentence names a CLI command", () => {
 		JUDGE_HINT,
 		LEARN_FIRST_TEXT,
 		needsNotesText(2),
-		evalPlanText({ jobs: 0, estimateUsd: 0 }),
+		evalPlanText({ jobs: 0, blocked: 0, estimateUsd: 0 }),
 	];
 	for (const sentence of sentences) expect(sentence).not.toMatch(/tsuzuki \w|`/);
 });

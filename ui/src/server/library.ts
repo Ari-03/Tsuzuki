@@ -77,12 +77,14 @@ export function novelIds(root = runtime().libraryRoot): string[] {
 
 /**
  * Opens novel `id` without its lock (reads work while a run or a CLI command
- * holds it), runs `read` and always closes it. Every read server function uses it.
+ * holds it), runs `read` inside one `store.snapshot`, so the whole reply
+ * comes from one state of the database, and always closes it. Every read
+ * server function uses it; `read` is synchronous, as a snapshot must be.
  */
 export function readNovel<T>(id: string, read: (workspace: Workspace) => T): T {
 	const workspace = openWorkspace(novelDir(id));
 	try {
-		return read(workspace);
+		return workspace.store.snapshot(() => read(workspace));
 	} finally {
 		workspace.close();
 	}

@@ -45,6 +45,16 @@ export function usd(value: number, estimate: boolean): string {
 	return `${estimate ? "~" : ""}$${amount}`;
 }
 
+/**
+ * A plan's chapters that a run saves as blocked without a call, since their
+ * content check blocks them (`TranslatePlan.blocked`). Empty when there are none.
+ */
+export function blockedPlanText(blocked: number): string {
+	if (blocked === 0) return "";
+	const one = blocked === 1;
+	return `${plural(blocked, "chapter")} ${one ? "is" : "are"} recorded as blocked at no cost: the content check blocks ${one ? "it" : "them"}, so nothing is sent.`;
+}
+
 /** The languages a novel can be in, by name. */
 export const LANGUAGES: Record<SourceLang, string> = {
 	zh: "Chinese",

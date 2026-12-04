@@ -25,8 +25,9 @@ until translate runs again.
 			epub: { type: "string" },
 		});
 		const flag = values["with-human"];
-		// Saving the choice writes tsuzuki.json, so it takes the novel's lock; a bare export does not.
-		return withWorkspace(values, flag === undefined ? null : "export", async (workspace) => {
+		// Always under the novel's lock, so no export can publish an EPUB that a command
+		// withdrew meanwhile (U38), and saving the choice writes tsuzuki.json.
+		return withWorkspace(values, "export", async (workspace) => {
 			const result = await exportNovel(workspace, {
 				withHuman: flag ?? null,
 				epubPath: values.epub ?? null,

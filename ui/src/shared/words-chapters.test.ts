@@ -119,10 +119,16 @@ describe("words for the start dialogs", () => {
 
 	test("the plan and the budget", () => {
 		const choice = { engine: "claude-api", model: "claude-sonnet-5-5", effort: "medium" };
-		expect(planText({ jobs: 3, estimateUsd: 0.108, choice })).toBe(
-			"3 chapters, estimated $0.108, with claude-sonnet-5-5 on claude-api, medium effort.",
+		expect(planText({ jobs: 3, blocked: 0, estimateUsd: 0.108, choice })).toBe(
+			"Sends 3 chapters, estimated $0.108, with claude-sonnet-5-5 on claude-api, medium effort.",
 		);
-		expect(planText({ jobs: 0, estimateUsd: 0, choice })).toContain("nothing to send");
+		expect(planText({ jobs: 0, blocked: 0, estimateUsd: 0, choice })).toContain("nothing to send");
+		expect(planText({ jobs: 2, blocked: 1, estimateUsd: 0.072, choice })).toBe(
+			"Sends 2 chapters, estimated $0.072, with claude-sonnet-5-5 on claude-api, medium effort. 1 chapter is recorded as blocked at no cost: the content check blocks it, so nothing is sent.",
+		);
+		expect(planText({ jobs: 0, blocked: 2, estimateUsd: 0, choice })).toBe(
+			"Nothing is sent. 2 chapters are recorded as blocked at no cost: the content check blocks them, so nothing is sent.",
+		);
 		expect(budgetLine({ totalUsd: 14.82, hasEstimate: false, budgetUsd: null })).toBe(
 			"No budget: this run can spend without a cap. $14.82 spent so far.",
 		);

@@ -1,6 +1,9 @@
 // Read models for the chapter table and the reader. Plain functions of an open
 // workspace: they read the store and never write, so the CLI can run alongside.
-// Text reaches a view only through the store's release reads (ADR 0002): a
+// Each view is read inside one `store.snapshot`, so a terminal command that
+// blocks or reimports a chapter between two of its reads cannot pair one
+// state with another's title (U45). Text and titles reach a view only through
+// the store's release reads (ADR 0002): a
 // chapter whose content check is not clean is `blocked` and its view carries
 // no chapter text at all, and a translation built before the clearance last
 // changed is `stale` and shows no machine text.
@@ -173,36 +176,42 @@ function stateOf(
 
 const flagFindings = (findings: QcFinding[]) => findings.filter((f) => f.severity === "flag");
 
-/** Every raw chapter in order, with its state, cost, model and problem count. */
+/**
+ * Every raw chapter in order, with its state, cost, model and problem count.
+ * Titles come from `releasedChapter`, so a blocked chapter's is never read.
+ */
 export function chapterRows(workspace: Workspace): ChapterRow[] {
 	const { store } = workspace;
-	const generation = store.clearance();
-	const start = translateStart(store.getAlignment());
-	const holdout = holdoutSet(workspace);
-	const notesOf = new Map(store.listNotes().map((n) => [n.rawIndex, n]));
-	const rowOf = new Map(store.listTranslations("translate").map((t) => [t.rawIndex, t]));
+	return store.snapshot(() => {
+		const generation = store.clearance();
+		const start = translateStart(store.getAlignment());
+		const holdout = holdoutSet(workspace);
+		const notesOf = new Map(store.listNotes().map((n) => [n.rawIndex, n]));
+		const rowOf = new Map(store.listTranslations("translate").map((t) => [t.rawIndex, t]));
 
-	return store.listChapters("raw").map((chapter): ChapterRow => {
-		const notes = notesOf.get(chapter.index) ?? null;
-		const row = rowOf.get(chapter.index) ?? null;
-		const state = stateOf(chapter.index, start, notes, row);
-		const sendable =
-			state === "pending" || state === "stale" || state === "flagged" || state === "refused";
-		// Only flagged rows have flag findings, so only they are read in full.
-		const current =
-			state === "flagged" ? store.releasedTranslation(chapter.index, "translate") : null;
-		return {
-			index: chapter.index,
-			title: state === "blocked" ? "" : chapter.title,
-			chars: chapter.charCount,
-			state,
-			needsNotes: sendable && (notes === null || notes.generation !== generation),
-			holdout: holdout.has(chapter.index),
-			costUsd: row?.costUsd ?? null,
-			costIsEstimate: row?.costIsEstimate ?? false,
-			model: row?.model ?? null,
-			problems: current?.status === "flagged" ? flagFindings(current.findings).length : 0,
-		};
+		return store.listChapters("raw").map((chapter): ChapterRow => {
+			const notes = notesOf.get(chapter.index) ?? null;
+			const row = rowOf.get(chapter.index) ?? null;
+			const state = stateOf(chapter.index, start, notes, row);
+			const sendable =
+				state === "pending" || state === "stale" || state === "flagged" || state === "refused";
+			// Only flagged rows have flag findings, so only they are read in full.
+			const current =
+				state === "flagged" ? store.releasedTranslation(chapter.index, "translate") : null;
+			const released = state === "blocked" ? null : store.releasedChapter("raw", chapter.index);
+			return {
+				index: chapter.index,
+				title: released?.title ?? "",
+				chars: chapter.charCount,
+				state,
+				needsNotes: sendable && (notes === null || notes.generation !== generation),
+				holdout: holdout.has(chapter.index),
+				costUsd: row?.costUsd ?? null,
+				costIsEstimate: row?.costIsEstimate ?? false,
+				model: row?.model ?? null,
+				problems: current?.status === "flagged" ? flagFindings(current.findings).length : 0,
+			};
+		});
 	});
 }
 
@@ -220,6 +229,16 @@ export function chapterView(
 	index: number,
 	purpose: ReaderPurpose,
 	runId: number | null = null,
+): ChapterView {
+	return workspace.store.snapshot(() => readerView(workspace, index, purpose, runId));
+}
+
+// `chapterView`'s body, run inside its snapshot.
+function readerView(
+	workspace: Workspace,
+	index: number,
+	purpose: ReaderPurpose,
+	runId: number | null,
 ): ChapterView {
 	const { store, config } = workspace;
 	const rawCount = store.chapterCount("raw");

@@ -4,13 +4,13 @@ import { randomUUID } from "node:crypto";
 import {
 	existsSync,
 	linkSync,
+	lstatSync,
 	mkdirSync,
 	renameSync,
 	rmSync,
-	statSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { readInside } from "../core/fs.ts";
 import type { Store, Workspace, WorkspacePaths } from "../core/store.ts";
 import {
@@ -78,7 +78,7 @@ export function workspacePaths(dir: string, title = "book"): WorkspacePaths {
  */
 function writeFileAtomicSync(path: string, content: string): void {
 	mkdirSync(dirname(path), { recursive: true });
-	const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+	const temp = `${path}.${randomUUID()}.tmp`;
 	writeFileSync(temp, content);
 	renameSync(temp, path);
 }
@@ -129,11 +129,18 @@ function isAlive(pid: number): boolean {
 	}
 }
 
-function readLock(path: string): LockFile | null {
+// The lock file's bytes, or null when nothing readable is there.
+function lockBytes(path: string): Buffer | null {
 	try {
-		const lock: Partial<LockFile> = JSON.parse(
-			readInside(dirname(path), path)?.toString("utf8") ?? "",
-		);
+		return readInside(dirname(path), path);
+	} catch {
+		return null;
+	}
+}
+
+function parseLock(bytes: Buffer | null): LockFile | null {
+	try {
+		const lock: Partial<LockFile> = JSON.parse(bytes?.toString("utf8") ?? "");
 		return typeof lock.pid === "number"
 			? { pid: lock.pid, command: "", startedAt: "", ...lock }
 			: null;
@@ -141,6 +148,11 @@ function readLock(path: string): LockFile | null {
 		return null;
 	}
 }
+
+const readLock = (path: string) => parseLock(lockBytes(path));
+
+const isCode = (error: unknown, code: string) =>
+	error instanceof Error && "code" in error && error.code === code;
 
 /** Who holds a novel's `tsuzuki.lock`: `alive` is false for a lock a dead process left, `own` true for this process. */
 export type LockStatus = LockFile & { alive: boolean; own: boolean };
@@ -153,13 +165,25 @@ export function lockStatus(dir: string): LockStatus | null {
 
 /**
  * Creates the lock for `command`, or throws a plain sentence when a live
- * process holds it. A lock left by a dead process is replaced. The content is
- * written to a temp file and hard-linked into place, so the lock is created
- * exclusively (like `wx`) and never seen half-written.
+ * process holds it. The content is written to a temp file and hard-linked into
+ * place, so the lock is created exclusively (like `wx`) and never seen
+ * half-written. A lock left by a dead process (or unreadable) is reclaimed by
+ * renaming it to a unique name: only one reclaimer can move a given file, and
+ * the mover checks it moved the very lock it read. One that moved another
+ * lock (a live one, created since its read) links it back and gives up. Known
+ * limit: when a third command creates a lock in that instant, the link back
+ * fails and the live lock is lost. `onStale` is a test seam, run between
+ * reading a dead holder and reclaiming it.
  */
-function acquireLock(path: string, command: string): void {
-	const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+export function acquireLock(path: string, command: string, onStale = () => {}): void {
+	const temp = `${path}.${randomUUID()}.tmp`;
 	const mine: LockFile = { pid: process.pid, command, startedAt: new Date().toISOString() };
+	const busy = (held: LockFile | null) => {
+		const started = held ? new Date(held.startedAt).toTimeString().slice(0, 5) : "?";
+		return new Error(
+			`Another tsuzuki command (${held?.command || "unknown"}, started ${started}) is using this novel. Wait for it, or stop it first.`,
+		);
+	};
 	writeFileSync(temp, `${JSON.stringify(mine)}\n`);
 	try {
 		for (let attempt = 0; ; attempt++) {
@@ -167,16 +191,32 @@ function acquireLock(path: string, command: string): void {
 				linkSync(temp, path);
 				return;
 			} catch (error) {
-				if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+				if (!isCode(error, "EEXIST")) throw error;
 			}
-			const held = readLock(path);
-			if (attempt > 0 || (held && isAlive(held.pid))) {
-				const started = held ? new Date(held.startedAt).toTimeString().slice(0, 5) : "?";
-				throw new Error(
-					`Another tsuzuki command (${held?.command || "unknown"}, started ${started}) is using this novel. Wait for it, or stop it first.`,
-				);
+			const seen = lockBytes(path);
+			const held = parseLock(seen);
+			if (attempt > 0 || (held && isAlive(held.pid))) throw busy(held);
+			if (seen === null) continue; // gone since the link failed: try once more
+			onStale();
+			const aside = `${path}.${randomUUID()}.stale`;
+			try {
+				renameSync(path, aside);
+			} catch (error) {
+				if (isCode(error, "ENOENT")) continue; // another reclaimer moved it first
+				throw error;
 			}
-			rmSync(path, { force: true });
+			const moved = lockBytes(aside);
+			if (moved?.equals(seen)) {
+				rmSync(aside, { force: true });
+				continue;
+			}
+			try {
+				linkSync(aside, path);
+			} catch {
+				// A third command holds the path now; see the known limit above.
+			}
+			rmSync(aside, { force: true });
+			throw busy(parseLock(moved));
 		}
 	} finally {
 		rmSync(temp, { force: true });
@@ -223,21 +263,32 @@ function stampGeneration(stamp: string | null): number | null {
  * and after the files, and the generation is null unless both reads return
  * the same stamp: a save that overlaps the read, at any generation, makes the
  * bundle stale (U29). Anything but a file (a folder a failed save left, say)
- * reads as absent.
+ * reads as absent. A JSON file that does not parse throws a plain sentence
+ * naming the file and nothing from it: the parser's own message quotes the
+ * file, which may hold terms set aside since (U44).
  */
 export function readLearned(
 	paths: WorkspacePaths,
 	store: Pick<Store, "getMeta">,
 ): SavedLearned | null {
 	const text = (path: string) => readInside(paths.root, path)?.toString("utf8") ?? null;
+	const parse = (path: string, content: string) => {
+		try {
+			return JSON.parse(content);
+		} catch {
+			throw new Error(
+				`${relative(paths.root, path)} in the novel folder is not valid JSON. Fix it by hand, or run learn again to write it.`,
+			);
+		}
+	};
 	const json = <T>(path: string, fallback: T): T => {
 		const content = text(path);
-		return content === null ? fallback : JSON.parse(content);
+		return content === null ? fallback : parse(path, content);
 	};
 	const before = store.getMeta(LEARNED_GENERATION);
 	const glossaryText = text(paths.glossary);
 	if (glossaryText === null) return null;
-	const glossary: Glossary = JSON.parse(glossaryText);
+	const glossary: Glossary = parse(paths.glossary, glossaryText);
 	const examples: ExamplePassage[] = json(paths.examples, []);
 	const voices: VoiceSheet[] = json(paths.voices, []);
 	const stats: { lengthRatio?: number } = json(paths.learnedStats, {});
@@ -268,14 +319,15 @@ const REVISION_FILES = [
 
 /**
  * A string that changes whenever the novel in `dir` may have: built from
- * `stat` of the database, its WAL, `tsuzuki.json`, the lock and the learned
+ * `lstat` of the database, its WAL, `tsuzuki.json`, the lock and the learned
  * files (each saved chapter changes the WAL). It opens no database, so a page
  * can poll it while a run writes (U32).
  */
 export function novelRevision(dir: string): string {
 	const root = resolve(dir);
 	return REVISION_FILES.map((name) => {
-		const stats = statSync(join(root, name), { bigint: true, throwIfNoEntry: false });
+		// lstat: a link reports its own metadata, never its target's (U40).
+		const stats = lstatSync(join(root, name), { bigint: true, throwIfNoEntry: false });
 		return stats ? `${stats.ino}:${stats.size}:${stats.mtimeNs}` : "-";
 	}).join("|");
 }

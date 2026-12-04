@@ -141,11 +141,21 @@ describe("restampTranslation", () => {
 	test("the row's own hash makes it released; another hash does not", () => {
 		store.saveTranslation(row(1, 3, "hash-1"), []);
 		raiseTo(4);
-		expect(store.restampTranslation(1, "translate", "other")).toBe(false);
+		expect(store.restampTranslation(1, "translate", "other", 4)).toBe(false);
 		expect(store.releasedTranslation(1, "translate")).toBeNull();
-		expect(store.restampTranslation(1, "translate", "hash-1")).toBe(true);
+		expect(store.restampTranslation(1, "translate", "hash-1", 4)).toBe(true);
 		expect(store.releasedTranslation(1, "translate")).toMatchObject({ generation: 4 });
-		expect(store.restampTranslation(1, "translate", "hash-1")).toBe(false);
+		expect(store.restampTranslation(1, "translate", "hash-1", 4)).toBe(false);
+	});
+
+	test("a restamp built at a generation the counter has left writes nothing", () => {
+		store.saveTranslation(row(1, 3, "hash-1"), []);
+		raiseTo(4);
+		// The caller compared prompts at 4; a raise to 5 lands before its write.
+		raiseTo(5);
+		expect(store.restampTranslation(1, "translate", "hash-1", 4)).toBe(false);
+		expect(store.latestTranslation(1, "translate")?.generation).toBe(3);
+		expect(store.releasedTranslation(1, "translate")).toBeNull();
 	});
 
 	test("a refused row is never restamped, and a row without a hash cannot be", () => {
@@ -158,9 +168,9 @@ describe("restampTranslation", () => {
 		store.saveTranslation(refused, []);
 		store.saveTranslation(row(2, 3, null), []);
 		raiseTo(4);
-		expect(store.restampTranslation(1, "translate", "")).toBe(false);
+		expect(store.restampTranslation(1, "translate", "", 4)).toBe(false);
 		expect(store.latestTranslation(1, "translate")?.generation).toBe(3);
-		expect(store.restampTranslation(2, "translate", "")).toBe(false);
+		expect(store.restampTranslation(2, "translate", "", 4)).toBe(false);
 		expect(store.latestTranslation(2, "translate")?.generation).toBe(3);
 	});
 });
