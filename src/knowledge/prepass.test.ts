@@ -99,6 +99,43 @@ describe("prepassStep", () => {
 		});
 	});
 
+	test("clean notes whose summary is withheld are asked again; flagged notes are not", async () => {
+		const clean = {
+			sexualContent: "none",
+			minorsInSexualContent: false,
+			checkRefused: false,
+		} as const;
+		const save = (
+			rawIndex: number,
+			basis: { from: number; to: number }[] | null,
+			flagged = false,
+		) =>
+			workspace.store.saveNotes({
+				rawIndex,
+				summary: `old ${rawIndex}`,
+				terms: [],
+				contentFlags: { ...clean, minorsInSexualContent: flagged },
+				model: "claude-haiku-5-5",
+				basis,
+			});
+		save(2, [{ from: 2, to: 2 }], true); // flagged: never asked again
+		save(5, [{ from: 5, to: 5 }]); // cleared: done
+		save(6, [
+			{ from: 6, to: 6 },
+			{ from: 2, to: 2 },
+		]); // built from flagged chapter 2's entry
+		save(7, null); // saved before notes had a basis
+		const { engines } = fakeProvider({ respond: () => ({ kind: "ok", text: notesReply }) });
+		const step = prepassStep(workspace, engines, workspace.store.startRun("prepass"), {
+			from: 2,
+			to: 8,
+		});
+		expect(step.jobs.map((j) => j.id)).toEqual(["raw:3", "raw:4", "raw:6", "raw:7", "raw:8"]);
+		await runStep(step);
+		expect(workspace.store.getNotes(6)?.summary).toBe("Wang Ming trains with his master.");
+		expect(workspace.store.getNotes(2)?.summary).toBe("old 2");
+	});
+
 	test("a refused check blocks the chapter, is billed once and is not asked again", async () => {
 		const { fake, engines } = fakeProvider({
 			respond: (request): FakeReply =>

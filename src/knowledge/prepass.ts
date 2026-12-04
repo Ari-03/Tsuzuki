@@ -9,13 +9,20 @@ import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import type { Engine, EngineProvider } from "../engines/engine.ts";
 import { mergeTerms } from "./glossary.ts";
 import { isNotesReply, NOTES_SCHEMA } from "./schemas.ts";
-import { basisOf, holdoutFromOf, prepassObservations, sendableGlossary } from "./sendable.ts";
+import {
+	basisOf,
+	holdoutFromOf,
+	notesCleared,
+	prepassObservations,
+	sendableGlossary,
+} from "./sendable.ts";
 import {
 	chapterBasis,
 	DEFAULT_LENGTH_RATIO,
 	emptyGlossary,
 	engineFor,
 	estimateUsd,
+	isClean,
 	joinBasis,
 	LANGUAGE,
 	MINORS_REFUSAL,
@@ -130,7 +137,9 @@ export function contentCheck(workspace: Workspace, engine: Engine, runId: number
 /**
  * Builds the prepass step over `range`, or by default from
  * `meta.holdout_raw_from - context.summaries` (at least 1) to the last raw
- * chapter. One job per chapter without notes, each a `checkChapter` call. The
+ * chapter. One job per chapter without notes, or with clean notes whose basis
+ * is no longer cleared (`notesCleared`), each a `checkChapter` call. Flagged
+ * or refused notes are never asked again. The
  * glossary is the cached prefix, so the first job primes it. `finish` merges
  * the terms of clean stored notes at or after `meta.holdout_raw_from` (all
  * clean notes when it is unset) into the glossary as provisional prepass
@@ -158,7 +167,14 @@ export function prepassStep(
 	const check = contentCheck(workspace, engine, runId);
 	const lengthRatio = workspace.loadLearned()?.lengthRatio ?? DEFAULT_LENGTH_RATIO;
 
-	const noted = new Set(store.listNotes(span).map((n) => n.rawIndex));
+	// Notes count as done unless the chapter is clean but its summary and terms are withheld
+	// (saved without a basis, or built from a glossary entry flagged since): those are asked again.
+	const noted = new Set(
+		store
+			.listNotes(span)
+			.filter((n) => !isClean(n) || notesCleared(store, n))
+			.map((n) => n.rawIndex),
+	);
 	const pending = new Map(
 		store
 			.listChapters("raw", span)
