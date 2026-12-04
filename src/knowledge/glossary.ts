@@ -20,7 +20,9 @@ const byString = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  * for `prepass`, it is provisional. `note` lists every rendering seen when
  * there was more than one. A Korean form that is another known form plus a
  * particle, with the same rendering (철수가 next to 철수), counts for that
- * form; a form is never shortened to one nobody observed (김민아 stays).
+ * form, and an existing entry for the longer form is dropped unless it is
+ * one of those kept below; a form is never shortened to one nobody observed
+ * (김민아 stays).
  *
  * Existing entries that are locked or manual are never changed, and prepass
  * never changes a human entry. Other existing entries are recomputed from the
@@ -57,24 +59,31 @@ export function mergeTerms(
 	};
 
 	const groups = new Map<string, TermObservation[]>();
+	// Particle forms folded into a shorter form; a standalone entry left for one is stale.
+	const folded = new Set<string>();
 	const ordered = [...observations].sort((a, b) => a.rawIndex - b.rawIndex);
 	for (const observation of ordered) {
 		const rendering = observation.term.rendering.trim();
-		const form = stemOf(normalize(observation.term.source), rendering);
+		const normalized = normalize(observation.term.source);
+		const form = stemOf(normalized, rendering);
 		if (form.length === 0 || rendering.length === 0) continue;
+		if (form !== normalized) folded.add(normalized);
 		const key = bySource.has(form) ? form : (aliasOwner.get(form) ?? form);
 		groups.set(key, [...(groups.get(key) ?? []), observation]);
 	}
 
+	const kept = (current: GlossaryEntry | undefined) =>
+		current !== undefined &&
+		(current.status === "locked" ||
+			current.origin === "manual" ||
+			(origin === "prepass" && current.origin === "human"));
 	const entries = new Map(bySource);
+	for (const form of folded) {
+		if (!groups.has(form) && !kept(bySource.get(form))) entries.delete(form);
+	}
 	for (const [source, group] of groups) {
 		const current = bySource.get(source);
-		const keep =
-			current &&
-			(current.status === "locked" ||
-				current.origin === "manual" ||
-				(origin === "prepass" && current.origin === "human"));
-		if (keep) continue;
+		if (kept(current)) continue;
 		entries.set(source, buildEntry(source, group, origin, current ?? null, normalize));
 	}
 

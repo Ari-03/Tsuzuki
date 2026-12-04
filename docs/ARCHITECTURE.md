@@ -136,7 +136,7 @@ CREATE TABLE ledger (
 
 `saveTranslation` inserts the translation, clears the previous `is_current` row and appends the ledger rows in one transaction. That is the "save each chapter atomically" rule. Old translations are kept so a retranslation can be compared with what it replaced.
 
-Reimporting a side compares chapter sha256: a changed or removed chapter clears the alignment and `learn:terms:*` meta, and for raw chapters their notes and current translations; the ledger and older translation rows are kept; new chapters invalidate nothing.
+Reimporting a side compares chapter sha256: a changed or removed chapter clears the alignment and `learn:terms:*` meta, and for raw chapters their notes and current translations; the ledger and older translation rows are kept; new chapters invalidate nothing. A changed or removed human chapter also clears `meta.holdout_raw_from`, so the next learn rebuilds human-origin glossary entries (manual and prepass entries are kept), and eval needs learn to run again.
 
 There is no "running" or "failed" state in the database. A chapter is finished when it has a current row; otherwise it is pending. A crash therefore needs no recovery step.
 
@@ -157,7 +157,7 @@ Deterministic and free by default. A dynamic program walks both chapter lists in
 
 ### learn
 
-Uses aligned groups that lie wholly before the holdout. The holdout is the last `holdout` groups that have both sides; `learn` records its first raw index in `meta.holdout_raw_from` when it finishes, so the meta always names the split the saved glossary was built for. When the split changed since the last learn, human-origin glossary entries are rebuilt from the current training groups; manual and prepass entries are kept. The style and voices replies are checkpointed in `meta`, so a resumed learn does not pay for them again.
+Uses aligned groups that lie wholly before the holdout. The holdout is the last `holdout` groups that have both sides; `learn` records its first raw index in `meta.holdout_raw_from` when it finishes, so the meta always names the split the saved glossary was built for. When the split changed since the last learn, human-origin glossary entries are rebuilt from the current training groups; manual and prepass entries are kept. The style and voices replies are checkpointed in `meta` under a hash of the full translate choice (engine, model, effort, thinking) and the prompt, so a resumed learn does not pay for them again and changing any part of the choice asks again.
 
 1. **Terms** (cheap model, one call per aligned group, through the run controller): given the raw and human text, return `Term[]` as structured output. Results are stored in `meta` under `learn:terms:<rawFrom>`, so a rerun skips finished groups.
 2. **Glossary** (no model): merge all terms by normalized source form. The most frequent rendering wins. An entry is `locked` when it was seen in at least 2 chapters and its winning rendering has at least 80% of the votes; otherwise `provisional` with the alternatives in `note`. Existing `manual` entries are never overwritten.
@@ -177,11 +177,11 @@ A chapter whose flags say `minorsInSexualContent` is recorded as `blocked` by tr
 
 For each pending raw chapter: build the prompt, call the engine, run QC, save, write the markdown file. Details are in sections 5, 9 and 10.
 
-Pending means: in range, with no current `translate` row. With `--retry-flagged`, chapters whose current row is `flagged` are also pending, and their previous QC findings are appended to the body as "the last attempt had these problems". The default range starts at the first raw chapter after the last aligned group with a human side. A pending chapter without prepass notes is not dispatched, because the minors check has not run on it; the command lists it as needing a successful `tsuzuki prepass`.
+Pending means: in range, with no current `translate` row. With `--retry-flagged`, chapters whose current row is `flagged` are also pending, and their previous QC findings are appended to the body as "the last attempt had these problems". The default range starts at the first raw chapter after the last aligned group with a human side. A pending chapter without prepass notes is not dispatched, because the minors check has not run on it; the command lists it as needing a successful `tsuzuki prepass`. When human chapters are imported but the alignment is empty (a reimport clears it), translate and eval refuse to run and ask for `tsuzuki align`, since every human-covered chapter would otherwise look pending.
 
 ### export
 
-Reads current `translate` rows. `done` and `flagged` chapters are included as they are. `refused` and `blocked` chapters get a one-line placeholder so a gap is never silent. The EPUB is built fresh in a temp file and renamed over the old one.
+Reads current `translate` rows. `done` and `flagged` chapters are included as they are. `refused` and `blocked` chapters get a one-line placeholder so a gap is never silent; a `blocked` placeholder says whether the chapter was blocked before sending (attempts 0) or declined by the provider. Any `out/chapters/NNNN.md` without a current `done` or `flagged` translation is deleted, and when no translations remain the default EPUB is deleted too. The EPUB is built fresh in a temp file and renamed over the old one.
 
 ## 5. Prompt layout
 
@@ -395,18 +395,18 @@ Flagged chapters keep their text and appear in the output. `translate --retry-fl
 All languages: forms are tried longest first, scanning left to right, and a matched span is consumed, so a short form inside a longer match is not counted.
 
 - **Chinese:** forms shorter than 2 characters never match unless the entry sets `allowShort`. Longest-first is what stops 王明 from firing inside 王明月 when both are entries.
-- **Korean:** a form matches only at the start of a word (the character before it is not Hangul) and only when it is followed by a non-Hangul character or by one of a fixed list of particles and then a non-Hangul character (이/가, 은/는, 을/를, 의, 에, 에게, 에서, 와/과, 도, 만, 로/으로, 부터, 까지, 처럼, 보다, 한테, 께, 께서, 야/아, 이다, 라고/이라고, 님, 씨). So 철수가 and 철수는 match 철수, and 철수레 does not. Minimum 2 syllables unless `allowShort`. Glossary terms keep their full observed form (names such as 김민아 end in a particle syllable); particles are only skipped in the text. When merging, a form that is another observed form plus a particle with the same rendering (철수가 next to 철수) counts for that form.
+- **Korean:** a form matches only at the start of a word (the character before it is not Hangul) and only when it is followed by a non-Hangul character or by one of a fixed list of particles and then a non-Hangul character (이/가, 은/는, 을/를, 의, 에, 에게, 에서, 와/과, 도, 만, 로/으로, 부터, 까지, 처럼, 보다, 한테, 께, 께서, 야/아, 이다, 라고/이라고, 님, 씨). So 철수가 and 철수는 match 철수, and 철수레 does not. Minimum 2 syllables unless `allowShort`. Glossary terms keep their full observed form (names such as 김민아 end in a particle syllable); particles are only skipped in the text. When merging, a form that is another observed form plus a particle with the same rendering (철수가 next to 철수) counts for that form, and an existing entry for the longer form that is not locked, manual, or (for prepass) human is dropped.
 - **Japanese:** matching runs on the text with readings removed (`強敵[とも]` is matched as 強敵); the prompt still shows `base[reading]`. A katakana form must not touch more katakana on either side (アル does not match inside アルバート). Minimum 2 characters unless `allowShort`.
 
 ### Refusals
 
 1. **Detect.** An `EngineResult` of kind `refusal` (Anthropic `stop_reason: "refusal"`, OpenAI refusal part or content filter), or a `refusal-text` QC finding on an `ok` result.
-2. **Retry once on the fallback engine,** if one is configured and usable and is not the primary's engine, with the identical prompt. A refusal whose explanation names minors, children or underage content is final: no fallback, and the chapter is saved as `blocked` with the cost of the calls made.
+2. **Retry once on the fallback engine,** if one is configured and usable and is not the primary's engine, with the identical prompt. A refusal whose reason names minors, children or underage content is final (for Anthropic the reason is `stop_details.explanation` together with any text Claude returned): no fallback, and the chapter is saved as `blocked` with the cost of the calls made.
 3. **Flag and continue.** If the fallback also refuses, or there is none, the chapter is saved as `refused` with the engines that refused it, and the run moves on. Every call, including the refused ones, is in the ledger.
 
 The hard rule: Tsuzuki never tries to get around a refusal. It does not reword the prompt, split the chapter, add framing, or try further models. The one fallback retry exists because providers draw the line for ordinary adult fiction in different places, not to defeat a refusal.
 
-Sexual content involving minors is never sent for translation at all. The prepass sets `minorsInSexualContent` from the raw text, and translate saves such a chapter as `blocked` without calling any engine, primary or fallback. Neither its raw tail nor its summary goes into a neighbouring chapter's context, and nor does an unchecked chapter's tail. There is no flag or config option to override this.
+Sexual content involving minors is never sent for translation at all. The prepass sets `minorsInSexualContent` from the raw text, and translate saves such a chapter as `blocked` without calling any engine, primary or fallback. Neither its raw tail nor its summary goes into a neighbouring chapter's context, and nor does an unchecked chapter's tail. When a provider refuses a chapter for minors, translate also sets `minorsInSexualContent` on that chapter's notes. From then on it is blocked for every purpose and model choice without a call, and its tail and summary stay out of neighbours' context, until a raw reimport changes the text and deletes the notes. There is no flag or config option to override this.
 
 ## 11. Eval
 
@@ -419,7 +419,7 @@ The holdout is the last `holdout` (default 8) aligned groups with a human side. 
 - **Judge scores** (`--judge`, optional, costs money): one call per aligned group with the raw text, the human version and the machine version. Structured output: accuracy, fluency and style match on 1–5, and a list of specific mistranslations (source snippet, machine rendering, what is wrong). The owner cannot read the source, so this is the accuracy signal.
 - **Side by side:** `eval/<runId>/NNNN.md` with the human and machine versions for the owner to read.
 
-Running `eval` again with `--engine`, `--model` or `--effort` produces a second report to compare; rows are matched by the requested choice, so a fallback answer still counts for the configuration that asked for it. Judge verdicts are checkpointed in `meta`, so a resumed eval does not pay for them again. chrF and judge scores are rough; they are for comparing two configurations on the same chapters, not absolute quality.
+Running `eval` again with `--engine`, `--model` or `--effort` produces a second report to compare; rows are matched by the requested choice, so a fallback answer still counts for the configuration that asked for it. Judge verdicts are checkpointed in `meta` under a hash of the full judge choice (engine, model, effort, thinking) and the prompt, so a resumed eval does not pay for them again and a different judge choice judges anew. chrF and judge scores are rough; they are for comparing two configurations on the same chapters, not absolute quality.
 
 ## 12. EPUB dependency spike
 

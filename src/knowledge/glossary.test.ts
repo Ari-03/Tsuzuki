@@ -81,6 +81,22 @@ describe("mergeTerms", () => {
 		]);
 	});
 
+	test("an incremental prepass drops the provisional 철수가 entry once 철수 is seen", () => {
+		const first = seen(term("철수가", "Cheolsu"), 1);
+		const before = mergeTerms(first, empty("ko"), "prepass");
+		const locked = entry("철수는", { rendering: "Cheolsu" });
+		const existing: Glossary = { ...before, entries: [...before.entries, locked] };
+		const after = mergeTerms(
+			[...first, ...seen(term("철수는", "Cheolsu"), 2), ...seen(term("철수", "Cheolsu"), 3)],
+			existing,
+			"prepass",
+		);
+		expect(after.entries.map((e) => [e.source, e.aliases])).toEqual([
+			["철수", ["철수가", "철수는"]],
+			["철수는", locked.aliases],
+		]);
+	});
+
 	test("a Korean name is not folded into a shorter name rendered differently", () => {
 		const glossary = mergeTerms(
 			[...seen(term("김민아", "Kim Mina"), 1, 2), ...seen(term("김민", "Kim Min"), 3, 4)],

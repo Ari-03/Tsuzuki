@@ -227,7 +227,9 @@ export async function writeEvalReport(
 		if (judge && judgeEngine?.kind === "ready" && complete) {
 			const body = `## Source\n\n${sourceText}\n\n## Human translation\n\n${human.trim()}\n\n## Machine translation\n\n${joined}\n`;
 			// A parsed verdict is kept in meta, so an eval resumed after a budget pause skips it.
-			const key = `eval-judge:${createHash("sha256").update(`${judge.choice.model}\n${JUDGE_PREFIX}\n${body}`).digest("hex")}`;
+			// The key names the whole judge choice: another effort or thinking mode judges anew.
+			const { engine, model, effort, thinking } = judge.choice;
+			const key = `eval-judge:${createHash("sha256").update(`${engine}\n${model}\n${effort}\n${thinking}\n${JUDGE_PREFIX}\n${body}`).digest("hex")}`;
 			const saved = store.getMeta(key);
 			const savedScores: unknown = saved === null ? null : JSON.parse(saved);
 			if (isJudgeScores(savedScores)) {

@@ -282,6 +282,20 @@ describe("claude-api results", () => {
 		});
 	});
 
+	test("a refusal keeps Claude's text reason in the detail", async () => {
+		const { engine } = stubClient(() =>
+			messageStream({
+				text: "I can't translate this: it sexualizes a minor.",
+				stopReason: "refusal",
+				stopDetails: { type: "refusal", category: null, explanation: null },
+			}),
+		);
+		expect(await engine.complete(request(), signal())).toMatchObject({
+			kind: "refusal",
+			detail: "I can't translate this: it sexualizes a minor.",
+		});
+	});
+
 	test("max_tokens and model_context_window_exceeded map to truncated", async () => {
 		for (const stopReason of ["max_tokens", "model_context_window_exceeded"]) {
 			const { engine } = stubClient(() => messageStream({ text: "# One\n\nHal", stopReason }));

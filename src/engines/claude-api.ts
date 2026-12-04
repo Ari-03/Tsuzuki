@@ -130,11 +130,15 @@ function resultFrom(request: EngineRequest, message: Message): EngineResult {
 		case "stop_sequence":
 			return { ...billed, kind: "ok", text };
 		case "refusal":
+			// Claude may give its reason as text instead of, or besides, the explanation. Keep
+			// both so the pipeline can see a refusal that names minors.
 			return {
 				...billed,
 				kind: "refusal",
 				category: message.stop_details?.category ?? null,
-				detail: message.stop_details?.explanation ?? "stop_reason: refusal",
+				detail:
+					[message.stop_details?.explanation, text.trim()].filter(Boolean).join(" — ") ||
+					"stop_reason: refusal",
 			};
 		default:
 			// max_tokens and model_context_window_exceeded; tool_use and pause_turn

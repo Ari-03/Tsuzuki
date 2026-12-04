@@ -1,6 +1,6 @@
 // `tsuzuki export`: rewrite out/chapters/*.md and rebuild the EPUB from the database.
 
-import { rm } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Workspace } from "../../core/store.ts";
 import {
@@ -16,14 +16,16 @@ import { type Command, parseFlags, print, withWorkspace } from "../context.ts";
 export type ExportOptions = { withHuman: boolean; epubPath: string | null };
 
 const HEADING = /^\s*#\s+([^\n]+)/;
+const CHAPTER_FILE = /^\d+\.md$/;
 
 /**
  * Writes a markdown file for every current `done` or `flagged` translation
  * and builds the EPUB from all current translate rows, in raw order. Refused
  * and blocked chapters get a one-line placeholder in the EPUB so a gap is
- * never silent, and lose any chapter file left from an earlier translation. `withHuman` puts the human chapters first, followed by the
- * translations after the human translation ends. Builds nothing when there
- * are no translations.
+ * never silent. Any other chapter file (left from a translation that is no
+ * longer current) is deleted. `withHuman` puts the human chapters first,
+ * followed by the translations after the human translation ends. Builds
+ * nothing, and deletes the default EPUB, when there are no translations.
  */
 export async function exportBook(
 	workspace: Workspace,
@@ -37,10 +39,6 @@ export async function exportBook(
 		const chapter = store.getChapter("raw", info.rawIndex);
 		if (!translation || !chapter) continue;
 		const fallbackTitle = chapter.title;
-		if (translation.status === "refused" || translation.status === "blocked") {
-			// A chapter refused or blocked on retry may still have the file of its earlier translation.
-			await rm(join(paths.chaptersDir, chapterFileName(chapter.index, rawCount)), { force: true });
-		}
 		switch (translation.status) {
 			case "done":
 			case "flagged": {
@@ -61,12 +59,29 @@ export async function exportBook(
 				machine.push({
 					index: chapter.index,
 					title: fallbackTitle,
-					markdown: `# ${fallbackTitle}\n\n*Chapter ${chapter.index} is not translated: it was blocked before sending because the prepass flagged sexual content involving minors.*`,
+					markdown: `# ${fallbackTitle}\n\n*Chapter ${chapter.index} is not translated: ${
+						translation.attempts === 0
+							? "it was blocked before sending because it was flagged for sexual content involving minors"
+							: "the model declined it as sexual content involving minors, and it was not sent again"
+					}.*`,
 				});
 				break;
 		}
 	}
-	if (machine.length === 0) return { chapters: 0, epubPath: null };
+	// A refused, blocked or invalidated chapter may still have the file of an earlier translation.
+	// Checked against the store file by file, so a chapter a running translate just saved keeps its file.
+	for (const name of await readdir(paths.chaptersDir).catch(() => [])) {
+		if (!CHAPTER_FILE.test(name)) continue;
+		const index = Number.parseInt(name, 10);
+		const status = store.currentTranslation(index, "translate")?.status;
+		const current =
+			name === chapterFileName(index, rawCount) && (status === "done" || status === "flagged");
+		if (!current) await rm(join(paths.chaptersDir, name), { force: true });
+	}
+	if (machine.length === 0) {
+		await rm(paths.epub, { force: true });
+		return { chapters: 0, epubPath: null };
+	}
 
 	let chapters = machine;
 	if (options.withHuman) {

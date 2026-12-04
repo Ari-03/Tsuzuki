@@ -3,10 +3,11 @@ import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "no
 import { join } from "node:path";
 import type { Step } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
-import type { AlignmentGroup, NovelConfig, SourceLang } from "../core/types.ts";
+import type { AlignmentGroup, ModelChoice, NovelConfig, SourceLang } from "../core/types.ts";
 import type { EngineRequest } from "../engines/engine.ts";
 import { createFakeEngine, type FakeReply } from "../engines/fake.ts";
 import { createRunController } from "../run/controller.ts";
+import { HOLDOUT_META_KEY } from "./chapters.ts";
 import { type ChapterJob, translateStep, writeEvalReport } from "./index.ts";
 import {
 	chapterInBody,
@@ -310,6 +311,46 @@ describe("job lists", () => {
 		expect(six).toContain("Summary of chapter 4.");
 	});
 
+	test("a provider's minors refusal blocks the chapter for every later choice and as context", async () => {
+		const ws = book("ja", { raw: 5, human: 5, holdoutFrom: 4 });
+		const translate = translating("ja");
+		const primary = createFakeEngine({
+			id: "claude-api",
+			respond: (request) =>
+				chapterInBody(request.body).title.replace(/\D/g, "") === "4"
+					? { kind: "refusal", category: "involves a minor" }
+					: translate(request),
+		});
+		const evalOptions = { ...translateOptions(ws), purpose: "eval" as const };
+		const first = translateStep(ws, providerOf(primary), 1, evalOptions);
+		for (const job of first.jobs) await first.worker(job, signal);
+		expect(ws.store.currentTranslation(4, "eval")?.status).toBe("blocked");
+		const five = primary.calls.find((c) => chapterInBody(c.body).title.includes("5"));
+		expect(five?.body).not.toContain("End of the previous chapter");
+		expect(five?.body).not.toContain("Summary of chapter 4.");
+
+		const high = { ...ws.config.translate, effort: "high" as const };
+		const again = translateStep(ws, providerOf(primary), 2, { ...evalOptions, choice: high });
+		const calls = primary.calls.length;
+		for (const job of again.jobs) await again.worker(job, signal);
+		expect(primary.calls.filter((c) => chapterInBody(c.body).title.includes("4"))).toHaveLength(1);
+		expect(primary.calls.length).toBe(calls + 1);
+		expect(ws.store.currentTranslation(4, "eval")).toMatchObject({
+			status: "blocked",
+			attempts: 0,
+		});
+	});
+
+	test("translate and eval refuse to run while imported human chapters are unaligned", () => {
+		const ws = book("zh", { raw: 6, human: 3 });
+		ws.store.saveAlignment([]);
+		const engines = providerOf(primaryFake("zh"));
+		expect(() => translateStep(ws, engines, 1, translateOptions(ws))).toThrow("tsuzuki align");
+		expect(() =>
+			translateStep(ws, engines, 1, { ...translateOptions(ws), purpose: "eval" }),
+		).toThrow("tsuzuki align");
+	});
+
 	test("a failed chapter file write still completes the saved chapter", async () => {
 		const ws = book("zh", { raw: 4, human: 3 });
 		rmSync(ws.paths.chaptersDir, { recursive: true, force: true });
@@ -444,6 +485,28 @@ describe("eval report", () => {
 		expect(report).toContain("4 / 5 / 3");
 		expect(report).toContain("name shortened");
 	});
+
+	test("a saved judge verdict is reused only for the same judge effort and thinking", async () => {
+		const ws = await evaluated("ko");
+		const verdict = { accuracy: 4, fluency: 4, styleMatch: 4, mistranslations: [] };
+		const judge = createFakeEngine({
+			id: "openai-api",
+			respond: () => ({ kind: "ok", text: JSON.stringify(verdict) }),
+		});
+		const judgeChoice = ws.config.fallback ?? ws.config.translate;
+		const report = (choice: ModelChoice) =>
+			writeEvalReport(ws, 2, {
+				choice: ws.config.translate,
+				judge: { engines: providerOf(judge), choice, signal },
+			});
+		await report(judgeChoice);
+		await report(judgeChoice);
+		expect(judge.calls).toHaveLength(2);
+		await report({ ...judgeChoice, effort: judgeChoice.effort === "high" ? "low" : "high" });
+		expect(judge.calls).toHaveLength(4);
+		await report({ ...judgeChoice, thinking: judgeChoice.thinking === "off" ? "adaptive" : "off" });
+		expect(judge.calls).toHaveLength(6);
+	});
 });
 
 test("two raw chapters aligned to one human chapter are scored and judged once as a group", async () => {
@@ -471,7 +534,9 @@ test("two raw chapters aligned to one human chapter are scored and judged once a
 			sha256: "human-4-merged",
 		},
 	]);
+	// Changing a human chapter clears the alignment and the holdout marker; learn would redo both.
 	ws.store.saveAlignment(alignment);
+	ws.store.setMeta(HOLDOUT_META_KEY, "4");
 	const step = translateStep(ws, providerOf(primaryFake("zh")), 1, {
 		...translateOptions(ws),
 		purpose: "eval",

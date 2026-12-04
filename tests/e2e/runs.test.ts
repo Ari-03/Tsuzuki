@@ -2,8 +2,9 @@
 // eval, preconditions, status without keys, and help.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { Epub } from "@storyteller-platform/epub";
 import { COMMANDS } from "../../src/cli/main.ts";
 import { EngineError } from "../../src/engines/engine.ts";
 import { fakeEngines, makeFixtures, prepareNovel, reply, statusJson, tsuzuki } from "./helpers.ts";
@@ -146,6 +147,44 @@ describe("export", () => {
 		expect(retry.stdout).toContain("refused 1");
 		expect((await tsuzuki(["export", "-C", novel])).code).toBe(0);
 		expect(existsSync(file)).toBe(false);
+	});
+
+	test("reimported raw chapters lose their stale chapter files and EPUB", async () => {
+		const { engines } = fakeEngines("zh");
+		const { root, novel, cleanup } = await prepareNovel("zh", engines);
+		cleanups.push(cleanup);
+		expect((await tsuzuki(["translate", "-C", novel], engines)).code).toBe(0);
+		const chapters = join(novel, "out", "chapters");
+		const epub = () => readdirSync(join(novel, "out")).filter((f) => f.endsWith(".epub"));
+		expect(readdirSync(chapters)).toHaveLength(3);
+		expect(epub()).toHaveLength(1);
+
+		for (const n of [11, 12, 13]) appendFileSync(join(root, "raw", `${n}.txt`), "\n\n改。");
+		expect((await tsuzuki(["import", "-C", novel, "--raw", join(root, "raw")])).code).toBe(0);
+		expect((await tsuzuki(["export", "-C", novel])).code).toBe(1);
+		expect(readdirSync(chapters)).toEqual([]);
+		expect(epub()).toEqual([]);
+	});
+
+	test("a chapter the provider blocked for minors says so in the EPUB, not that the prepass caught it", async () => {
+		const novel = await novelWithLearned();
+		const blocking = fakeEngines("zh", (request) =>
+			request.purpose === "translate" && request.body.includes("第11章")
+				? { kind: "refusal", category: "sexual content involving minors" }
+				: reply("zh", request),
+		);
+		expect((await tsuzuki(["translate", "-C", novel], blocking.engines)).code).toBe(0);
+		expect((await tsuzuki(["export", "-C", novel])).code).toBe(0);
+		const epubFile = readdirSync(join(novel, "out")).find((f) => f.endsWith(".epub")) ?? "";
+		const epub = await Epub.from(join(novel, "out", epubFile), { readonly: true });
+		try {
+			const spine = await epub.getSpineItems();
+			const first = spine[0] ? await epub.readItemContents(spine[0].id, "utf-8") : "";
+			expect(first).toContain("the model declined it");
+			expect(first).not.toContain("prepass");
+		} finally {
+			epub.discardAndClose();
+		}
 	});
 });
 

@@ -201,6 +201,27 @@ describe("learnStep", () => {
 		expect(workspace.loadLearned()?.styleGuide).toContain("Plain and direct.");
 	});
 
+	test("a changed translate effort asks for the style guide and voices again", async () => {
+		const workspace = book("zh");
+		const { fake, engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
+		const learn = (ws: Workspace) =>
+			runStep(learnStep(ws, engines, ws.store.startRun("learn"), { holdout: HOLDOUT }));
+		await learn(workspace);
+		const { translate } = workspace.config;
+		const effort = translate.effort === "max" ? "low" : "max";
+		await learn({
+			...workspace,
+			config: { ...workspace.config, translate: { ...translate, effort } },
+		});
+		const asked = fake.calls.filter((c) => c.json === STYLE_SCHEMA || c.json === VOICES_SCHEMA);
+		expect(asked.map((c) => c.effort)).toEqual([
+			translate.effort,
+			translate.effort,
+			effort,
+			effort,
+		]);
+	});
+
 	test("an example that is not a verbatim substring is replaced by the fallback passage", async () => {
 		const workspace = book("ko");
 		const { raw, human } = LANGUAGES.ko;

@@ -185,6 +185,8 @@ test("reimport invalidates what was derived from changed or removed chapters onl
 	store.replaceChapters("human", [hashed(1, "y", "human")]);
 	expect(store.getAlignment()).toEqual([]);
 	expect(store.listTranslations("translate")).toHaveLength(1);
+	// ...and drops the recorded split, so learn rebuilds the human glossary entries.
+	expect(store.getMeta("holdout_raw_from")).toBeNull();
 });
 
 test("alignment round-trips in order, including a null side", () => {

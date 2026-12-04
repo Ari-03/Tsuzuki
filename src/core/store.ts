@@ -54,7 +54,9 @@ export interface Store {
 	/**
 	 * Replaces every chapter on one side. Used by import. A chapter whose hash
 	 * changed or that is gone invalidates the alignment, learned terms, and (raw)
-	 * its notes and current translations; the ledger is kept.
+	 * its notes and current translations; the ledger is kept. A changed or
+	 * removed human chapter also clears meta `holdout_raw_from`, so the next
+	 * learn rebuilds the glossary's human entries.
 	 */
 	replaceChapters(side: Side, chapters: Chapter[]): void;
 	chapterCount(side: Side): number;

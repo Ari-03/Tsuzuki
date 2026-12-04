@@ -77,7 +77,8 @@ export const sameChoice = (a: ModelChoice, b: ModelChoice) =>
 	a.effort === b.effort &&
 	a.thinking === b.thinking;
 
-// A refusal that says the content involves minors. Such a chapter is blocked, never retried.
+// A refusal that says the content involves minors. Such a chapter is blocked, never retried,
+// and its notes are flagged so it is never sent again, under any choice or as context.
 const MINORS_REFUSAL = /\b(minors?|child(ren)?|underage|under-age)\b/i;
 
 /** Resolves an engine or throws `auth`, which pauses the run with the reason. */
@@ -95,7 +96,8 @@ function readyEngine(engines: EngineProvider, id: EngineId): Engine {
  * pending, so a second eval with another configuration translates the holdout
  * again. Jobs are the pending chapters the prepass has checked; pending
  * chapters without notes are left out and listed in `needsPrepass`, because
- * the minors check has not run on them. Throws when learn has not run.
+ * the minors check has not run on them. Throws when learn has not run, or when
+ * human chapters are imported but not aligned (reimport clears the alignment).
  */
 export function translateStep(
 	workspace: Workspace,
@@ -106,6 +108,10 @@ export function translateStep(
 	const { store, config, paths } = workspace;
 	const learned = workspace.loadLearned();
 	if (!learned) throw new Error('Nothing learned yet. Run "tsuzuki learn" first.');
+	// Without an alignment every human-covered chapter would look pending and be paid for.
+	if (store.chapterCount("human") > 0 && store.getAlignment().length === 0) {
+		throw new Error('The human chapters are not aligned. Run "tsuzuki align" first.');
+	}
 	const { purpose, choice } = options;
 	const { prefix, prefixHash } = buildPrefix(learned, config);
 	const rawCount = store.chapterCount("raw");
@@ -252,6 +258,12 @@ export function translateStep(
 		};
 
 		if (results.some(minorsRefusal)) {
+			// Flag the notes like the prepass would, so every guard above and contextOf honour
+			// the block until the raw text changes (reimport deletes the notes).
+			store.saveNotes({
+				...notes,
+				contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+			});
 			save({ ...totals, status: "blocked", reason: "minors-in-sexual-content" }, results);
 			return { costUsd: totals.costUsd, mark: "blocked" };
 		}
@@ -300,8 +312,9 @@ export function translateStep(
 /**
  * Context for a chapter's prompt: the previous raw chapter (for its tail) and
  * the previous chapters' notes (for summaries). Leaves out anything the
- * prepass has not checked or flagged for minors, so blocked text never reaches
- * an engine through a neighbour.
+ * prepass has not checked or flagged for minors (by the prepass or by a
+ * provider's refusal), so blocked text never reaches an engine through a
+ * neighbour.
  */
 export function contextOf(
 	workspace: Workspace,

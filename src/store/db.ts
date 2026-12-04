@@ -209,7 +209,9 @@ function createStore(db: Database): Store {
 
 		// Chapters that existed before with another hash, or are gone, invalidate what was
 		// derived from them: the alignment and learned terms, and for raw chapters their notes
-		// and current translations (older rows and the ledger are kept). New chapters invalidate nothing.
+		// and current translations (older rows and the ledger are kept). A changed human chapter also
+		// clears meta holdout_raw_from, so the next learn rebuilds the glossary's human entries
+		// (locked ones included) from the new text. New chapters invalidate nothing.
 		replaceChapters: db.transaction((side: Side, chapters: Chapter[]) => {
 			const incoming = new Map(chapters.map((c) => [c.index, c.sha256]));
 			const changed = db
@@ -222,6 +224,7 @@ function createStore(db: Database): Store {
 			if (changed.length > 0) {
 				db.run("DELETE FROM alignment");
 				db.run("DELETE FROM meta WHERE key LIKE 'learn:terms:%'");
+				if (side === "human") db.run("DELETE FROM meta WHERE key = 'holdout_raw_from'");
 			}
 			if (side === "raw") {
 				for (const rawIdx of changed) {

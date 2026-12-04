@@ -199,7 +199,8 @@ type Call = <T>(
 ) => Promise<T>;
 
 // One structured call on the translate choice, booked in the ledger under purpose `learn`.
-// The parsed reply is kept in meta under a hash of model and prompt, so a resume skips it.
+// The parsed reply is kept in meta under a hash of the full model choice (engine, model,
+// effort, thinking) and prompt, so a resume skips it and a changed choice asks again.
 function callFor(
 	engine: Engine,
 	store: Store,
@@ -208,7 +209,10 @@ function callFor(
 	signal: AbortSignal,
 ): Call {
 	return async (prefix, body, json, isValid) => {
-		const hash = createHash("sha256").update(`${config.translate.model}\n${prefix}\n${body}`);
+		const { engine: id, model, effort, thinking } = config.translate;
+		const hash = createHash("sha256").update(
+			`${id}\n${model}\n${effort}\n${thinking}\n${prefix}\n${body}`,
+		);
 		const key = `learn:reply:${hash.digest("hex")}`;
 		const saved = store.getMeta(key);
 		if (saved !== null) {
