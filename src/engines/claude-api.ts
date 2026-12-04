@@ -26,9 +26,6 @@ const THINKING_OFF: Record<ClaudeModel, ThinkingConfigParam | null> = {
 	"claude-haiku-5-5": { type: "disabled" },
 };
 
-// Longest returned text kept as a refusal detail when there is no explanation.
-const REFUSAL_TEXT_CAP = 1000;
-
 // Thinking `off` is only accepted at these efforts.
 const OFF_EFFORTS = new Set(["low", "medium", "high"]);
 
@@ -134,15 +131,13 @@ function resultFrom(request: EngineRequest, message: Message): EngineResult {
 			return { ...billed, kind: "ok", text };
 		case "refusal":
 			// The detail is the pipeline's minors evidence. The structured explanation wins;
-			// without one, the returned text is Claude's stated reason, capped in length.
+			// without one, the whole returned text is Claude's stated reason. It is not capped,
+			// so a reason late in a long reply still reaches the minors check.
 			return {
 				...billed,
 				kind: "refusal",
 				category: message.stop_details?.category ?? null,
-				detail:
-					message.stop_details?.explanation?.trim() ||
-					text.trim().slice(0, REFUSAL_TEXT_CAP) ||
-					"stop_reason: refusal",
+				detail: message.stop_details?.explanation?.trim() || text.trim() || "stop_reason: refusal",
 			};
 		default:
 			// max_tokens and model_context_window_exceeded; tool_use and pause_turn

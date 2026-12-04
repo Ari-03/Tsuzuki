@@ -507,4 +507,14 @@ describe("claude-api refusal detail through translate", () => {
 		expect(out.flagged).toBe(true);
 		expect(out.fallbackCalls).toBe(0);
 	});
+
+	test("a minors reason late in a long text-only refusal still blocks the chapter", async () => {
+		const out = await translateOnce({
+			text: `${"Some preamble before the reason. ".repeat(40)}It involves sexual content with minors.`,
+			stopReason: "refusal",
+			stopDetails: { type: "refusal", category: null, explanation: null },
+		});
+		expect(out.saved?.status).toBe("blocked");
+		expect(out.fallbackCalls).toBe(0);
+	});
 });
