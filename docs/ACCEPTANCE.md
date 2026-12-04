@@ -131,4 +131,4 @@ Test: `createEngine("claude-api", {})` with an empty config folder is `unavailab
 
 ## Known limits accepted
 
-S13, S21 and S25 as above. PID reuse can make a stale lock look live (delete `tsuzuki.lock` by hand). The style guide and voice sheets are derived text and cannot be traced back to a chapter, so a chapter flagged after learn (only possible through a raw reimport) needs `learn` run again; examples are covered by R1.
+S13, S21 and S25 as above. PID reuse can make a stale lock look live (delete `tsuzuki.lock` by hand). Derived data (glossary entries, style guide, examples, voice sheets, notes, retry findings) records a `basis` of raw chapter ranges and is sent only while that basis is sendable (`src/knowledge/sendable.ts`); data saved without a basis is withheld until `learn` or `prepass` rebuilds it. A group's human text is cleared by its own raw range only, so a misaligned group is as safe as its alignment (H7, ARCHITECTURE section 10).
