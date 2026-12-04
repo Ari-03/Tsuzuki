@@ -49,6 +49,7 @@ const snapshot = (state: RunState, extra: Partial<RunSnapshot> = {}): RunSnapsho
 	projectedUsd: 2,
 	concurrency: 4,
 	startedAt: 0,
+	finishing: false,
 	...extra,
 });
 

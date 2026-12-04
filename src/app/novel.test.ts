@@ -99,13 +99,25 @@ describe("importSides", () => {
 				side: "human",
 				path: join(fixtures, "ja"),
 				chapters: 1,
-				first: "第一話　強敵[とも]",
-				last: "第一話　強敵[とも]",
+				// A fan chapter's title shows only once its raw pair is checked (H7).
+				first: null,
+				last: null,
 				skipped: [],
 			},
 		]);
 		expect(workspace.store.chapterCount("raw")).toBe(3);
 		expect(workspace.store.chapterCount("human")).toBe(1);
+	});
+
+	test("U24: a first raw chapter whose text is blocked gives no title", async () => {
+		const dir = join(tempDir(), "novel");
+		createNovel(dir, { title: "T", author: null, lang: "zh", provider: "claude" });
+		const workspace = open(dir);
+		await importSides(workspace, { raw: join(fixtures, "zh") });
+		workspace.store.blockForMinors([{ from: 1, to: 1 }], "refused-prompt", "test-model");
+		const [raw] = await importSides(workspace, { raw: join(fixtures, "zh") });
+		expect(raw).toMatchObject({ side: "raw", chapters: 3, first: null, last: "10" });
+		expect(JSON.stringify(raw)).not.toContain("第一章");
 	});
 
 	test("an empty folder throws the No chapters found sentence and replaces no side", async () => {

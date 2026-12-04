@@ -311,13 +311,20 @@ describe("export", () => {
 				: reply("zh", request),
 		);
 		expect((await tsuzuki(["translate", "-C", novel], blocking.engines)).code).toBe(0);
+		// The refusal paused the run before anything was translated.
+		expect((await tsuzuki(["export", "-C", novel])).stderr).toContain("Nothing translated yet");
+		for (const step of [["learn", "--holdout", String(HOLDOUT)], ["prepass"], ["translate"]]) {
+			const [command = "", ...rest] = step;
+			expect((await tsuzuki([command, "-C", novel, ...rest], blocking.engines)).code).toBe(0);
+		}
 		expect((await tsuzuki(["export", "-C", novel])).code).toBe(0);
 		const epubFile = readdirSync(join(novel, "out")).find((f) => f.endsWith(".epub")) ?? "";
 		const epub = await Epub.from(join(novel, "out", epubFile), { readonly: true });
 		try {
 			const spine = await epub.getSpineItems();
 			const first = spine[0] ? await epub.readItemContents(spine[0].id, "utf-8") : "";
-			expect(first).toContain("the model declined it");
+			expect(first).toContain("Chapter 11 is not translated");
+			expect(first).toContain("sexual content involving minors");
 			expect(first).not.toContain("prepass");
 		} finally {
 			epub.discardAndClose();

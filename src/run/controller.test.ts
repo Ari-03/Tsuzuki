@@ -78,7 +78,7 @@ function watch(controller: RunController) {
 	return seen;
 }
 
-const ok = (costUsd = 0.01): JobResult => ({ costUsd, mark: "done" });
+const ok = (costUsd = 0.01): JobResult => ({ costUsd, costIsEstimate: false, mark: "done" });
 
 test("an empty job list finishes at once", async () => {
 	const controller = createRunController(options({ jobs: [], worker: async () => ok() }));
@@ -353,7 +353,7 @@ test("a job that resolves after stop counts as finished, not aborted", async () 
 	const run = controller.start();
 	await flush();
 	// The worker resolves (its row is committed), and stop lands before the controller settles it.
-	gates[0]?.resolve({ costUsd: 0.1, mark: "done" });
+	gates[0]?.resolve({ costUsd: 0.1, costIsEstimate: false, mark: "done" });
 	controller.stop();
 	const final = await run;
 	expect(final.done).toBe(1);

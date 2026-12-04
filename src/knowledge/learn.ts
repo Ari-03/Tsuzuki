@@ -199,13 +199,15 @@ export function learnStep(
 			const group = pending.get(job.id)?.g;
 			if (!group) throw new Error(`Unknown learn job ${job.id}`);
 			const checkUsd = await check.checkRange(group.raw, signal);
-			if (!isSendable(store, group.raw)) return { costUsd: checkUsd, mark: "blocked" };
+			if (!isSendable(store, group.raw))
+				return { costUsd: checkUsd, costIsEstimate: false, mark: "blocked" };
 			try {
 				const { costUsd } = await termsOf(group, signal);
-				return { costUsd: checkUsd + costUsd, mark: "done" };
+				return { costUsd: checkUsd + costUsd, costIsEstimate: false, mark: "done" };
 			} catch (error) {
 				// A minors refusal flagged the group; the ledger already holds the call.
-				if (!isSendable(store, group.raw)) return { costUsd: checkUsd, mark: "blocked" };
+				if (!isSendable(store, group.raw))
+					return { costUsd: checkUsd, costIsEstimate: false, mark: "blocked" };
 				throw error;
 			}
 		},

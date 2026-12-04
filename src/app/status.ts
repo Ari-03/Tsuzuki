@@ -1,7 +1,7 @@
 // Where a novel stands: chapter counts, spend, problem chapters, the last run and
 // which engines are ready. `tsuzuki status` prints it; the web UI shows it.
 
-import type { RunRecord, SpendRow, Workspace } from "../core/store.ts";
+import type { RunRecord, SpendRow, Store, Workspace } from "../core/store.ts";
 import type { TranslationStatus } from "../core/types.ts";
 import type { EngineProvider } from "../engines/engine.ts";
 import { translateStart } from "../translate/index.ts";
@@ -17,17 +17,31 @@ export type StatusReport = {
 		withNotes: number;
 		/** Raw chapters translate works on by default. */
 		translateRange: { from: number; to: number };
-		translate: Record<TranslationStatus | "pending", number>;
+		/**
+		 * Latest rows by status, `done` and `flagged` counting only released rows.
+		 * `setAside`: translated rows that are not released (stale, or of a chapter
+		 * blocked since); they are also `pending`, since translate runs them again.
+		 */
+		translate: Record<TranslationStatus | "pending" | "setAside", number>;
 	};
 	spend: { totalUsd: number; hasEstimate: boolean; budgetUsd: number | null; rows: SpendRow[] };
 	/** Whether `learned/` is stamped at the current clearance generation, and if not, why. */
 	learned: { current: true } | { current: false; reason: string };
+	/** Released flagged chapters. */
 	flagged: number[];
 	refused: number[];
 	blocked: number[];
 	lastRun: RunRecord | null;
 	engines: EngineReadiness[];
 };
+
+/** Raw chapters whose translate row has text that is not released: set aside until translate runs again. */
+export function setAsideChapters(store: Store): number[] {
+	return store
+		.listTranslations("translate")
+		.filter((t) => !t.released && (t.status === "done" || t.status === "flagged"))
+		.map((t) => t.rawIndex);
+}
 
 /** Builds the status report. Reads only; calls no engine, so it works without any key. */
 export function statusReport(workspace: Workspace, engines: EngineProvider): StatusReport {
@@ -36,11 +50,14 @@ export function statusReport(workspace: Workspace, engines: EngineProvider): Sta
 	const alignment = store.getAlignment();
 	const start = translateStart(alignment);
 	const translations = store.listTranslations("translate");
+	const setAside = new Set(setAsideChapters(store));
 	const byStatus = (status: TranslationStatus) =>
-		translations.filter((t) => t.status === status).map((t) => t.rawIndex);
+		translations
+			.filter((t) => t.status === status && !setAside.has(t.rawIndex))
+			.map((t) => t.rawIndex);
 	const saved = new Set(translations.map((t) => t.rawIndex));
 	let pending = 0;
-	for (let i = start; i <= rawCount; i++) if (!saved.has(i)) pending += 1;
+	for (let i = start; i <= rawCount; i++) if (!saved.has(i) || setAside.has(i)) pending += 1;
 	const rows = store.spendByPurpose();
 	const bundle = workspace.loadLearned();
 	const reason = bundle ? store.clearanceReason() : "nothing was learned yet";
@@ -63,6 +80,7 @@ export function statusReport(workspace: Workspace, engines: EngineProvider): Sta
 				refused: byStatus("refused").length,
 				blocked: byStatus("blocked").length,
 				pending,
+				setAside: setAside.size,
 			},
 		},
 		spend: {

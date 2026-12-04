@@ -32,6 +32,12 @@ export const statusCommand: Command = {
 				cli,
 				`Translate (raw ${c.translateRange.from}–${c.translateRange.to}): ${t.done} done, ${t.flagged} flagged, ${t.refused} refused, ${t.blocked} blocked, ${t.pending} pending.`,
 			);
+			if (t.setAside > 0) {
+				print(
+					cli,
+					`${t.setAside} translated ${t.setAside === 1 ? "chapter is" : "chapters are"} set aside until translate runs again.`,
+				);
+			}
 			print(
 				cli,
 				`Flagged: ${list(report.flagged)}. Refused: ${list(report.refused)}. Blocked: ${list(report.blocked)}.`,

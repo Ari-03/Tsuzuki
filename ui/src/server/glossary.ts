@@ -8,9 +8,9 @@
 // from data that lost clearance, through the next learn. The callers run them
 // inside `RunManager.task(novel, "glossary", ...)`, which holds the lock.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { z } from "zod";
-import { writeFileAtomic } from "../../../src/core/fs.ts";
+import { readInside, writeFileAtomic } from "../../../src/core/fs.ts";
 import type { Workspace } from "../../../src/core/store.ts";
 import type { Glossary, GlossaryEntry } from "../../../src/core/types.ts";
 import {
@@ -98,7 +98,7 @@ function readGlossary(workspace: Workspace): Glossary {
 	}
 	let json: unknown;
 	try {
-		json = JSON.parse(readFileSync(path, "utf8"));
+		json = JSON.parse(readInside(workspace.paths.root, path)?.toString("utf8") ?? "");
 	} catch (error) {
 		throw new Error(unreadableText(error instanceof Error ? error.message : String(error)));
 	}

@@ -73,6 +73,7 @@ function done(): Translation & { status: "done" } {
 		text: "# One\n\nHello.",
 		findings: [],
 		prefixHash: "h1",
+		promptHash: "p1",
 	};
 }
 
@@ -86,6 +87,7 @@ function translations(): Translation[] {
 			status: "flagged",
 			text: "# Two\n\n王明 left.",
 			prefixHash: "h1",
+			promptHash: null,
 			findings: [
 				{ severity: "flag", check: "leftover-cjk", samples: ["王明"] },
 				{ severity: "warn", check: "glossary-missing", source: "李", expected: "Li" },
@@ -246,7 +248,10 @@ test("notes round-trip and list by range", () => {
 test("a translation of each status round-trips deep-equal", () => {
 	for (const t of translations()) {
 		store.saveTranslation(t, [ledger({ rawIndex: t.rawIndex })]);
-		expect(store.currentTranslation(t.rawIndex, t.purpose)).toEqual(t);
+		expect(store.latestTranslation(t.rawIndex, t.purpose)).toEqual({
+			...t,
+			id: expect.any(Number),
+		});
 	}
 	expect(store.listTranslations("translate").map((t) => t.status)).toEqual([
 		"done",
@@ -264,11 +269,11 @@ test("a second save becomes current, keeps the first, and purposes stay separate
 	const second: Translation = { ...first, text: "# One\n\nHello again.", attempts: 2 };
 	store.saveTranslation(second, []);
 
-	expect(store.currentTranslation(1, "translate")).toEqual(second);
-	expect(store.currentTranslation(1, "eval")).toEqual(evalRow);
+	expect(store.latestTranslation(1, "translate")).toEqual({ ...second, id: expect.any(Number) });
+	expect(store.latestTranslation(1, "eval")).toEqual({ ...evalRow, id: expect.any(Number) });
 	expect(store.listTranslations("translate")).toHaveLength(1);
 	expect(store.listTranslations("eval")).toHaveLength(1);
-	expect(store.currentTranslation(2, "translate")).toBeNull();
+	expect(store.latestTranslation(2, "translate")).toBeNull();
 });
 
 test("saveTranslation is atomic: a bad ledger entry leaves no translation behind", () => {
@@ -279,7 +284,7 @@ test("saveTranslation is atomic: a bad ledger entry leaves no translation behind
 	const bad = ledger({ usage: { ...usage, output: Number.NaN } });
 	expect(() => store.saveTranslation(replacement, [ledger(), bad])).toThrow();
 
-	expect(store.currentTranslation(1, "translate")).toEqual(first);
+	expect(store.latestTranslation(1, "translate")).toEqual({ ...first, id: expect.any(Number) });
 	expect(store.spendByPurpose()).toEqual([
 		expect.objectContaining({ purpose: "translate", calls: 1 }),
 	]);
@@ -319,7 +324,7 @@ test("runs and meta", () => {
 		[second, "eval", null],
 	]);
 	expect(runs[0]?.endedAt).toBeString();
-	expect(store.getMeta("schema_version")).toBe("4");
+	expect(store.getMeta("schema_version")).toBe("5");
 	expect(store.getMeta("missing")).toBeNull();
 	store.setMeta("learn:reply:x", "301");
 	store.setMeta("learn:reply:x", "302");
@@ -339,9 +344,9 @@ test("a database file uses WAL, reopens with its data, and a newer schema is ref
 
 		const again = openStore(path);
 		expect(again.getMeta("k")).toBe("v");
-		again.setMeta("schema_version", "5");
+		again.setMeta("schema_version", "6");
 		again.close();
-		expect(() => openStore(path)).toThrow(/schema version 5/);
+		expect(() => openStore(path)).toThrow(/schema version 6/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -366,7 +371,7 @@ test("a schema 1 database is upgraded on open, and its notes read back unstamped
 		old.close();
 
 		const upgraded = openStore(path);
-		expect(upgraded.getMeta("schema_version")).toBe("4");
+		expect(upgraded.getMeta("schema_version")).toBe("5");
 		expect(upgraded.getNotes(1)).toMatchObject({
 			summary: "Old summary.",
 			generation: null,
@@ -517,7 +522,7 @@ describe("clearance generation", () => {
 		expect(store.getMeta("holdout_raw_from")).toBeNull();
 	});
 
-	test("a schema 2 database opens as schema 4 with every stamp NULL and its flags intact", () => {
+	test("a schema 2 database opens as schema 5 with every stamp NULL and its flags intact", () => {
 		const dir = mkdtempSync(join(tmpdir(), "tsuzuki-db-"));
 		try {
 			const path = join(dir, "tsuzuki.db");
@@ -569,7 +574,7 @@ describe("clearance generation", () => {
 			old.close();
 
 			const upgraded = openStore(path);
-			expect(upgraded.getMeta("schema_version")).toBe("4");
+			expect(upgraded.getMeta("schema_version")).toBe("5");
 			expect(upgraded.clearance()).toBe(1);
 			expect(upgraded.clearanceReason()).toBe(
 				"this novel folder was last used by an older Tsuzuki",
@@ -577,7 +582,7 @@ describe("clearance generation", () => {
 			expect(upgraded.getNotes(1)).toMatchObject({ generation: null, promptHash: null });
 			expect(upgraded.getNotes(2)?.contentFlags.minorsInSexualContent).toBe(true);
 			expect(upgraded.getNotes(2)).not.toHaveProperty("basis");
-			const row = upgraded.currentTranslation(1, "translate");
+			const row = upgraded.latestTranslation(1, "translate");
 			expect(row).toMatchObject({ status: "done", generation: null, prefixHash: "h1" });
 			expect(row).not.toHaveProperty("basis");
 			expect(upgraded.getMeta("learn:terms:1")).toBeNull();
@@ -629,7 +634,7 @@ describe("while another process writes", () => {
 		const path = join(dir, "tsuzuki.db");
 		const { exited } = await holdWriteLock(path);
 		const opened = openStore(path);
-		expect(opened.getMeta("schema_version")).toBe("4");
+		expect(opened.getMeta("schema_version")).toBe("5");
 		opened.close();
 		await exited;
 	});
@@ -640,7 +645,7 @@ describe("while another process writes", () => {
 		const { exited } = await holdWriteLock(path);
 		const started = Date.now();
 		const opened = openStore(path);
-		expect(opened.getMeta("schema_version")).toBe("4");
+		expect(opened.getMeta("schema_version")).toBe("5");
 		opened.close();
 		expect(Date.now() - started).toBeLessThan(400);
 		await exited;

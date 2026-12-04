@@ -68,6 +68,7 @@ describe("export words", () => {
 			projectedUsd: 0,
 			concurrency: 2,
 			startedAt: 0,
+			finishing: false,
 		};
 		const run = (command: "translate" | "prepass"): Activity => ({
 			kind: "run",

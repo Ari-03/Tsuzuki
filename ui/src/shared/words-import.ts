@@ -49,6 +49,8 @@ export function importResultText(result: ImportedSide): string {
 		result.side === "raw"
 			? plural(result.chapters, "raw chapter")
 			: plural(result.chapters, "fan-translated chapter");
+	// A title that may not be shown yet (a blocked chapter, an unchecked pair) is null.
+	if (result.first === null || result.last === null) return `Imported ${what}.`;
 	if (result.chapters === 1) return `Imported ${what}: “${result.first}”.`;
 	return `Imported ${what}, from “${result.first}” to “${result.last}”.`;
 }

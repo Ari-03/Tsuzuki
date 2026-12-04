@@ -4,10 +4,9 @@
 // run saw it. A report without a readable stamp, or with an older generation,
 // may quote a chapter that is blocked now, so readers withhold its text.
 
-import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import { writeFileAtomic } from "../core/fs.ts";
+import { readInside, writeFileAtomic } from "../core/fs.ts";
 import type { EngineId, Translation, TranslationStatus } from "../core/types.ts";
 import { describeFinding } from "./prompt.ts";
 
@@ -87,7 +86,7 @@ function isSavedChapter(value: unknown): value is SavedEvalChapter {
 export function savedEvalRun(evalDir: string, runId: number): SavedEvalRun | null {
 	let value: unknown;
 	try {
-		value = JSON.parse(readFileSync(evalStampPath(evalDir, runId), "utf8"));
+		value = JSON.parse(readInside(evalDir, evalStampPath(evalDir, runId))?.toString("utf8") ?? "");
 	} catch {
 		return null;
 	}

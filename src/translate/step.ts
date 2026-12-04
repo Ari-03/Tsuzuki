@@ -185,11 +185,10 @@ export function translateStep(
 				(retryFlagged && current.status === "flagged") ||
 				(refusedBefore(current) !== null &&
 					routeOf(current).some((c) => engines(c.engine).kind === "ready")) ||
-				(purpose === "eval" &&
-					(!sameChoice(current.requested, choice) ||
-						((current.status === "done" || current.status === "flagged") &&
-							current.generation !== generation)));
-	const pending = inRange.filter((i) => isPending(store.currentTranslation(i, purpose)));
+				((current.status === "done" || current.status === "flagged") &&
+					current.generation !== generation) ||
+				(purpose === "eval" && !sameChoice(current.requested, choice));
+	const pending = inRange.filter((i) => isPending(store.latestTranslation(i, purpose)));
 	const notesOf = new Map(store.listNotes().map((n) => [n.rawIndex, n]));
 	const needsPrepass = pending.filter((i) => {
 		const notes = notesOf.get(i) ?? null;
@@ -250,14 +249,18 @@ export function translateStep(
 		) => {
 			const totals = totalsOf(last);
 			save({ ...totals, status: "blocked", reason }, results);
-			return { costUsd: totals.costUsd, mark: "blocked" as const };
+			return {
+				costUsd: totals.costUsd,
+				costIsEstimate: totals.costIsEstimate,
+				mark: "blocked" as const,
+			};
 		};
 
 		// Never sent to any engine, primary or fallback (section 10).
 		const blockedReason = blockedReasonOf(store.getNotes(chapter.index), chapter.index);
 		if (blockedReason) return saveBlocked(blockedReason, null);
 
-		const current = store.currentTranslation(chapter.index, purpose);
+		const current = store.latestTranslation(chapter.index, purpose);
 		const prompt = buildChapterPrompt({
 			prefix,
 			prefixHash,
@@ -331,7 +334,7 @@ export function translateStep(
 				},
 				results,
 			);
-			return { costUsd: totals.costUsd, mark: "refused" };
+			return { costUsd: totals.costUsd, costIsEstimate: totals.costIsEstimate, mark: "refused" };
 		}
 
 		const text = result.text;
@@ -344,7 +347,7 @@ export function translateStep(
 			qc: config.qc,
 		});
 		const status = findings.some((f) => f.severity === "flag") ? "flagged" : "done";
-		save({ ...totals, status, text, findings, prefixHash }, results);
+		save({ ...totals, status, text, findings, prefixHash, promptHash: null }, results);
 		// The saved row is the result. A failed file write must not rerun the paid call;
 		// export rewrites every chapter file from the saved text.
 		if (purpose === "translate") {
@@ -354,7 +357,7 @@ export function translateStep(
 				rawCount,
 			).catch(() => undefined);
 		}
-		return { costUsd: totals.costUsd, mark: status };
+		return { costUsd: totals.costUsd, costIsEstimate: totals.costIsEstimate, mark: status };
 	};
 
 	return { jobs, worker, primeFirst: true, needsPrepass, generation };

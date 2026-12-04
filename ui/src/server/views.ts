@@ -2,12 +2,12 @@
 // Each is a plain function of an open workspace (or a novel id), so it is
 // tested without a browser. They read only: no lock, no store write, no engine call.
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
 	ENGINE_SETUP,
 	engineReport,
-	epubBuild,
+	epubState,
 	FAKE_ENGINE_META_KEY,
 	holdoutRawIndexes,
 	type LockStatus,
@@ -19,6 +19,7 @@ import {
 	translateStart,
 	WEAK_CONFIDENCE,
 } from "../../../src/app/index.ts";
+import { readInside } from "../../../src/core/fs.ts";
 import { isModelId, PRICES, PRICES_AS_OF } from "../../../src/core/pricing.ts";
 import type { RunRecord, Workspace } from "../../../src/core/store.ts";
 import {
@@ -194,11 +195,7 @@ function epubCurrency(
 	epub: { builtAt: number } | null,
 	saved: number | null,
 ): EpubCurrency {
-	if (
-		epubBuild(workspace.store, workspace.paths.epub)?.generation !== workspace.store.clearance()
-	) {
-		return "cleared";
-	}
+	if (epubState(workspace).kind !== "valid") return "cleared";
 	return epub !== null && saved !== null && epub.builtAt < saved ? "older" : "current";
 }
 
@@ -503,7 +500,7 @@ export function evalReport(workspace: Workspace, runId: number) {
 	}
 	const saved = evalStamp(workspace, runId);
 	const current = saved !== null && saved.generation === store.clearance();
-	const markdown = readFileSync(path, "utf8");
+	const markdown = readInside(workspace.paths.root, path)?.toString("utf8") ?? "";
 	return {
 		runId,
 		current,
@@ -522,9 +519,10 @@ export function evalReport(workspace: Workspace, runId: number) {
  * the database holds anything to build.
  */
 export function exportView(workspace: Workspace) {
-	const { store, config, paths } = workspace;
+	const { store, config } = workspace;
 	const epub = epubFile(workspace);
-	const build = epubBuild(store, paths.epub);
+	const state = epubState(workspace);
+	const build = state.kind === "valid" ? state.manifest : null;
 	return {
 		epub,
 		/** `current`, or why the file is out of date (see `EpubCurrency`). */

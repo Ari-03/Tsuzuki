@@ -255,8 +255,8 @@ type TranslationBase = {
 	createdAt: string;
 	/**
 	 * The clearance generation the request was built at. The text and findings
-	 * are sent again (judge, retry note) only while it is current. Null on rows
-	 * older than schema 3.
+	 * are shown, exported or sent again (judge, retry note) only while it is
+	 * current (`releasedTranslation`). Null on rows older than schema 3.
 	 */
 	generation: number | null;
 };
@@ -273,6 +273,12 @@ export type Translation = TranslationBase &
 				text: string;
 				findings: QcFinding[];
 				prefixHash: string;
+				/**
+				 * `refusalKey` (sha256 of prefix and body) of the request that produced
+				 * the text. A stale row is restamped when the prompt built now hashes
+				 * the same (ADR 0002). Null on rows saved before schema 5.
+				 */
+				promptHash: string | null;
 		  }
 		| { status: "refused"; refusedBy: EngineId[]; detail: string }
 		| { status: "blocked"; reason: "minors-in-sexual-content" | "content-check-refused" }

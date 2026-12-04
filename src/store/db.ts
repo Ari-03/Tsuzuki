@@ -1,7 +1,13 @@
 // The SQLite store of one novel (bun:sqlite). Schema: docs/ARCHITECTURE.md section 3.
 
 import { Database } from "bun:sqlite";
-import type { RunRecord, SpendRow, Store, TranslationInfo } from "../core/store.ts";
+import type {
+	RunRecord,
+	SavedTranslation,
+	SpendRow,
+	Store,
+	TranslationInfo,
+} from "../core/store.ts";
 import {
 	type AlignmentGroup,
 	type Chapter,
@@ -26,12 +32,17 @@ import {
  * Schema version this code writes. A database with a newer one is refused; an
  * older one is upgraded on open. 3 replaced the notes' basis with clearance
  * stamps (ADR 0001). 4 added the refused prompts and records blocked texts
- * when a flag lands.
+ * when a flag lands. 5 added `translations.prompt_hash` for restamps (ADR 0002).
  */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 /** Meta keys only the store writes; `setMeta` refuses them. */
-const RESERVED_META = new Set(["clearance_generation", "clearance_reason", "holdout_raw_from"]);
+const RESERVED_META = new Set([
+	"clearance_generation",
+	"clearance_reason",
+	"clearance_raised_run",
+	"holdout_raw_from",
+]);
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS chapters (
@@ -72,7 +83,7 @@ CREATE TABLE IF NOT EXISTS translations (
   text TEXT,
   detail_json TEXT NOT NULL,
   usage_json TEXT NOT NULL, cost_usd REAL NOT NULL, cost_is_estimate INTEGER NOT NULL,
-  created_at TEXT NOT NULL, generation INTEGER);
+  created_at TEXT NOT NULL, generation INTEGER, prompt_hash TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS translations_current
   ON translations (raw_idx, purpose) WHERE is_current = 1;
 
@@ -118,6 +129,7 @@ type NotesRow = {
 };
 
 type TranslationRow = {
+	id: number;
 	raw_idx: number;
 	purpose: Translation["purpose"];
 	run_id: number;
@@ -133,7 +145,23 @@ type TranslationRow = {
 	cost_is_estimate: number;
 	created_at: string;
 	generation: number | null;
+	/** Null on rows without text and rows saved before schema 5. */
+	prompt_hash: string | null;
 };
+
+/** A translations row without its text, with the release predicate as 0 or 1. */
+type TranslationInfoRow = Pick<
+	TranslationRow,
+	| "id"
+	| "raw_idx"
+	| "purpose"
+	| "status"
+	| "engine"
+	| "model"
+	| "cost_usd"
+	| "cost_is_estimate"
+	| "created_at"
+> & { released: number };
 
 type SpendQueryRow = {
 	purpose: Purpose;
@@ -189,6 +217,7 @@ export function openStore(path: string): Store {
 			db.transaction(() => {
 				db.run(SCHEMA);
 				if (from !== null && from < 3) upgradeTo3(db);
+				if (from !== null && from < 5) upgradeTo5(db);
 				// Schema 3 keeps its generation, raised when the upgrade flagged a clean chapter.
 				const flagged = from !== null && upgradeTo4(db);
 				if (from === null || from < 3) {
@@ -241,6 +270,20 @@ function upgradeTo3(db: Database): void {
 	);
 }
 
+/**
+ * Schema 3 or 4 → 5 (ADR 0002): translations gain `prompt_hash`, NULL on every
+ * existing row. Rows keep their generation, so they stay released; the next
+ * raise makes them stale without a restamp. Nothing is raised.
+ */
+function upgradeTo5(db: Database): void {
+	const columns = db
+		.query<{ name: string }, Bindings>("PRAGMA table_info(translations)")
+		.all({})
+		.map((c) => c.name);
+	if (!columns.includes("prompt_hash"))
+		db.run("ALTER TABLE translations ADD COLUMN prompt_hash TEXT");
+}
+
 // SQL true when a notes row (alias n) is not clean.
 const NOT_CLEAN =
 	"(IFNULL(json_extract(n.flags_json, '$.minorsInSexualContent'), 0) OR IFNULL(json_extract(n.flags_json, '$.checkRefused'), 0))";
@@ -270,6 +313,34 @@ function upgradeTo4(db: Database): boolean {
 	).run({ now: new Date().toISOString() });
 	return changes > 0;
 }
+
+// SQL true when the translations row `t` (a table name or alias) is released: built at the
+// current clearance generation, and its raw chapter's notes do not block it (ADR 0002).
+const released = (t: string) =>
+	`(${t}.generation = (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'clearance_generation')
+	  AND NOT EXISTS (SELECT 1 FROM chapter_notes n WHERE n.raw_idx = ${t}.raw_idx AND ${NOT_CLEAN}))`;
+
+// SQL true when every raw chapter of alignment group `a` has clean notes.
+const PAIR_CLEAN = `a.raw_from IS NOT NULL AND a.raw_to IS NOT NULL
+	AND (SELECT COUNT(*) FROM chapter_notes n
+	     WHERE n.raw_idx BETWEEN a.raw_from AND a.raw_to AND NOT ${NOT_CLEAN}) = a.raw_to - a.raw_from + 1`;
+
+// The chapter of `side` whose title and text may be shown (`Store.releasedChapter`). Raw: no
+// notes that block it. Human: in at least one group with a raw side, and only in groups whose
+// raw chapters all have clean notes (H7).
+const RELEASED_CHAPTER = {
+	raw: `SELECT c.* FROM chapters c WHERE c.side = 'raw' AND c.idx = $idx
+	      AND NOT EXISTS (SELECT 1 FROM chapter_notes n WHERE n.raw_idx = c.idx AND ${NOT_CLEAN})`,
+	human: `SELECT c.* FROM chapters c WHERE c.side = 'human' AND c.idx = $idx
+	        AND EXISTS (SELECT 1 FROM alignment a
+	                    WHERE a.human_from <= c.idx AND c.idx <= a.human_to AND a.raw_from IS NOT NULL)
+	        AND NOT EXISTS (SELECT 1 FROM alignment a
+	                        WHERE a.human_from <= c.idx AND c.idx <= a.human_to AND NOT (${PAIR_CLEAN}))`,
+} as const satisfies Record<Side, string>;
+
+// The columns of a TranslationInfoRow, from translations aliased `t`.
+const INFO_COLUMNS = `t.id, t.raw_idx, t.purpose, t.status, t.engine, t.model, t.cost_usd,
+	t.cost_is_estimate, t.created_at, ${released("t")} AS released`;
 
 function createStore(db: Database): Store {
 	const now = () => new Date().toISOString();
@@ -313,10 +384,27 @@ function createStore(db: Database): Store {
 		exec("INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value)", { key, value });
 	const clearance = () => Number(getMeta("clearance_generation"));
 	// The only writer of the clearance generation. Callers run inside the transaction of the
-	// write that makes existing derived data wrong (ADR 0001).
+	// write that makes existing derived data wrong (ADR 0001). Records the highest run id too,
+	// so a page can tell whether a run started since (U31).
 	const bump = (reason: string) => {
 		writeMeta("clearance_generation", String(clearance() + 1));
 		writeMeta("clearance_reason", reason);
+		const lastRun = db
+			.query<{ id: number }, Bindings>("SELECT COALESCE(MAX(id), 0) AS id FROM runs")
+			.get({});
+		writeMeta("clearance_raised_run", String(lastRun?.id ?? 0));
+	};
+
+	// The current row of (rawIndex, purpose), only when `onlyReleased` finds it released.
+	const translationRow = (rawIndex: number, purpose: string, onlyReleased: boolean) => {
+		const row = db
+			.query<TranslationRow, Bindings>(
+				`SELECT t.* FROM translations t
+				 WHERE t.raw_idx = $rawIdx AND t.purpose = $purpose AND t.is_current = 1
+				 ${onlyReleased ? `AND ${released("t")}` : ""}`,
+			)
+			.get({ rawIdx: rawIndex, purpose });
+		return row ? toTranslation(row) : null;
 	};
 
 	const getNotes = (rawIndex: number) => {
@@ -490,16 +578,12 @@ function createStore(db: Database): Store {
 			const row = db
 				.query<ChapterRow, Bindings>("SELECT * FROM chapters WHERE side = $side AND idx = $idx")
 				.get({ side, idx: index });
-			return row
-				? {
-						side: row.side,
-						index: row.idx,
-						title: row.title,
-						text: row.text,
-						sourceRef: row.source_ref,
-						sha256: row.sha256,
-					}
-				: null;
+			return row ? toChapter(row) : null;
+		},
+
+		releasedChapter: (side, index) => {
+			const row = db.query<ChapterRow, Bindings>(RELEASED_CHAPTER[side]).get({ idx: index });
+			return row ? toChapter(row) : null;
 		},
 
 		listChapters: (side, range) =>
@@ -603,10 +687,10 @@ function createStore(db: Database): Store {
 			exec(
 				`INSERT INTO translations (raw_idx, purpose, is_current, run_id, status, engine, model,
 				   requested_json, attempts, text, detail_json, usage_json, cost_usd, cost_is_estimate,
-				   created_at, generation)
+				   created_at, generation, prompt_hash)
 				 VALUES ($rawIdx, $purpose, 1, $runId, $status, $engine, $model,
 				   $requested, $attempts, $text, $detail, $usage, $costUsd, $costIsEstimate, $createdAt,
-				   $generation)`,
+				   $generation, $promptHash)`,
 				{
 					rawIdx: t.rawIndex,
 					purpose: t.purpose,
@@ -623,39 +707,47 @@ function createStore(db: Database): Store {
 					costIsEstimate: t.costIsEstimate ? 1 : 0,
 					createdAt: t.createdAt,
 					generation: t.generation,
+					promptHash: t.status === "done" || t.status === "flagged" ? t.promptHash : null,
 				},
 			);
 			appendLedger(ledger);
 		}),
 
-		currentTranslation: (rawIndex, purpose) => {
+		latestTranslation: (rawIndex, purpose) => translationRow(rawIndex, purpose, false),
+
+		releasedTranslation: (rawIndex, purpose) => translationRow(rawIndex, purpose, true),
+
+		translationInfo: (rawIndex, purpose) => {
 			const row = db
-				.query<TranslationRow, Bindings>(
-					"SELECT * FROM translations WHERE raw_idx = $rawIdx AND purpose = $purpose AND is_current = 1",
+				.query<TranslationInfoRow, Bindings>(
+					`SELECT ${INFO_COLUMNS} FROM translations t
+					 WHERE t.raw_idx = $rawIdx AND t.purpose = $purpose AND t.is_current = 1`,
 				)
 				.get({ rawIdx: rawIndex, purpose });
-			return row ? toTranslation(row) : null;
+			return row ? toTranslationInfo(row) : null;
 		},
 
 		// Current rows only, in chapter order.
 		listTranslations: (purpose) =>
 			db
-				.query<TranslationRow, Bindings>(
-					"SELECT * FROM translations WHERE purpose = $purpose AND is_current = 1 ORDER BY raw_idx",
+				.query<TranslationInfoRow, Bindings>(
+					`SELECT ${INFO_COLUMNS} FROM translations t
+					 WHERE t.purpose = $purpose AND t.is_current = 1 ORDER BY t.raw_idx`,
 				)
 				.all({ purpose })
-				.map(
-					(row): TranslationInfo => ({
-						rawIndex: row.raw_idx,
-						purpose: row.purpose,
-						status: row.status,
-						engine: row.engine,
-						model: row.model,
-						costUsd: row.cost_usd,
-						costIsEstimate: row.cost_is_estimate === 1,
-						createdAt: row.created_at,
-					}),
-				),
+				.map(toTranslationInfo),
+
+		// Raises only a stale current done or flagged row whose prompt hash is the one given,
+		// and never one of a blocked chapter, so a restamped row is always released.
+		restampTranslation: (rawIndex, purpose, promptHash) =>
+			exec(
+				`UPDATE translations SET generation = (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'clearance_generation')
+				 WHERE raw_idx = $rawIdx AND purpose = $purpose AND is_current = 1
+				   AND status IN ('done', 'flagged') AND prompt_hash = $promptHash
+				   AND generation IS NOT (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'clearance_generation')
+				   AND NOT EXISTS (SELECT 1 FROM chapter_notes n WHERE n.raw_idx = translations.raw_idx AND ${NOT_CLEAN})`,
+				{ rawIdx: rawIndex, purpose, promptHash },
+			).changes > 0,
 
 		addLedger: db.transaction(appendLedger),
 
@@ -719,6 +811,11 @@ function createStore(db: Database): Store {
 
 		clearanceReason: () => getMeta("clearance_reason"),
 
+		clearanceRaisedAfterRun: () => {
+			const value = getMeta("clearance_raised_run");
+			return value === null ? null : Number(value);
+		},
+
 		setHoldout: db.transaction((rawFrom: number) => {
 			const stored = getMeta("holdout_raw_from");
 			if (stored !== null && stored !== String(rawFrom)) bump("the holdout changed");
@@ -731,6 +828,32 @@ function createStore(db: Database): Store {
 			if (RESERVED_META.has(key)) throw new Error(`Meta ${key} is written only by the store`);
 			writeMeta(key, value);
 		},
+	};
+}
+
+function toChapter(row: ChapterRow): Chapter {
+	return {
+		side: row.side,
+		index: row.idx,
+		title: row.title,
+		text: row.text,
+		sourceRef: row.source_ref,
+		sha256: row.sha256,
+	};
+}
+
+function toTranslationInfo(row: TranslationInfoRow): TranslationInfo {
+	return {
+		id: row.id,
+		rawIndex: row.raw_idx,
+		purpose: row.purpose,
+		status: row.status,
+		engine: row.engine,
+		model: row.model,
+		costUsd: row.cost_usd,
+		costIsEstimate: row.cost_is_estimate === 1,
+		createdAt: row.created_at,
+		released: row.released === 1,
 	};
 }
 
@@ -782,11 +905,12 @@ function splitTranslation(t: Translation) {
 	}
 }
 
-// Rebuilds a Translation from its row. detail_json was written by splitTranslation.
-function toTranslation(row: TranslationRow): Translation {
+// Rebuilds a Translation, with its row id, from its row. detail_json was written by splitTranslation.
+function toTranslation(row: TranslationRow): SavedTranslation {
 	const usage: Usage = JSON.parse(row.usage_json);
 	const requested: ModelChoice = JSON.parse(row.requested_json);
 	const base = {
+		id: row.id,
 		rawIndex: row.raw_idx,
 		purpose: row.purpose,
 		runId: row.run_id,
@@ -804,7 +928,14 @@ function toTranslation(row: TranslationRow): Translation {
 		case "done":
 		case "flagged": {
 			const { findings, prefixHash }: DoneDetail = JSON.parse(row.detail_json);
-			return { ...base, status: row.status, text: row.text ?? "", findings, prefixHash };
+			return {
+				...base,
+				status: row.status,
+				text: row.text ?? "",
+				findings,
+				prefixHash,
+				promptHash: row.prompt_hash,
+			};
 		}
 		case "refused": {
 			const detail: RefusedDetail = JSON.parse(row.detail_json);

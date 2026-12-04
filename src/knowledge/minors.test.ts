@@ -159,7 +159,7 @@ test("A24: a content check refused for minors blocks the same text at another in
 	for (const job of translate.jobs) await translate.worker(job, signal);
 	const twin = raw(11)[0] ?? "";
 	expect(fake.calls.filter((c) => c.purpose === "translate" && c.body.includes(twin))).toEqual([]);
-	expect(workspace.store.currentTranslation(12, "translate")?.status).toBe("blocked");
+	expect(workspace.store.latestTranslation(12, "translate")?.status).toBe("blocked");
 });
 
 test("A24: a flag spreads to clean copies of the text in one raise; a copy never turns clean", () => {

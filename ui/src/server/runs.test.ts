@@ -113,7 +113,7 @@ const thisRun = (runs: RunManager): ControlTarget => {
 const translated = (dir: string, rawIndex: number) => {
 	const workspace = openWorkspace(dir);
 	try {
-		return workspace.store.currentTranslation(rawIndex, "translate")?.status ?? null;
+		return workspace.store.latestTranslation(rawIndex, "translate")?.status ?? null;
 	} finally {
 		workspace.close();
 	}

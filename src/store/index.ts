@@ -6,6 +6,7 @@ export {
 	initWorkspace,
 	type LockStatus,
 	lockStatus,
+	novelRevision,
 	openWorkspace,
 	workspacePaths,
 } from "./workspace.ts";

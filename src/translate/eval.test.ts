@@ -61,16 +61,11 @@ describe("eval judge on an unsendable holdout chapter", () => {
 		"a chapter blocked (%s) is listed under Judge failures as not sent",
 		async (kind) => {
 			const book = await evaluated({ raw: 7, human: 5, holdoutFrom: 4, blocked: { 4: kind } });
-			expect(book.store.currentTranslation(4, "eval")?.status).toBe("blocked");
+			expect(book.store.latestTranslation(4, "eval")?.status).toBe("blocked");
 
 			const { judge, rows, report } = await judgedReport(book);
-			const row = rows.find((r) => r.rawIndex === 4);
-			expect(row?.status).toBe("blocked");
-			expect(row?.judge).not.toBeNull();
-			expect(row?.judge).toMatchObject({
-				kind: "failed",
-				error: expect.stringContaining("not sent"),
-			});
+			// A blocked chapter's row is never released, so the report holds no row for it (U22).
+			expect(rows.map((r) => r.rawIndex)).not.toContain(4);
 			expect(rows.find((r) => r.rawIndex === 5)?.judge).toMatchObject({ kind: "scored" });
 			expect(judge.calls).toHaveLength(1);
 			expect(judge.calls.some((c) => c.body.includes(rawChapter("zh", 4).text.trim()))).toBe(false);
@@ -89,8 +84,8 @@ describe("eval judge on an unsendable holdout chapter", () => {
 			}),
 		);
 		const ws = await evaluated({ raw: 5, human: 4, holdoutFrom: 4, alignment, withoutNotes: [5] });
-		expect(["done", "flagged"]).toContain(ws.store.currentTranslation(4, "eval")?.status ?? "");
-		expect(ws.store.currentTranslation(5, "eval")).toBeNull();
+		expect(["done", "flagged"]).toContain(ws.store.latestTranslation(4, "eval")?.status ?? "");
+		expect(ws.store.latestTranslation(5, "eval")).toBeNull();
 
 		const { judge, rows, report } = await judgedReport(ws);
 		expect(rows.map((r) => r.rawIndex)).toEqual([4]);
@@ -103,7 +98,7 @@ describe("eval judge on an unsendable holdout chapter", () => {
 		expect(report).toContain("- Raw 4–5: not sent");
 	});
 
-	test("a group whose first chapter has no row is listed once, by its other row", async () => {
+	test("a group whose rows are all missing or blocked is listed once", async () => {
 		const alignment = [1, 2, 3, 4].map(
 			(i): AlignmentGroup => ({
 				raw: { from: i, to: i === 4 ? 5 : i },
@@ -120,19 +115,19 @@ describe("eval judge on an unsendable holdout chapter", () => {
 			withoutNotes: [4],
 			blocked: { 5: "refused" },
 		});
-		expect(ws.store.currentTranslation(4, "eval")).toBeNull();
-		expect(ws.store.currentTranslation(5, "eval")?.status).toBe("blocked");
+		expect(ws.store.latestTranslation(4, "eval")).toBeNull();
+		expect(ws.store.latestTranslation(5, "eval")?.status).toBe("blocked");
 
 		const { judge, rows, report } = await judgedReport(ws);
-		expect(rows.map((r) => r.rawIndex)).toEqual([5]);
-		expect(rows[0]?.judge).toMatchObject({ kind: "failed" });
+		// Raw 5's blocked row is never released, so the group has no row at all (U22).
+		expect(rows).toEqual([]);
 		expect(judge.calls).toHaveLength(0);
 		expect(report.match(/- Raw 4–5: not sent/g)).toHaveLength(1);
 	});
 
 	test("an unchecked group with no eval row is still listed under Judge failures", async () => {
 		const ws = await evaluated({ raw: 6, human: 6, holdoutFrom: 4, withoutNotes: [4] });
-		expect(ws.store.currentTranslation(4, "eval")).toBeNull();
+		expect(ws.store.latestTranslation(4, "eval")).toBeNull();
 
 		const { judge, rows, report } = await judgedReport(ws);
 		expect(rows.map((r) => r.rawIndex)).not.toContain(4);
@@ -145,7 +140,7 @@ describe("eval judge on an unsendable holdout chapter", () => {
 test("eval: a row saved before the counter moved is pending again and its text reaches no judge", async () => {
 	const ws = await evaluated({ raw: 7, human: 5, holdoutFrom: 4 });
 	const bodyOf = (n: number) => {
-		const row = ws.store.currentTranslation(n, "eval");
+		const row = ws.store.latestTranslation(n, "eval");
 		const text = row?.status === "done" || row?.status === "flagged" ? row.text : "";
 		return text.replace(/^# [^\n]*\n\n/, "");
 	};

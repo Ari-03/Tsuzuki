@@ -18,8 +18,8 @@ const importReply: z.ZodType<ImportReply> = z.union([
 			z.object({
 				side: z.enum(["raw", "human"]),
 				chapters: z.number(),
-				first: z.string(),
-				last: z.string(),
+				first: z.string().nullable(),
+				last: z.string().nullable(),
 				skipped: z.array(z.object({ sourceRef: z.string(), reason: z.string() })),
 			}),
 		),

@@ -10,7 +10,7 @@ export {
 	prepassFrom,
 	WEAK_CONFIDENCE,
 } from "../knowledge/index.ts";
-export { type LockStatus, lockStatus } from "../store/index.ts";
+export { type LockStatus, lockStatus, novelRevision } from "../store/index.ts";
 export { HOLDOUT_META_KEY, rangeOf } from "../translate/chapters.ts";
 export {
 	describeFinding,
@@ -40,15 +40,21 @@ export {
 	workspaceEngines,
 } from "./engines.ts";
 export {
-	type EpubBuild,
+	type BookChapter,
+	type BookContents,
+	bookContents,
 	type EpubCounts,
+	type EpubItem,
+	type EpubManifest,
+	type EpubState,
+	type ExportHooks,
 	type ExportNovelOptions,
 	type ExportOptions,
 	type ExportResult,
-	epubBuild,
-	epubCurrent,
+	epubState,
 	exportBook,
 	exportNovel,
+	writeChapterOutput,
 } from "./export.ts";
 export {
 	type AlignNovelOptions,
@@ -64,6 +70,7 @@ export {
 	type SideImport,
 	SOURCE_LANGS,
 } from "./novel.ts";
+export { type ReleasedLearned, releasedLearned } from "./release.ts";
 export {
 	InvalidOverride,
 	needsPrepassWarning,
@@ -77,4 +84,4 @@ export {
 	type TranslatePlan,
 	type TranslateRequest,
 } from "./runs.ts";
-export { type StatusReport, statusReport } from "./status.ts";
+export { type StatusReport, setAsideChapters, statusReport } from "./status.ts";

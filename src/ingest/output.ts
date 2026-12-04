@@ -41,17 +41,18 @@ ${body}
 `;
 
 /**
- * Builds an EPUB 3 (language en, random UUID identifier) with one XHTML item
- * per chapter in the given order and a nav document listing every title. The
- * book is written to a temp file next to `path`, then renamed over it.
+ * Writes an EPUB 3 (language en, random UUID identifier) with one XHTML item
+ * per chapter in the given order and a nav document listing every title, to
+ * a new temp file next to `path`, and returns the temp file's path. The caller
+ * renames it into place, or removes it. Unique per call, so two builds of one
+ * book never write each other's file. Nothing is left behind when it throws.
  */
-export async function buildEpub(
+export async function writeEpubTemp(
 	path: string,
 	book: { title: string; author: string | null },
 	chapters: OutputChapter[],
-): Promise<void> {
+): Promise<string> {
 	await mkdir(dirname(path), { recursive: true });
-	// Unique per call, so two builds of one book never write or rename each other's file.
 	const temp = `${path}.${randomUUID()}.tmp`;
 	try {
 		const epub = await Epub.create(temp, {
@@ -84,6 +85,21 @@ export async function buildEpub(
 			await epub.addSpineItem(id);
 		}
 		await epub.saveAndClose();
+		return temp;
+	} catch (error) {
+		await rm(temp, { force: true });
+		throw error;
+	}
+}
+
+/** Builds the EPUB (`writeEpubTemp`) and renames it over `path`. */
+export async function buildEpub(
+	path: string,
+	book: { title: string; author: string | null },
+	chapters: OutputChapter[],
+): Promise<void> {
+	const temp = await writeEpubTemp(path, book, chapters);
+	try {
 		await rename(temp, path);
 	} catch (error) {
 		await rm(temp, { force: true });

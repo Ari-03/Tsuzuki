@@ -52,9 +52,7 @@ describe("import", () => {
 
 		const result = page.getByRole("region", { name: "Imported" });
 		await result.getByText(/^Imported 13 raw chapters, from “.+” to “.+”\.$/).waitFor();
-		await result
-			.getByText(/^Imported 10 fan-translated chapters, from “Chapter 1” to “Chapter 10”\.$/)
-			.waitFor();
+		await result.getByText(/^Imported 10 fan-translated chapters\.$/).waitFor();
 		await result.getByText("notes.pdf").waitFor();
 		await result.getByText(/only \.epub, \.txt, \.md, \.html and \.htm files are read/).waitFor();
 		await page.getByText(`Now imported: ${RAW} raw chapters.`).waitFor();

@@ -119,6 +119,7 @@ export function createRunController<J extends Job>(
 			projectedUsd: spentUsd() + remaining,
 			concurrency,
 			startedAt,
+			finishing: false,
 		};
 	};
 

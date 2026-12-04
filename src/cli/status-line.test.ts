@@ -20,6 +20,7 @@ const snapshot = (state: RunState, over: Partial<RunSnapshot> = {}): RunSnapshot
 	projectedUsd: 42.4,
 	concurrency: 4,
 	startedAt: 0,
+	finishing: false,
 	...over,
 });
 

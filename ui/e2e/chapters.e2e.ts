@@ -59,6 +59,7 @@ function row(
 		text,
 		findings: status === "flagged" ? FINDINGS : [],
 		prefixHash: "p",
+		promptHash: null,
 	};
 }
 
@@ -120,11 +121,12 @@ describe("chapters", () => {
 		await app.makeNovel("prepassed", STATES, "States");
 		edit(STATES, (workspace, runId) => {
 			const { store } = workspace;
+			// Flagged first: losing clean notes raises the generation, which would set aside rows saved before.
+			store.saveNotes(minorsNotes(workspace, 14));
 			store.saveTranslation(row(workspace, 11, runId, "done", "translate", HOSTILE), []);
 			store.saveTranslation(row(workspace, 12, runId, "flagged"), []);
 			store.saveTranslation(row(workspace, 13, runId, "refused"), []);
 			store.saveTranslation(row(workspace, 9, runId, "done", "eval"), []);
-			store.saveNotes(minorsNotes(workspace, 14));
 		});
 		const { page } = app;
 		await page.goto(`${app.url}/n/${STATES}/chapters`);

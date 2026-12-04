@@ -1,7 +1,7 @@
 // `tsuzuki export`: rewrite out/chapters/*.md and rebuild the EPUB from the database,
 // with or without the human chapters as tsuzuki.json last saved.
 
-import { exportNovel } from "../../app/index.ts";
+import { exportNovel, setAsideChapters } from "../../app/index.ts";
 import { type Command, parseFlags, print, withWorkspace } from "../context.ts";
 
 /** Rewrites the chapter files and the EPUB. */
@@ -12,7 +12,8 @@ export const exportCommand: Command = {
 
 Rewrites out/chapters/*.md and rebuilds the EPUB from the translations in the database.
 Refused and blocked chapters, and untranslated ones between translated chapters, appear as a
-one-line placeholder.
+one-line placeholder. Translations made before the clearance last changed are set aside
+until translate runs again.
 
   --with-human        Put the human-translated chapters first. Saved to tsuzuki.json, so
                       a bare export and translate's own EPUB rebuilds keep doing it
@@ -31,7 +32,12 @@ one-line placeholder.
 				epubPath: values.epub ?? null,
 			});
 			if (result.epubPath === null) {
-				throw new Error("Nothing translated yet. Run `tsuzuki translate` first.");
+				const setAside = setAsideChapters(workspace.store).length;
+				throw new Error(
+					setAside > 0
+						? `${setAside} translated ${setAside === 1 ? "chapter is" : "chapters are"} set aside until translate runs again. Run \`tsuzuki translate\`, then export.`
+						: "Nothing translated yet. Run `tsuzuki translate` first.",
+				);
 			}
 			print(cli, `Wrote ${result.chapters} chapters to ${result.epubPath}.`);
 			print(cli, `Chapter files are in ${workspace.paths.chaptersDir}.`);

@@ -479,7 +479,7 @@ describe("claude-api refusal detail through translate", () => {
 			if (!job) throw new Error("no jobs");
 			await step.worker(job, signal());
 			return {
-				saved: ws.store.currentTranslation(job.rawIndex, "translate"),
+				saved: ws.store.latestTranslation(job.rawIndex, "translate"),
 				flagged: ws.store.getNotes(job.rawIndex)?.contentFlags.minorsInSexualContent,
 				fallbackCalls: fallback.calls.length,
 			};

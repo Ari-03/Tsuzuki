@@ -45,3 +45,28 @@ test("an unavailable engine is reported with its reason", () => {
 		workspace.close();
 	}
 });
+
+test("translated rows that are no longer released are set aside, and pending again", async () => {
+	const workspace = openWorkspace(novel);
+	try {
+		const before = statusReport(workspace, engines).chapters.translate;
+		expect(before).toMatchObject({ done: 2, setAside: 0 });
+		workspace.store.blockForMinors([{ from: 12, to: 12 }], "refused-prompt", "test-model");
+		const after = statusReport(workspace, engines);
+		expect(after.chapters.translate).toMatchObject({
+			done: 0,
+			flagged: 0,
+			setAside: 2,
+			pending: before.pending + 2,
+		});
+		const sentence = "2 translated chapters are set aside until translate runs again.";
+		expect((await tsuzuki(["status", "-C", novel], engines)).stdout).toContain(sentence);
+		const exported = await tsuzuki(["export", "-C", novel], engines);
+		expect(exported.code).toBe(1);
+		expect(exported.stderr).toContain(
+			"2 translated chapters are set aside until translate runs again.",
+		);
+	} finally {
+		workspace.close();
+	}
+});

@@ -282,7 +282,7 @@ describe("runs", () => {
 			};
 			await prepareRun(workspace, flagging.engines, one).run(quietHooks());
 		}
-		const status = (i: number) => workspace.store.currentTranslation(i, "translate")?.status;
+		const status = (i: number) => workspace.store.latestTranslation(i, "translate")?.status;
 		expect([...flaggedOnce].map(status)).toEqual(["flagged", "flagged"]);
 		expect(status(middle)).toBeUndefined();
 

@@ -117,7 +117,7 @@ function blockedBy(notes: ChapterNotes | null): BlockedReason | null {
 /** Why raw chapter `index` is blocked, by its notes or its translate row, or null when it is not. */
 function blockedAt(workspace: Workspace, index: number): BlockedReason | null {
 	const { store } = workspace;
-	const translated = store.currentTranslation(index, "translate");
+	const translated = store.releasedTranslation(index, "translate");
 	return (
 		blockedBy(store.getNotes(index)) ??
 		(translated?.status === "blocked" ? translated.reason : null)
@@ -165,7 +165,7 @@ export function chapterRows(workspace: Workspace): ChapterRow[] {
 		const sendable = state === "pending" || state === "flagged" || state === "refused";
 		// Only flagged rows have flag findings, so only they are read in full.
 		const current =
-			state === "flagged" ? store.currentTranslation(chapter.index, "translate") : null;
+			state === "flagged" ? store.releasedTranslation(chapter.index, "translate") : null;
 		return {
 			index: chapter.index,
 			title: state === "blocked" ? "" : chapter.title,
@@ -214,12 +214,12 @@ export function chapterView(
 		holdout: holdoutSet(workspace).has(index),
 	};
 
-	const row = store.currentTranslation(index, purpose);
+	const row = store.releasedTranslation(index, purpose);
 	// Notes or any stored row may block the chapter; then no text is read at all.
 	const reason = blockedAt(workspace, index) ?? (row?.status === "blocked" ? row.reason : null);
 	if (reason !== null) return { ...base, state: "blocked", reason };
 
-	const raw = store.getChapter("raw", index);
+	const raw = store.releasedChapter("raw", index);
 	if (raw === null) throw new Error(`Raw chapter ${index} is missing from the database.`);
 	const alignment = store.getAlignment();
 	const group = alignment.find((g) => g.raw && g.raw.from <= index && index <= g.raw.to);
@@ -228,7 +228,7 @@ export function chapterView(
 		pair !== null && rangeOf(pair.from, pair.to).some((i) => blockedAt(workspace, i) !== null);
 	const human = fanWithheld ? null : group?.human;
 	const fan = (human ? rangeOf(human.from, human.to) : []).flatMap((i) => {
-		const chapter = store.getChapter("human", i);
+		const chapter = store.releasedChapter("human", i);
 		return chapter ? [{ index: i, title: chapter.title, text: chapter.text }] : [];
 	});
 	const readable: ReadableView = {

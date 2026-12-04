@@ -129,7 +129,8 @@ describe("the whole flow", () => {
 		await page.getByRole("button", { name: "Import", exact: true }).click();
 		const imported = page.getByRole("region", { name: "Imported" });
 		await imported.getByText(`Imported ${HARNESS_RAW} raw chapters, from “第1章”`).waitFor();
-		await imported.getByText(`Imported ${HUMAN} fan-translated chapters,`).waitFor();
+		// Fan titles show only once their raw pair is checked, so a first import prints the count.
+		await imported.getByText(`Imported ${HUMAN} fan-translated chapters.`).waitFor();
 
 		// Align: the import result leads to the pairing, which is free.
 		await pipeline(page);

@@ -128,7 +128,7 @@ export function planTranslate(
 	const { choice, options } = translateSetup(workspace, request);
 	const step = translateStep(workspace, engines, 0, options);
 	const refusedBefore = step.jobs
-		.filter((job) => store.currentTranslation(job.rawIndex, options.purpose)?.status === "refused")
+		.filter((job) => store.latestTranslation(job.rawIndex, options.purpose)?.status === "refused")
 		.map((job) => job.rawIndex);
 	const judge =
 		request.command === "eval" && request.judge
@@ -156,7 +156,7 @@ export function planTranslate(
 
 	// The same inputs the worker uses for its prompt.
 	const { prefix, prefixHash } = buildPrefix(learned, config);
-	const previousRow = store.currentTranslation(chapter.index, options.purpose);
+	const previousRow = store.latestTranslation(chapter.index, options.purpose);
 	const prompt = buildChapterPrompt({
 		prefix,
 		prefixHash,

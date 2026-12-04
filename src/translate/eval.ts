@@ -219,7 +219,7 @@ export function planJudge(
 				fresh = true;
 				continue;
 			}
-			const found = store.currentTranslation(rawIndex, "eval");
+			const found = store.releasedTranslation(rawIndex, "eval");
 			if (!found || !sameChoice(found.requested, options.choice)) break;
 			if (found.status !== "done" && found.status !== "flagged") break;
 			if (found.generation !== options.generation) break;
@@ -291,7 +291,7 @@ export async function writeEvalReport(
 		// Every row must be current before the group is sent.
 		let current = true;
 		for (const rawIndex of rangeOf(raw.from, raw.to)) {
-			const found = store.currentTranslation(rawIndex, "eval");
+			const found = store.releasedTranslation(rawIndex, "eval");
 			const translation = found && sameChoice(found.requested, options.choice) ? found : null;
 			const chapter = store.getChapter("raw", rawIndex);
 			if (!chapter) continue;
@@ -427,7 +427,7 @@ export async function writeEvalReport(
 	const start = translateStart(alignment);
 	const remaining = store
 		.listChapters("raw", { from: start, to: Math.max(start, rawCount) })
-		.filter((c) => store.currentTranslation(c.index, "translate") === null);
+		.filter((c) => store.translationInfo(c.index, "translate") === null);
 	const remainingChars = remaining.reduce((sum, c) => sum + c.charCount, 0);
 	const projectedUsd = totalChars > 0 ? (totalCost / totalChars) * remainingChars : null;
 

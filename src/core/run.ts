@@ -17,6 +17,8 @@ export type Job = {
  */
 export type JobResult = {
 	costUsd: number;
+	/** True when part of `costUsd` was priced by estimate. */
+	costIsEstimate: boolean;
 	mark: "done" | "flagged" | "refused" | "blocked";
 };
 
@@ -88,6 +90,8 @@ export type RunSnapshot = {
 	projectedUsd: number;
 	concurrency: number;
 	startedAt: number;
+	/** True while the step's `finish` runs: stopping now cuts off a paid call. */
+	finishing: boolean;
 };
 
 export type RunOptions<J extends Job> = {

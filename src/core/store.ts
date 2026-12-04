@@ -29,7 +29,15 @@ export type TranslationInfo = Pick<
 	| "costUsd"
 	| "costIsEstimate"
 	| "createdAt"
->;
+> & {
+	/** Row id. Names this exact row in an EPUB manifest. */
+	id: number;
+	/** True when its text may be shown: built at the current generation, chapter not blocked. */
+	released: boolean;
+};
+
+/** A stored translation with its row id. */
+export type SavedTranslation = Translation & { id: number };
 
 /** Recorded spend for one purpose, engine and model. */
 export type SpendRow = {
@@ -68,7 +76,14 @@ export interface Store {
 	 */
 	replaceChapters(side: Side, chapters: Chapter[]): void;
 	chapterCount(side: Side): number;
+	/** Any stored chapter, for building prompts. Text that is shown or exported comes from `releasedChapter`. */
 	getChapter(side: Side, index: number): Chapter | null;
+	/**
+	 * A chapter whose title and text may be shown (ADR 0002). Raw: unless its
+	 * notes block it. Human: only inside an aligned pair whose raw chapters all
+	 * have clean notes (H7).
+	 */
+	releasedChapter(side: Side, index: number): Chapter | null;
 	listChapters(side: Side, range?: ChapterRange): ChapterInfo[];
 
 	/**
@@ -109,8 +124,24 @@ export interface Store {
 	 * new row becomes current for its (rawIndex, purpose); older rows are kept.
 	 */
 	saveTranslation(translation: Translation, ledger: LedgerEntry[]): void;
-	currentTranslation(rawIndex: number, purpose: Translation["purpose"]): Translation | null;
+	/** The latest row, stale or not. Bookkeeping only; its text is never shown, exported or scored. */
+	latestTranslation(rawIndex: number, purpose: Translation["purpose"]): SavedTranslation | null;
+	/** The latest row when it is released, else null. The only read of translation text. */
+	releasedTranslation(rawIndex: number, purpose: Translation["purpose"]): SavedTranslation | null;
+	/** The latest row without its text. */
+	translationInfo(rawIndex: number, purpose: Translation["purpose"]): TranslationInfo | null;
+	/** The latest row of every chapter for `purpose`, without text, in chapter order. */
 	listTranslations(purpose: Translation["purpose"]): TranslationInfo[];
+	/**
+	 * Raises a stale `done` or `flagged` row to the store's current generation
+	 * when `promptHash` is the row's. True when it did. A row of a blocked
+	 * chapter is never raised.
+	 */
+	restampTranslation(
+		rawIndex: number,
+		purpose: Translation["purpose"],
+		promptHash: string,
+	): boolean;
 
 	/** Records calls that belong to no translation (align, learn, prepass, judge). */
 	addLedger(entries: LedgerEntry[]): void;
@@ -126,11 +157,16 @@ export interface Store {
 	clearance(): number;
 	/** Why it was last raised, as a clause for messages. Null before the first raise. */
 	clearanceReason(): string | null;
+	/** The highest run id when the generation was last raised (0 when no run existed). Null before the first raise. */
+	clearanceRaisedAfterRun(): number | null;
 	/** Records the first holdout raw chapter. Raises the generation when it replaces a different saved value. */
 	setHoldout(rawFrom: number): void;
 
 	getMeta(key: string): string | null;
-	/** Throws for `clearance_generation`, `clearance_reason` and `holdout_raw_from`, which only the store writes. */
+	/**
+	 * Throws for `clearance_generation`, `clearance_reason`, `clearance_raised_run`
+	 * and `holdout_raw_from`, which only the store writes.
+	 */
 	setMeta(key: string, value: string): void;
 }
 
@@ -158,9 +194,17 @@ export interface Workspace {
 	readonly store: Store;
 	/** Validates and rewrites `tsuzuki.json`. */
 	saveConfig(config: NovelConfig): void;
-	/** Reads `learned/` with its stamp. Null until learn has run. */
+	/**
+	 * Reads `learned/` with its stamp, every file through `readInside`. Null
+	 * until learn has run. The stamp is read before and after the files; the
+	 * generation is null unless both reads agree. Throws a plain sentence for a
+	 * learned file that is a link leading out of the novel folder.
+	 */
 	loadLearned(): SavedLearned | null;
-	/** Clears the stamp, writes the files for the keys given, then stamps the bundle with `generation`. */
+	/**
+	 * Clears the stamp, writes the files for the keys given, then stamps the
+	 * bundle with `generation` and a new nonce.
+	 */
 	saveLearned(learned: Partial<Learned>, generation: number): void;
 	close(): void;
 }

@@ -43,6 +43,7 @@ const snapshot = (aborted: number): RunSnapshot => ({
 	projectedUsd: 0.8,
 	concurrency: 2,
 	startedAt: 0,
+	finishing: false,
 });
 
 describe("words for the pipeline page", () => {

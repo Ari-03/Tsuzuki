@@ -27,6 +27,7 @@ function stub(inFlight: number) {
 		projectedUsd: 2,
 		concurrency: 4,
 		startedAt: 0,
+		finishing: false,
 	};
 	const controller: RunController = {
 		start: async () => snapshot,

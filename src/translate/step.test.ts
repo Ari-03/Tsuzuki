@@ -83,7 +83,7 @@ async function runFirst(ws: Workspace, step: Step<ChapterJob>) {
 	const job = step.jobs[0];
 	if (!job) throw new Error("no jobs");
 	const result = await step.worker(job, signal);
-	return { job, result, saved: ws.store.currentTranslation(job.rawIndex, "translate") };
+	return { job, result, saved: ws.store.latestTranslation(job.rawIndex, "translate") };
 }
 
 // Clean notes for the chapter in a content-check request: its usual summary and `terms`.
@@ -305,7 +305,7 @@ describe("refusals", () => {
 		expect(primary.calls).toHaveLength(1);
 		expect(fallback.calls).toHaveLength(0);
 		expect(ws.store.spendByPurpose().map((r) => [r.engine, r.calls])).toEqual([["claude-api", 1]]);
-		expect(ws.store.currentTranslation(6, "translate")).toBeNull();
+		expect(ws.store.latestTranslation(6, "translate")).toBeNull();
 	});
 	test("a refusal that names minors is saved blocked with its cost and no fallback", async () => {
 		const ws = book("ko", { raw: 4, human: 3 });
@@ -351,7 +351,7 @@ describe("refusals", () => {
 			ws,
 			translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws)),
 		);
-		expect(result).toEqual({ costUsd: 0, mark: "blocked" });
+		expect(result).toEqual({ costUsd: 0, costIsEstimate: false, mark: "blocked" });
 		expect(saved?.status).toBe("blocked");
 		expect(primary.calls).toHaveLength(0);
 		expect(fallback.calls).toHaveLength(0);
@@ -455,8 +455,8 @@ describe("retryRefused", () => {
 		const engines = providerOf(primary, fallbackFake("zh"));
 		const step = translateStep(ws, engines, 1, translateOptions(ws));
 		for (const job of step.jobs) await step.worker(job, signal);
-		expect(ws.store.currentTranslation(4, "translate")?.status).toBe("blocked");
-		expect(ws.store.currentTranslation(5, "translate")?.status).toBe("blocked");
+		expect(ws.store.latestTranslation(4, "translate")?.status).toBe("blocked");
+		expect(ws.store.latestTranslation(5, "translate")?.status).toBe("blocked");
 		expect(jobsOf(ws, engines)).toEqual([]);
 		expect(jobsOf(ws, engines, openaiChoice)).toEqual([]);
 	});
@@ -468,7 +468,7 @@ test("a chapter whose content check was refused is blocked with its reason and n
 	const fallback = fallbackFake("zh");
 	const step = translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws));
 	for (const job of step.jobs) await step.worker(job, signal);
-	expect(ws.store.currentTranslation(4, "translate")).toMatchObject({
+	expect(ws.store.latestTranslation(4, "translate")).toMatchObject({
 		status: "blocked",
 		reason: "content-check-refused",
 		attempts: 0,
@@ -530,13 +530,13 @@ test("a minors refusal mid-run pauses the run, and after the rebuild nothing of 
 	expect(primary.calls.map((c) => chapterInBody(c.body).title)).toEqual(
 		[4, 5].map((n) => rawChapter("zh", n).title),
 	);
-	expect(ws.store.currentTranslation(4, "translate")).toMatchObject({
+	expect(ws.store.latestTranslation(4, "translate")).toMatchObject({
 		status: "done",
 		generation: before,
 	});
-	expect(ws.store.currentTranslation(5, "translate")?.status).toBe("blocked");
+	expect(ws.store.latestTranslation(5, "translate")?.status).toBe("blocked");
 	expect(ws.store.getNotes(5)?.contentFlags.minorsInSexualContent).toBe(true);
-	expect(ws.store.currentTranslation(6, "translate")).toBeNull();
+	expect(ws.store.latestTranslation(6, "translate")).toBeNull();
 	expect(() => translateStep(ws, providerOf(primary), 2, translateOptions(ws))).toThrow(
 		/out of date: raw chapter 5 was flagged/,
 	);
@@ -544,7 +544,8 @@ test("a minors refusal mid-run pauses the run, and after the rebuild nothing of 
 	const rebuilt = await rebuild(ws);
 	const sent = primary.calls.length;
 	const rerun = translateStep(ws, providerOf(primary), 2, translateOptions(ws));
-	expect(rerun.jobs.map((j) => j.rawIndex)).toEqual([6, 7]);
+	// Chapter 4's row is stale (not released), so it is pending again.
+	expect(rerun.jobs.map((j) => j.rawIndex)).toEqual([4, 6, 7]);
 	for (const job of rerun.jobs) await rerun.worker(job, signal);
 	const five = rawChapter("zh", 5).text.split("\n\n")[0] ?? "-";
 	for (const call of [...rebuilt, ...primary.calls.slice(sent)]) {
@@ -552,7 +553,10 @@ test("a minors refusal mid-run pauses the run, and after the rebuild nothing of 
 			expect(`${call.prefix}\n${call.body}`).not.toContain(text);
 		}
 	}
-	expect(primary.calls[sent]?.body).not.toContain("End of the previous chapter");
+	const six = primary.calls
+		.slice(sent)
+		.find((c) => chapterInBody(c.body).title === rawChapter("zh", 6).title);
+	expect(six?.body).not.toContain("End of the previous chapter");
 });
 // Saves chapter `n`'s notes again with the minors flag set, as a minors refusal would.
 function flagForMinors(ws: Workspace, n: number) {
@@ -605,7 +609,7 @@ describe("provider retries", () => {
 		if (!six) throw new Error("no job for chapter 6");
 		await expect(step.worker(six, signal)).rejects.toMatchObject({ kind: "clearance-changed" });
 		expect(primary.calls).toHaveLength(1);
-		expect(ws.store.currentTranslation(6, "translate")).toBeNull();
+		expect(ws.store.latestTranslation(6, "translate")).toBeNull();
 	});
 });
 
@@ -669,7 +673,7 @@ describe("job lists", () => {
 		const evalOptions = { ...translateOptions(ws), purpose: "eval" as const };
 		const first = translateStep(ws, providerOf(primary), 1, evalOptions);
 		for (const job of first.jobs) await first.worker(job, signal);
-		expect(ws.store.currentTranslation(4, "eval")?.status).toBe("blocked");
+		expect(ws.store.latestTranslation(4, "eval")?.status).toBe("blocked");
 		const five = primary.calls.find((c) => chapterInBody(c.body).title.includes("5"));
 		expect(five?.body).not.toContain("End of the previous chapter");
 		expect(five?.body).not.toContain("Summary of chapter 4.");
@@ -683,7 +687,7 @@ describe("job lists", () => {
 		for (const job of again.jobs) await again.worker(job, signal);
 		expect(primary.calls.filter((c) => chapterInBody(c.body).title.includes("4"))).toHaveLength(1);
 		expect(primary.calls.length).toBe(calls + 1);
-		expect(ws.store.currentTranslation(4, "eval")).toMatchObject({
+		expect(ws.store.latestTranslation(4, "eval")).toMatchObject({
 			status: "blocked",
 			attempts: 0,
 		});
@@ -755,7 +759,7 @@ describe("job lists", () => {
 		const evalOptions = { ...translateOptions(ws), purpose: "eval" as const };
 		const first = translateStep(ws, engines, 1, evalOptions);
 		for (const job of first.jobs) await first.worker(job, signal);
-		expect(ws.store.currentTranslation(4, "eval")?.engine).toBe("openai-api");
+		expect(ws.store.latestTranslation(4, "eval")?.engine).toBe("openai-api");
 		expect(translateStep(ws, engines, 2, evalOptions).jobs).toEqual([]);
 		const high = { ...ws.config.translate, effort: "high" as const };
 		const higher = translateStep(ws, engines, 2, { ...evalOptions, choice: high });
@@ -787,8 +791,8 @@ describe("job lists", () => {
 		});
 		expect(step.jobs.map((j) => j.rawIndex)).toEqual([3, 4]);
 		for (const job of step.jobs) await step.worker(job, signal);
-		expect(ws.store.currentTranslation(3, "eval")?.status).toBe("done");
-		expect(ws.store.currentTranslation(3, "translate")).toBeNull();
+		expect(ws.store.latestTranslation(3, "eval")?.status).toBe("done");
+		expect(ws.store.latestTranslation(3, "translate")).toBeNull();
 		expect(existsSync(ws.paths.chaptersDir) ? readdirSync(ws.paths.chaptersDir) : []).toEqual([]);
 		const again = translateStep(ws, providerOf(primary), 2, {
 			...translateOptions(ws),
@@ -847,9 +851,10 @@ describe("eval report", () => {
 		await write();
 		expect(readdirSync(sideDir).sort()).toEqual(["0004.md", "0005.md"]);
 
+		// The flag raises the generation: no eval row is released, so no side file is written (U22).
 		flagForMinors(ws, 5);
 		await write();
-		expect(readdirSync(sideDir)).toEqual(["0004.md"]);
+		expect(existsSync(sideDir) ? readdirSync(sideDir) : []).toEqual([]);
 	});
 
 	test("a fake judge's scores appear and its calls are recorded as eval-judge", async () => {
@@ -1020,7 +1025,7 @@ test("the run controller drives translateStep over a 6-chapter book, and a secon
 	expect(final.runSpentUsd).toBeCloseTo(ws.store.totalSpendUsd(), 12);
 	expect(ws.store.spendByPurpose()[0]?.calls).toBe(6);
 	// Cache priming: the first chapter ran alone and wrote the prefix; every later one read it.
-	const usage = [1, 2, 3, 4, 5, 6].map((i) => ws.store.currentTranslation(i, "translate")?.usage);
+	const usage = [1, 2, 3, 4, 5, 6].map((i) => ws.store.latestTranslation(i, "translate")?.usage);
 	expect(usage[0]?.cacheWriteShort).toBeGreaterThan(0);
 	expect(usage.slice(1).every((u) => u?.cacheWriteShort === 0 && (u?.cacheRead ?? 0) > 0)).toBe(
 		true,
@@ -1143,7 +1148,7 @@ describe("data derived from a chapter flagged after it was built", () => {
 				range: { from: 5, to: 5 },
 			});
 			for (const job of step.jobs) await step.worker(job, signal);
-			const row = ws.store.currentTranslation(5, "translate");
+			const row = ws.store.latestTranslation(5, "translate");
 			return row?.status === "flagged" ? row.findings : [];
 		};
 		const quoted = expect.objectContaining({ check: "leftover-cjk", samples: [tail] });

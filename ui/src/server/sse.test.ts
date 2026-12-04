@@ -72,6 +72,7 @@ const snapshot: RunSnapshot = {
 	projectedUsd: 1.58,
 	concurrency: 4,
 	startedAt: 1,
+	finishing: false,
 };
 
 describe("sseResponse", () => {

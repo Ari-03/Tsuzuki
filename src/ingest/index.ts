@@ -4,4 +4,10 @@
 export { htmlToText } from "./html.ts";
 export { importPath } from "./import.ts";
 export { markdownToXhtml } from "./markdown.ts";
-export { buildEpub, chapterFileName, type OutputChapter, writeChapterFile } from "./output.ts";
+export {
+	buildEpub,
+	chapterFileName,
+	type OutputChapter,
+	writeChapterFile,
+	writeEpubTemp,
+} from "./output.ts";

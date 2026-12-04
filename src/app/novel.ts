@@ -82,13 +82,18 @@ export function createNovel(dir: string, novel: NewNovel): WorkspacePaths {
 	return paths;
 }
 
-/** What one side's import loaded: chapter count, first and last titles, and what was skipped. */
+/**
+ * What one side's import loaded: chapter count, first and last titles, and
+ * what was skipped. A title is null when that chapter is not released
+ * (`releasedChapter`): a blocked raw chapter, or a fan chapter whose pair is
+ * not checked yet, which on a first import is every one (H7).
+ */
 export type SideImport = {
 	side: Side;
 	path: string;
 	chapters: number;
-	first: string;
-	last: string;
+	first: string | null;
+	last: string | null;
 	skipped: ImportResult["skipped"];
 };
 
@@ -114,17 +119,19 @@ export async function importSides(
 		}
 		loaded.push({ side, path, result });
 	}
-	return loaded.map(({ side, path, result }) => {
-		workspace.store.replaceChapters(side, result.chapters);
-		return {
-			side,
-			path,
-			chapters: result.chapters.length,
-			first: result.chapters[0]?.title ?? "",
-			last: result.chapters.at(-1)?.title ?? "",
-			skipped: result.skipped,
-		};
-	});
+	const { store } = workspace;
+	for (const { side, result } of loaded) store.replaceChapters(side, result.chapters);
+	// Titles are read back only once every side is in, so a fan chapter's pair is settled.
+	const titleOf = (side: Side, index: number | undefined) =>
+		index === undefined ? null : (store.releasedChapter(side, index)?.title ?? null);
+	return loaded.map(({ side, path, result }) => ({
+		side,
+		path,
+		chapters: result.chapters.length,
+		first: titleOf(side, result.chapters[0]?.index),
+		last: titleOf(side, result.chapters.at(-1)?.index),
+		skipped: result.skipped,
+	}));
 }
 
 /** Options of `alignNovel`. `verify` asks the cheap model about weak groups and costs money. */

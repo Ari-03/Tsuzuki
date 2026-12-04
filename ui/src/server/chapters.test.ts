@@ -90,6 +90,7 @@ function translation(
 				text: `${purpose} text: Ming walked.`,
 				findings: status === "flagged" ? FINDINGS : [],
 				prefixHash: "p",
+				promptHash: null,
 			};
 		case "refused":
 			return { ...base, status, refusedBy: ["claude-api"], detail: "declined" };
@@ -172,7 +173,7 @@ describe("chapterRows", () => {
 
 	test("a chapter with flagged notes and no translate row is blocked and needs nothing", () => {
 		const row = chapterRows(workspace).find((r) => r.index === 9);
-		expect(workspace.store.currentTranslation(9, "translate")).toBeNull();
+		expect(workspace.store.latestTranslation(9, "translate")).toBeNull();
 		expect(row).toMatchObject({ state: "blocked", needsNotes: false, costUsd: null });
 	});
 

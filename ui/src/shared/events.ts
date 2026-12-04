@@ -121,6 +121,7 @@ const runSnapshot: z.ZodType<RunSnapshot> = z.object({
 	projectedUsd: z.number(),
 	concurrency: z.number(),
 	startedAt: z.number(),
+	finishing: z.boolean(),
 });
 
 const activity: z.ZodType<Activity> = z.union([

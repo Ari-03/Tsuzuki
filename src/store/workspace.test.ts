@@ -1,9 +1,18 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CONFIG, type Glossary } from "../core/types.ts";
 import { initWorkspace, lockStatus, openWorkspace, parseConfig, workspacePaths } from "./index.ts";
+import { novelRevision, readLearned } from "./workspace.ts";
 
 let dir: string;
 beforeEach(() => {
@@ -244,4 +253,115 @@ test("lockStatus reports another live process as alive and not own", () => {
 	} finally {
 		other.kill();
 	}
+});
+
+describe("loadLearned reads only inside the novel folder (U23)", () => {
+	const SECRET = "OUTSIDE-SECRET-TEXT";
+	const outside: Record<string, string> = {
+		"glossary.json": JSON.stringify({
+			...glossary,
+			entries: [{ ...glossary.entries[0], source: SECRET }],
+		}),
+		"style-guide.md": `# ${SECRET}`,
+		"examples.json": JSON.stringify([{ rawIndex: 1, source: SECRET, translation: SECRET }]),
+		"voices.json": JSON.stringify([{ source: SECRET, name: SECRET, voice: SECRET }]),
+		"stats.json": JSON.stringify({ lengthRatio: 7, note: SECRET }),
+	};
+
+	for (const name of Object.keys(outside)) {
+		test(`learned/${name} linked out of the folder throws, and its text reaches no return value`, () => {
+			const ws = initWorkspace(dir, book);
+			try {
+				ws.saveLearned(
+					{ glossary, styleGuide: "Guide.", examples: [], voices: [], lengthRatio: 2 },
+					1,
+				);
+				const target = join(dir, "..", `outside-${name}`);
+				writeFileSync(target, outside[name] ?? "");
+				const link = join(ws.paths.learnedDir, name);
+				rmSync(link, { force: true });
+				symlinkSync(target, link);
+				let result: unknown = null;
+				let message = "";
+				try {
+					result = ws.loadLearned();
+				} catch (error) {
+					message = error instanceof Error ? error.message : String(error);
+				}
+				expect(message).toMatch(/leads out of/);
+				expect(message).not.toContain(SECRET);
+				expect(JSON.stringify(result)).not.toContain(SECRET);
+			} finally {
+				ws.close();
+			}
+		});
+	}
+
+	test("a link that stays inside the folder still reads", () => {
+		const ws = initWorkspace(dir, book);
+		try {
+			ws.saveLearned({ glossary, styleGuide: "Guide." }, 1);
+			const copy = join(ws.paths.root, "guide-copy.md");
+			writeFileSync(copy, "Linked guide.");
+			rmSync(ws.paths.styleGuide);
+			symlinkSync(copy, ws.paths.styleGuide);
+			expect(ws.loadLearned()?.styleGuide).toBe("Linked guide.");
+		} finally {
+			ws.close();
+		}
+	});
+});
+
+test("U29: a save at the same generation between the two stamp reads makes the bundle stale", () => {
+	const ws = initWorkspace(dir, book);
+	try {
+		ws.saveLearned({ glossary }, 1);
+		expect(ws.store.getMeta("learned_generation")).toMatch(/^1 \S+$/);
+		let saved = false;
+		// Saves again, at the same generation, right after the first stamp read.
+		const racing = {
+			getMeta: (key: string) => {
+				const value = ws.store.getMeta(key);
+				if (!saved) {
+					saved = true;
+					ws.saveLearned({ glossary: { ...glossary, entries: [] } }, 1);
+				}
+				return value;
+			},
+		};
+		expect(readLearned(ws.paths, racing)?.generation).toBeNull();
+		expect(ws.loadLearned()?.generation).toBe(1);
+	} finally {
+		ws.close();
+	}
+});
+
+test("a bare schema 4 stamp still reads as its generation", () => {
+	const ws = initWorkspace(dir, book);
+	try {
+		ws.saveLearned({ glossary }, 3);
+		ws.store.setMeta("learned_generation", "3");
+		expect(ws.loadLearned()?.generation).toBe(3);
+	} finally {
+		ws.close();
+	}
+});
+
+test("novelRevision changes with a store write and a learned file, and opens no database", () => {
+	const ws = initWorkspace(dir, book);
+	try {
+		const first = novelRevision(dir);
+		expect(novelRevision(dir)).toBe(first);
+		ws.store.setMeta("note", "x");
+		const second = novelRevision(dir);
+		expect(second).not.toBe(first);
+		writeFileSync(ws.paths.styleGuide, "Changed.");
+		expect(novelRevision(dir)).not.toBe(second);
+	} finally {
+		ws.close();
+	}
+	const empty = join(dir, "..", "nothing-here");
+	mkdirSync(empty);
+	novelRevision(empty);
+	expect(existsSync(join(empty, "tsuzuki.db"))).toBe(false);
 });

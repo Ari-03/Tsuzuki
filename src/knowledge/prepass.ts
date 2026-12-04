@@ -78,7 +78,8 @@ export function contentCheck(
 		if (!chapter) throw new Error(`Raw chapter ${rawIndex} is not in the database`);
 		// Blocked while the job waited (a copy of its text was flagged): never sent.
 		const stored = store.getNotes(rawIndex);
-		if (stored !== null && !isClean(stored)) return { costUsd: 0, mark: "blocked" };
+		if (stored !== null && !isClean(stored))
+			return { costUsd: 0, costIsEstimate: false, mark: "blocked" };
 		const request = requestFor(config.cheap, {
 			purpose: "prepass",
 			prefix,
@@ -96,7 +97,7 @@ export function contentCheck(
 		const now = store.getNotes(chapter.index);
 		if (now !== null && !isClean(now)) {
 			const mark = refusesForMinors(request, result) ? "refused" : "blocked";
-			return { costUsd: result.costUsd, mark };
+			return { costUsd: result.costUsd, costIsEstimate: result.costIsEstimate, mark };
 		}
 		if (result.kind === "refusal") {
 			// Never asked again (that would pay again and fail again): the chapter stays blocked.
@@ -110,7 +111,7 @@ export function contentCheck(
 				generation,
 				promptHash: hashOf(chapter),
 			});
-			return { costUsd: result.costUsd, mark: "refused" };
+			return { costUsd: result.costUsd, costIsEstimate: result.costIsEstimate, mark: "refused" };
 		}
 		const notes = parseJsonReply(result, isNotesReply);
 		store.saveNotes({
@@ -126,7 +127,7 @@ export function contentCheck(
 			generation,
 			promptHash: hashOf(chapter),
 		});
-		return { costUsd: result.costUsd, mark: "done" };
+		return { costUsd: result.costUsd, costIsEstimate: result.costIsEstimate, mark: "done" };
 	};
 
 	return {

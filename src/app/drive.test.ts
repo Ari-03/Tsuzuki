@@ -56,7 +56,11 @@ function scriptedStep(workspace: Workspace, script: Script) {
 			async worker(job, signal) {
 				script.before?.(job);
 				const result = await call(`chapter ${job.index}`, signal);
-				return { costUsd: result.costUsd, mark: script.mark?.(job) ?? "done" };
+				return {
+					costUsd: result.costUsd,
+					costIsEstimate: false,
+					mark: script.mark?.(job) ?? "done",
+				};
 			},
 			...(finish && {
 				finish: (signal: AbortSignal) => finish(signal, (s) => call("finish", s)),
