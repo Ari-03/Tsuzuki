@@ -1,0 +1,246 @@
+[
+  {
+    "id": "store",
+    "title": "SQLite store, workspace folder and config",
+    "wave": 1,
+    "owns": [
+      "src/store/**"
+    ],
+    "reads": [
+      "docs/ARCHITECTURE.md",
+      "src/core/types.ts",
+      "src/core/store.ts",
+      "src/core/pricing.ts",
+      "src/core/fs.ts"
+    ],
+    "spec": "Read docs/BRIEF.md and docs/ARCHITECTURE.md first. Contract files (src/core/types.ts, pricing.ts, store.ts, run.ts, fs.ts, src/engines/engine.ts, src/engines/fake.ts) are read-only: if one is wrong or missing something, stop and report it instead of editing or working around it. TypeScript under bun, no `any`, no non-null assertions, inferred types where possible, a short comment above each exported definition. Tests use bun:test, live next to the code as *.test.ts, and must pass with no API keys and no network. Delete the .gitkeep in folders you own. Finish with `bun run check` green. Implement the `Store` and `Workspace` interfaces from src/core/store.ts with bun:sqlite. Exports from src/store/index.ts: `openStore(path: string): Store` (accepts ':memory:'; creates the schema from ARCHITECTURE section 3 on first open, sets WAL mode and `meta.schema_version = 1`, throws on a newer version); `workspacePaths(dir: string): WorkspacePaths`; `initWorkspace(dir: string, book: Book): Workspace` (creates the folder tree, writes tsuzuki.json = `{ book, ...DEFAULT_CONFIG }` in full, refuses if tsuzuki.json already exists); `openWorkspace(dir: string): Workspace` (throws a clear error if tsuzuki.json is missing); `parseConfig(value: unknown): NovelConfig` (validates every field by hand without a schema library, checks each ModelChoice.model with `isModelId` and that the model's provider matches the engine: claude-api and claude-plan need an anthropic model, openai-api an openai model; error messages name the bad field). Layout: tsuzuki.json, tsuzuki.db, learned/{glossary.json, style-guide.md, examples.json, voices.json, stats.json}, out/chapters/, out/<slugified title>.epub, eval/. Every write to the database is one transaction. `saveTranslation` inserts the row, clears the previous is_current row for the same (rawIndex, purpose) and appends the ledger rows atomically; status-specific fields of `Translation` go in detail_json and round-trip exactly. `replaceChapters` computes char_count. `listChapters`/`listNotes` take an optional inclusive range. `spendByPurpose` groups by purpose, engine, model. `loadLearned` returns null when glossary.json is absent and otherwise fills missing optional files with empty defaults (styleGuide '', examples [], voices [], lengthRatio from stats.json or 3). `saveLearned` writes only the keys present, through `writeFileAtomic`, with JSON pretty-printed (2 spaces) so the owner can edit it. All file writes go through `writeFileAtomic`.",
+    "acceptance": [
+      "src/store/index.ts exports openStore, workspacePaths, initWorkspace, openWorkspace, parseConfig with the signatures above",
+      "Tests cover: chapter round trip for zh, ko and ja text (including `base[reading]`); alignment round trip with a null side; notes round trip; a Translation of each status (done, flagged with findings, refused, blocked) round-trips deep-equal through saveTranslation/currentTranslation",
+      "Test: saving a second translation for the same chapter makes it current and keeps the first row; `translate` and `eval` rows for the same chapter do not affect each other",
+      "Test: saveTranslation is atomic (a ledger entry that violates a constraint leaves no translation row behind)",
+      "Test: totalSpendUsd and spendByPurpose match the ledger entries added, and hasEstimate is set when any entry is an estimate",
+      "Test: initWorkspace then openWorkspace in a temp dir yields DEFAULT_CONFIG values; reopening after close sees saved data; initWorkspace on an existing workspace throws",
+      "Test: parseConfig rejects an unknown model, an engine/model provider mismatch and a negative budget, each with a message naming the field",
+      "Test: saveLearned with only { glossary } leaves an existing style-guide.md untouched; loadLearned returns null before learn",
+      "bun run check passes"
+    ]
+  },
+  {
+    "id": "ingest",
+    "title": "EPUB/folder import and markdown/EPUB output",
+    "wave": 1,
+    "owns": [
+      "src/ingest/**",
+      "tests/fixtures/ingest/**"
+    ],
+    "reads": [
+      "docs/ARCHITECTURE.md",
+      "src/core/types.ts",
+      "src/core/fs.ts",
+      "spikes/epub.test.ts",
+      "tests/fixtures/epub2-ko.epub",
+      "node_modules/@storyteller-platform/epub/README.md"
+    ],
+    "spec": "Read docs/BRIEF.md and docs/ARCHITECTURE.md first. Contract files (src/core/types.ts, pricing.ts, store.ts, run.ts, fs.ts, src/engines/engine.ts, src/engines/fake.ts) are read-only: if one is wrong or missing something, stop and report it instead of editing or working around it. TypeScript under bun, no `any`, no non-null assertions, inferred types where possible, a short comment above each exported definition. Tests use bun:test, live next to the code as *.test.ts, and must pass with no API keys and no network. Delete the .gitkeep in folders you own. Finish with `bun run check` green. Build import and output as functions that take and return plain data; this package does not touch the store. Exports from src/ingest/index.ts: `htmlToText(html: string): { title: string | null; text: string }` using linkedom: block elements (p, div, h1-h6, li, blockquote, br-separated runs) become paragraphs joined by one blank line, whitespace is collapsed, script/style/nav are dropped, `<ruby>base<rt>reading</rt></ruby>` becomes `base[reading]` and `<rp>` is dropped, images are dropped, title is the first h1-h3 else <title>; `importPath(path: string, side: Side, options?: { minChars?: number }): Promise<ImportResult>` which dispatches on a `.epub` extension versus a directory. EPUB import follows ARCHITECTURE section 12: try `Epub.from`, on the EPUB 2 error use `Epub.upgrade(path, { outputPath })` into a temp dir, read spine items in order, skip the nav document and items under minChars (default 200) into `skipped` with a reason, always `discardAndClose()`, never write to the input file, clean up the temp dir. Folder import reads .txt, .md, .html and .htm (other files go to `skipped`), sorted by the first integer in the file name and then by name; .txt/.md paragraphs are split on blank lines (a file with no blank lines splits on single newlines); a leading markdown heading or first short line becomes the title, else the file name without extension. Every Chapter gets a 1-based `index` in final order and a sha256 of its text. Output: `type OutputChapter = { index: number; title: string; markdown: string }`; `chapterFileName(index: number, total: number): string` (zero-padded to max(4, digits of total), `.md`); `writeChapterFile(chaptersDir: string, chapter: OutputChapter, total: number): Promise<string>` (atomic, returns the path); `markdownToXhtml(markdown: string): string` for the small subset translations use (# headings, paragraphs, *italic*, **bold**, --- as hr), with XML escaping; `buildEpub(path: string, book: { title: string; author: string | null }, chapters: OutputChapter[]): Promise<void>` which creates an EPUB 3 (language en, random UUID identifier) at a temp path with one XHTML item per chapter in order plus a navigation document listing every chapter title, then renames it over `path`. Create small fixtures under tests/fixtures/ingest/: a folder of 3 Chinese .txt chapters with numeric names that sort wrongly as strings (e.g. 2, 10, 1), a Japanese .html chapter with ruby, and build EPUB fixtures in test setup where a binary is not needed.",
+    "acceptance": [
+      "src/ingest/index.ts exports htmlToText, importPath, chapterFileName, writeChapterFile, markdownToXhtml, buildEpub and the OutputChapter type",
+      "Test: htmlToText turns Japanese ruby into `base[reading]`, drops rp/script/style, and yields one paragraph per block element",
+      "Test: folder import of the zh fixture returns chapters in numeric order (1, 2, 10) with 1-based indexes, titles and stable sha256; an unsupported file lands in `skipped`",
+      "Test: importing tests/fixtures/epub2-ko.epub returns 2 Korean chapters in spine order and leaves the fixture byte-identical",
+      "Test: an EPUB 3 built in the test with a short cover page and a nav document imports only the real chapters and lists the others in `skipped`",
+      "Test: buildEpub output reopens with Epub.from, has the chapters in order, and its XHTML contains the escaped text (a chapter containing `<`, `&` and quotes survives)",
+      "Test: buildEpub over an existing file replaces it; writeChapterFile pads names (0007.md with total 180, 00007.md with total 12000)",
+      "No test writes outside a temp directory",
+      "bun run check passes"
+    ]
+  },
+  {
+    "id": "text",
+    "title": "Glossary matching, QC checks, chapter alignment, chrF",
+    "wave": 1,
+    "owns": [
+      "src/text/**"
+    ],
+    "reads": [
+      "docs/ARCHITECTURE.md",
+      "src/core/types.ts"
+    ],
+    "spec": "Read docs/BRIEF.md and docs/ARCHITECTURE.md first. Contract files (src/core/types.ts, pricing.ts, store.ts, run.ts, fs.ts, src/engines/engine.ts, src/engines/fake.ts) are read-only: if one is wrong or missing something, stop and report it instead of editing or working around it. TypeScript under bun, no `any`, no non-null assertions, inferred types where possible, a short comment above each exported definition. Tests use bun:test, live next to the code as *.test.ts, and must pass with no API keys and no network. Delete the .gitkeep in folders you own. Finish with `bun run check` green. Pure functions only: no I/O, no engine, no store. Exports from src/text/index.ts: `paragraphs(text: string): string[]` (split on blank lines, trimmed, no empties); `stripRuby(text: string): string` (`強敵[とも]` -> `強敵`; only strips brackets that directly follow CJK characters and contain kana); `containsCjk(text: string): boolean` and `cjkSamples(text: string, max: number): string[]` over Han, Hiragana, Katakana and Hangul; `stripKoreanParticle(word: string): string` using the particle list in ARCHITECTURE section 10 (longest particle first, never strips a word down to under 2 syllables); `normalizeTerm(source: string, lang: SourceLang): string` (trim, NFC, stripRuby for ja, stripKoreanParticle for ko); `matchGlossary(text: string, glossary: Glossary): GlossaryMatch[]` implementing the per-language rules in section 10 exactly (longest form first with span consumption for all languages; zh minimum length 2 unless allowShort; ko word-start plus particle-or-boundary rule; ja matching on ruby-stripped text and the katakana-run rule), counts summed over an entry's source and aliases, result sorted by descending count then source; `looksLikeRefusal(output: string, expectedChars: number): string | null` returning the matched excerpt per the `refusal-text` rule; `runQc(input: { source: string; output: string; matched: GlossaryMatch[]; lengthRatio: number; truncated: boolean; qc: NovelConfig['qc'] }): QcFinding[]` implementing every row of the QC table in section 10 (glossary check is case-insensitive on word boundaries and accepts `rendering` or any `acceptedRenderings`; the markdown title line `# ...` is excluded from paragraph counting on the output side; source length is measured on ruby-stripped text); `chrF(candidate: string, reference: string): number` (character n-grams 1..6, beta 2, whitespace removed, 0..1); `alignChapters(raw: ChapterInfo[], human: ChapterInfo[]): AlignmentGroup[]` implementing the dynamic program in section 4 (steps 1:1, 1:2, 2:1, 1:3, 3:1, skip raw, skip human; cost from deviation of the group's length ratio from the median ratio of the whole book, a fixed penalty for non-1:1 steps and a larger one for skips, a bonus when chapter numbers parsed from both titles agree; confidence in 0..1 from the chosen step's cost and its margin over the best alternative; when the human side is shorter, trailing raw chapters are simply not in any group). Keep each language's matcher in its own file.",
+    "acceptance": [
+      "src/text/index.ts exports every function named in the spec with those signatures",
+      "Test (ko): 철수가, 철수는, 철수의 and 철수에게 each match the entry 철수; 철수레 and 김철수 do not; stripKoreanParticle('영희는') is '영희'",
+      "Test (zh): with entries 王明 and 王明月, the text '王明月看着王明' counts each once; a single-character entry does not match unless allowShort is true; an alias match counts toward its entry",
+      "Test (ja): the entry 強敵 matches in '強敵[とも]よ'; the katakana entry アル does not match inside アルバート but matches in 'アルは'; stripRuby leaves '[注]' after non-CJK text alone",
+      "Test: runQc returns no findings for a clean synthetic chapter in each of zh, ko, ja, and returns exactly the expected finding for each of: empty output, truncated, leftover CJK (with samples), missing locked rendering (flag), missing provisional rendering (warn), an acceptedRenderings hit (no finding), paragraph ratio out of bounds, length ratio out of bounds, plain-text refusal",
+      "Test: chrF is 1 for identical strings, 0 for disjoint strings, and higher for a near-paraphrase than for an unrelated sentence",
+      "Test: alignChapters recovers a synthetic book where raw 5 is split into two human chapters, raw 9 and 10 are merged into one, and one human translator-note chapter has no raw counterpart; the split/merge/skip groups are found and 1:1 groups have higher confidence than the others",
+      "Test: alignChapters with fewer human than raw chapters leaves the trailing raw chapters ungrouped",
+      "bun run check passes"
+    ]
+  },
+  {
+    "id": "engines",
+    "title": "Claude and OpenAI engine adapters, factory, opt-in smoke test",
+    "wave": 1,
+    "owns": [
+      "src/engines/claude-api.ts",
+      "src/engines/claude-api.test.ts",
+      "src/engines/openai-api.ts",
+      "src/engines/openai-api.test.ts",
+      "src/engines/factory.ts",
+      "src/engines/factory.test.ts",
+      "src/engines/call.ts",
+      "src/engines/call.test.ts",
+      "tests/smoke/**"
+    ],
+    "reads": [
+      "docs/ARCHITECTURE.md",
+      "docs/BRIEF.md",
+      "src/engines/engine.ts",
+      "src/engines/fake.ts",
+      "src/core/types.ts",
+      "src/core/pricing.ts",
+      "node_modules/@anthropic-ai/sdk/resources/messages/messages.d.ts",
+      "node_modules/@anthropic-ai/sdk/core/error.d.ts",
+      "node_modules/@anthropic-ai/sdk/resources/shared.d.ts",
+      "node_modules/openai/resources/responses/responses.d.ts",
+      "node_modules/openai/core/error.d.ts"
+    ],
+    "spec": "Read docs/BRIEF.md and docs/ARCHITECTURE.md first. Contract files (src/core/types.ts, pricing.ts, store.ts, run.ts, fs.ts, src/engines/engine.ts, src/engines/fake.ts) are read-only: if one is wrong or missing something, stop and report it instead of editing or working around it. TypeScript under bun, no `any`, no non-null assertions, inferred types where possible, a short comment above each exported definition. Tests use bun:test, live next to the code as *.test.ts, and must pass with no API keys and no network. Delete the .gitkeep in folders you own. Finish with `bun run check` green. Implement the two adapters exactly as ARCHITECTURE section 6 describes, using only the official `@anthropic-ai/sdk` and `openai` packages. Check every field name against the installed typings before using it; where the typings disagree with the architecture doc, follow the typings and report the difference. Do not write to src/engines/engine.ts or fake.ts. Exports: `createClaudeApiEngine(client: Anthropic): Engine` and `createOpenAiApiEngine(client: OpenAI): Engine` (the client is injected so tests can pass one built with a stub `fetch`); pure helpers `usageFromAnthropic(usage, requestedTtl)`, `usageFromOpenAi(usage, requestedTtl)` returning `Usage` per the mapping table, and `toEngineError(engine: EngineId, error: unknown): EngineError` covering both SDKs' error classes per the two error tables (use the SDKs' typed error classes and their `status`, `type`, `errorCode`/`code` fields; fall back to message matching only for the two 400 cases the tables name; read `retry-after` into retryAfterMs); `createEngine(id: EngineId, env?: Record<string, string | undefined>): EngineAvailability` in factory.ts (claude-api: construct the zero-argument client with maxRetries 4 and report ready, or unavailable with the SDK's message if construction throws; openai-api: unavailable unless OPENAI_API_KEY is set; claude-plan: always unavailable with reason 'not implemented in v1'); in call.ts `requestFor(choice: ModelChoice, parts: { purpose: Purpose; prefix: string; body: string; json: JsonSchema | null; maxOutputTokens: number; cacheTtl: 'short' | 'long' }): EngineRequest`, `ledgerEntry(result: EngineResult, context: { runId: number; purpose: Purpose; rawIndex: number | null }): LedgerEntry`, and `parseJsonReply<T>(result: EngineResult, isValid: (value: unknown) => value is T): T` which throws an EngineError of kind `invalid-request` when the result is not `ok`, is not JSON or fails the guard. Adapter rules: reject a model whose `providerOf` does not match the engine, and thinking `off` on claude-opus-5-5, as `invalid-request` before any network call; Claude uses `messages.stream(...).finalMessage()` with `system` as one cached text block, `thinking` per the table, `output_config.effort`, `output_config.format` for JSON, no tools, no tool_choice, no assistant prefill, no sampling parameters; OpenAI uses the Responses API with `store: false`, the prefix in a leading developer message carrying the explicit cache breakpoint, `reasoning.effort` (thinking off -> 'none'), `text.format` json_schema strict for JSON, and never top-level `instructions`; both pass the AbortSignal through and map an abort to kind `aborted`; cost comes only from `costUsd`. Unit tests drive the real SDK clients through a stub `fetch` returning canned HTTP responses (JSON or SSE as the SDK expects) so request bodies and response mapping are both asserted without network. Smoke test in tests/smoke/engines.smoke.test.ts: skipped unless `TSUZUKI_SMOKE=1`; the Claude case also needs working Anthropic credentials (key or `ant` profile) and the OpenAI case needs OPENAI_API_KEY, each skipped independently with `test.skipIf`; each translates a two-sentence Chinese snippet with the cheap model (claude-haiku-5-5 effort low thinking off; gpt-6-luna effort low), asserts kind ok, non-empty English text with no CJK, usage.output > 0, 0 < costUsd < 0.01, and that a JSON-schema request returns parseable JSON matching the schema.",
+    "acceptance": [
+      "Exports exist with the signatures in the spec; `bun test` passes with no keys set and the smoke tests report as skipped",
+      "Test (Claude request): the body sent has the prefix as a system text block with cache_control ephemeral and the ttl for short/long, the body as the only user message, output_config.effort set, output_config.format present only when json is set, and no tools, tool_choice, temperature or assistant message",
+      "Test (Claude thinking): adaptive for all three models; off sends between_tools on claude-sonnet-5-5 and disabled on claude-haiku-5-5; off on claude-opus-5-5 rejects with invalid-request without calling fetch",
+      "Test (Claude usage): a canned usage with input_tokens, cache_read_input_tokens and both ephemeral cache_creation fields maps to the Usage table and costUsd equals the hand-computed value; stop_reason refusal maps to kind refusal with the category; max_tokens maps to truncated",
+      "Test (OpenAI request): prefix is in a leading developer message with the explicit cache breakpoint, no `instructions` field, reasoning.effort set, store false",
+      "Test (OpenAI usage): input_tokens 10000 with cached_tokens 8000 and cache_write_tokens 500 maps to inputUncached 1500, cacheRead 8000 and a 500 cache write; a refusal part and an incomplete/content_filter response both map to kind refusal; incomplete/max_output_tokens maps to truncated",
+      "Test (errors): each row of both error tables in ARCHITECTURE section 6 has a case, including Anthropic 400 'Your credit balance is too low', 429 enforced_spend_limit_reached, OpenAI 429 insufficient_quota, 429 credit_balance_exhausted and a *_spend_limit_exceeded code; pausesRun is true for exactly credit-exhausted, spend-limit and auth",
+      "Test: aborting the signal during a call rejects with kind aborted for both adapters",
+      "Test (factory): openai-api is unavailable without OPENAI_API_KEY and ready with it; claude-plan is unavailable",
+      "Test (call.ts): ledgerEntry copies usage, cost and outcome for ok, refusal and truncated results; parseJsonReply throws invalid-request on bad JSON and on a failed guard",
+      "tests/smoke/engines.smoke.test.ts exists, is gated by TSUZUKI_SMOKE=1 plus per-provider credentials, and its header comment says how to run it",
+      "bun run check passes"
+    ]
+  },
+  {
+    "id": "knowledge",
+    "title": "Align, learn and prepass stages",
+    "wave": 2,
+    "owns": [
+      "src/knowledge/**"
+    ],
+    "reads": [
+      "docs/ARCHITECTURE.md",
+      "src/core/types.ts",
+      "src/core/store.ts",
+      "src/core/run.ts",
+      "src/engines/engine.ts",
+      "src/engines/fake.ts",
+      "src/engines/call.ts",
+      "src/store/index.ts",
+      "src/text/index.ts"
+    ],
+    "spec": "Read docs/BRIEF.md and docs/ARCHITECTURE.md first. Contract files (src/core/types.ts, pricing.ts, store.ts, run.ts, fs.ts, src/engines/engine.ts, src/engines/fake.ts) are read-only: if one is wrong or missing something, stop and report it instead of editing or working around it. TypeScript under bun, no `any`, no non-null assertions, inferred types where possible, a short comment above each exported definition. Tests use bun:test, live next to the code as *.test.ts, and must pass with no API keys and no network. Delete the .gitkeep in folders you own. Finish with `bun run check` green. Build the three stages that turn imported chapters into what translation needs (ARCHITECTURE section 4). Tests use `openStore(':memory:')` or a temp workspace, `createFakeEngine` behind an `EngineProvider`, and tiny synthetic zh/ko/ja books. Exports from src/knowledge/index.ts: (1) `align(workspace: Workspace, options: { verify: { engines: EngineProvider; runId: number; signal: AbortSignal } | null; overrides: { raw: ChapterRange; human: ChapterRange }[] }): Promise<{ groups: AlignmentGroup[]; weak: AlignmentGroup[]; firstUntranslatedRaw: number }>`: runs `alignChapters`, applies overrides as method `manual` (an override replaces every group it overlaps), and with `verify` asks the cheap model (structured output `{ same: boolean }`) about groups under confidence 0.6 (max 30) and the last group with a human side, sending the first and last 600 characters of each side; a yes sets method `verified` and confidence to at least 0.9, a no leaves the group and keeps it in `weak`; saves with `store.saveAlignment` and records ledger entries with purpose `align`. (2) `holdoutStart(groups: AlignmentGroup[], holdout: number): number | null` (first raw index of the last `holdout` groups that have both sides; null when holdout is 0 or there are too few groups). (3) `mergeTerms(observations: { term: Term; rawIndex: number }[], existing: Glossary, origin: 'human' | 'prepass'): Glossary`, pure: group by `normalizeTerm`, winning rendering by vote, for origin human lock when seen in >= 2 chapters and the winner has >= 80% of votes else provisional with alternatives in `note`, origin prepass always provisional; never changes an entry that is locked or manual; fills chapterCount, firstSeen, aliases (union), acceptedRenderings ([]); output entries sorted by source. (4) `learnStep(workspace: Workspace, engines: EngineProvider, runId: number, options: { holdout: number }): Step<Job>`: writes `meta.holdout_raw_from`, one job per aligned group wholly before the holdout that has both sides, the worker sends raw and human text to `config.cheap` with a JSON schema for `Term[]` and stores the result in meta `learn:terms:<rawFrom>` (jobs whose key exists are omitted, so rerunning resumes); `finish` merges terms into the glossary, makes the single style-guide-and-examples call and the single voices call on `config.translate` as specified in section 4 (examples verified as verbatim substrings with the stated fallback), computes lengthRatio, and writes everything with `workspace.saveLearned`. (5) `prepassStep(workspace: Workspace, engines: EngineProvider, runId: number, range: ChapterRange | null): Step<Job>`: default range from `holdout_raw_from - context.summaries` (min 1) to the last raw chapter; one job per raw chapter without notes; the worker sends the glossary as the cached prefix (`primeFirst` true) and the chapter as body to `config.cheap`, structured output `{ summary, terms, contentFlags }`, saves with `store.saveNotes` and adds a ledger entry with purpose `prepass`; `finish` merges new terms with `mergeTerms(..., 'prepass')` and saves the glossary. Every worker returns `{ costUsd, mark: 'done' }`, uses `requestFor`/`ledgerEntry`/`parseJsonReply` from src/engines/call.ts, honors the AbortSignal and lets EngineErrors propagate. An unavailable engine for a configured ModelChoice is a thrown Error with the factory's reason, raised when the step is built. Prompts are short, plain instructions in English; export the JSON schemas and hand-written type guards used with `parseJsonReply`. Job `estimateUsd` uses the estimate rule in section 8 with the cheap model's price.",
+    "acceptance": [
+      "src/knowledge/index.ts exports align, holdoutStart, mergeTerms, learnStep, prepassStep with the signatures above",
+      "Test: align on a synthetic book with a split and a merge saves the expected groups, reports firstUntranslatedRaw correctly, and with a fake engine answering { same: true } marks weak groups verified and records ledger entries with purpose align; an override replaces the overlapping auto groups",
+      "Test: mergeTerms locks a term seen in 3 chapters with one rendering, leaves a 50/50 split provisional with both renderings mentioned in note, merges 철수가 and 철수 into one Korean entry, never alters an existing manual or locked entry, and is deterministic (same input, same output order)",
+      "Test: learnStep on zh, ko and ja mini-books (fake engine returning scripted Term JSON) produces a glossary.json, a non-empty style guide, examples that are verbatim substrings of their chapters, voices and a lengthRatio, and never sends a holdout chapter's text to the engine (assert on fake.calls)",
+      "Test: learnStep built a second time after a partial run omits the groups already stored in meta",
+      "Test: an example that is not a verbatim substring is replaced by the fallback passage",
+      "Test: prepassStep saves ChapterNotes for each chapter in range, skips chapters that already have notes, puts the glossary in the request prefix, and its finish adds new terms as provisional entries with origin prepass without touching locked ones",
+      "Test: a worker propagates an EngineError of kind credit-exhausted from the fake engine and saves nothing for that job",
+      "Test: building a step when the configured engine is unavailable throws an error that includes the reason",
+      "bun run check passes"
+    ]
+  },
+  {
+    "id": "translate",
+    "title": "Run controller, prompt builder, translate worker, refusal handling, eval",
+    "wave": 2,
+    "owns": [
+      "src/run/**",
+      "src/translate/**"
+    ],
+    "reads": [
+      "docs/ARCHITECTURE.md",
+      "docs/BRIEF.md",
+      "src/core/types.ts",
+      "src/core/store.ts",
+      "src/core/run.ts",
+      "src/core/pricing.ts",
+      "src/engines/engine.ts",
+      "src/engines/fake.ts",
+      "src/engines/call.ts",
+      "src/store/index.ts",
+      "src/text/index.ts",
+      "src/ingest/index.ts"
+    ],
+    "spec": "Read docs/BRIEF.md and docs/ARCHITECTURE.md first. Contract files (src/core/types.ts, pricing.ts, store.ts, run.ts, fs.ts, src/engines/engine.ts, src/engines/fake.ts) are read-only: if one is wrong or missing something, stop and report it instead of editing or working around it. TypeScript under bun, no `any`, no non-null assertions, inferred types where possible, a short comment above each exported definition. Tests use bun:test, live next to the code as *.test.ts, and must pass with no API keys and no network. Delete the .gitkeep in folders you own. Finish with `bun run check` green. Two modules. (A) src/run/controller.ts: `createRunController<J extends Job>(options: RunOptions<J>): RunController`, implementing ARCHITECTURE section 8 exactly: the state machine, pause = drain, stop = abort via one AbortController per in-flight job, resume from draining or paused, primeFirst, the budget guard formula, pausing errors (job back to the front, no attempt used), slow-down errors (front of queue, effective concurrency 1, cooldown of retryAfterMs or 30 s, +1 per success, failed after 5 requeues), other errors against maxAttempts, the 5-in-a-row failure pause, setBudget and setConcurrency taking effect immediately, a snapshot after every change to subscribers. `start()` resolves at `stopped` or `finished`; a run whose job list is empty finishes at once. Take an optional `now`/`sleep` pair in a second parameter so tests control time; no real waits over a few milliseconds in tests. The controller imports nothing from engines except the EngineError class and `pausesRun`, and nothing from store, translate or the CLI. (B) src/translate/: `buildPrefix(learned: Learned, config: NovelConfig): { prefix: string; prefixHash: string }` and `buildChapterPrompt(input: { prefix: string; prefixHash: string; learned: Learned; config: NovelConfig; chapter: Chapter; previous: Chapter | null; summaries: ChapterNotes[]; retryFindings: QcFinding[] }): ChapterPrompt`, both pure and following the layout in section 5 (prefix deterministic and byte-identical across chapters; core glossary = top `coreGlossarySize` entries by chapterCount, ties by source, listed sorted by source; body lists matched entries not in the core, the previous summaries, the last `tailChars` of the previous raw chapter, then the chapter); `translateStep(workspace: Workspace, engines: EngineProvider, runId: number, options: { purpose: 'translate' | 'eval'; range: ChapterRange | null; limit: number | null; retryFlagged: boolean; choice: ModelChoice }): Step<Job & { rawIndex: number }>` where jobs are the pending chapters per section 4 (translate: default range from the first raw chapter after the last aligned group with a human side to the end; eval: the raw chapters of the holdout groups from `meta.holdout_raw_from`), estimateUsd follows section 8, primeFirst is true, and the worker does, in order: blocked check (prepass notes say minorsInSexualContent -> save status blocked, zero cost, no engine call, mark blocked); build the prompt; call the primary engine; on result `refusal`, or `ok` whose text `looksLikeRefusal`, retry exactly once on `config.fallback` with the identical prefix and body if that engine is available, and if it also refuses or there is no fallback save status refused with refusedBy; otherwise run `runQc`, save status done or flagged with findings (a truncated result is saved flagged with the partial text), then write out/chapters with `writeChapterFile` for purpose translate only; every engine result of every attempt becomes a ledger entry passed to the same `saveTranslation` call; return costUsd summed over attempts and the mark. The worker never rewords, splits or re-frames a refused prompt and never calls a third engine. EngineErrors propagate to the controller with nothing saved. `step.finish` is not needed for translate. Also `writeEvalReport(workspace: Workspace, runId: number, options: { judge: { engines: EngineProvider; choice: ModelChoice; signal: AbortSignal } | null }): Promise<{ reportPath: string; rows: EvalRow[] }>` implementing section 11: per-chapter QC findings, locked-glossary adherence, length ratio vs the human text of the chapter's aligned group, chrF vs that text, measured cost per chapter and per 1,000 source characters, cache-hit share, projected cost of the remaining untranslated chapters, optional judge call per chapter (structured output: accuracy, fluency, styleMatch as integers 1-5 and mistranslations[]; ledger purpose eval-judge), written to eval/report-<runId>.md plus eval/<runId>/NNNN.md side-by-side files. Export `EvalRow`. Tests use the fake engine, an in-memory or temp workspace and synthetic zh/ko/ja chapters.",
+    "acceptance": [
+      "src/run/controller.ts exports createRunController; src/translate/index.ts exports buildPrefix, buildChapterPrompt, translateStep, writeEvalReport and EvalRow",
+      "Controller test: never more than `concurrency` jobs in flight; with primeFirst the second job starts only after the first has settled",
+      "Controller test: pause lets in-flight jobs finish and be counted, starts nothing new, reaches paused; resume continues to finished with every job done exactly once",
+      "Controller test: stop aborts in-flight jobs (their signals fire), reaches stopped, counts them as aborted and not as done or failed",
+      "Controller test: with a budget, the run pauses with reason budget before spend exceeds it (spentUsd <= budgetUsd at pause), spentBeforeUsd counts toward it, and setBudget higher plus resume finishes the run",
+      "Controller test: a worker throwing credit-exhausted, spend-limit or auth pauses the run with reason engine, the job is not counted as failed and runs again after resume",
+      "Controller test: rate-limited requeues the job, drops effective concurrency to 1, waits the retryAfterMs given (fake clock) and the job later succeeds; transient errors fail a job after maxAttempts; 5 consecutive failed jobs pause with reason failures",
+      "Controller test: subscribers receive snapshots whose counts always satisfy pending + inFlight + done + flagged + refused + blocked + failed + aborted = total",
+      "Prompt test: buildPrefix is byte-identical for two different chapters and across two calls; prefix contains the style guide, examples, voices and core glossary; the body contains the chapter text, the previous-chapter tail and summaries, and only matched non-core entries; Japanese `base[reading]` is preserved in the body",
+      "Worker test (zh, ko, ja): a clean fake translation is saved as done, the markdown file exists under out/chapters, ledger rows match the calls, and the returned cost equals the sum of the results' costUsd",
+      "Worker test: output containing leftover CJK or missing a locked rendering is saved as flagged with the finding and the text kept; a truncated result is saved flagged",
+      "Worker test: primary refusal then fallback ok saves done with engine = fallback, attempts 2 and two ledger rows; both refusing saves refused with both engines in refusedBy; the fallback receives the identical prefix and body; with fallback null there is exactly one call",
+      "Worker test: a plain-text refusal ('I can't help with that') from the primary is treated as a refusal",
+      "Worker test: a chapter whose notes have minorsInSexualContent true is saved blocked and neither engine receives any call for it",
+      "Step test: rerunning translateStep after a partial run lists only unfinished chapters; retryFlagged adds flagged chapters and puts their previous findings in the body; eval purpose lists exactly the holdout raw chapters and writes no files under out/chapters",
+      "Eval test: writeEvalReport writes the report and side-by-side files, rows include chrF and glossary adherence, projected cost is present, and with a fake judge the scores appear and ledger entries with purpose eval-judge are recorded",
+      "End-to-end test: createRunController driving translateStep over a 6-chapter synthetic book with the fake engine finishes with all chapters saved, and a second run has zero jobs",
+      "bun run check passes"
+    ]
+  },
+  {
+    "id": "cli",
+    "title": "CLI commands, live status line and key controls",
+    "wave": 3,
+    "owns": [
+      "src/cli/**",
+      "README.md",
+      "tests/e2e/**"
+    ],
+    "reads": [
+      "docs/ARCHITECTURE.md",
+      "docs/BRIEF.md",
+      "package.json",
+      "src/core/types.ts",
+      "src/core/store.ts",
+      "src/core/run.ts",
+      "src/core/pricing.ts",
+      "src/engines/engine.ts",
+      "src/engines/fake.ts",
+      "src/engines/factory.ts",
+      "src/store/index.ts",
+      "src/ingest/index.ts",
+      "src/text/index.ts",
+      "src/knowledge/index.ts",
+      "src/translate/index.ts",
+      "src/run/controller.ts"
+    ],
+    "spec": "Read docs/BRIEF.md and docs/ARCHITECTURE.md first. Contract files (src/core/types.ts, pricing.ts, store.ts, run.ts, fs.ts, src/engines/engine.ts, src/engines/fake.ts) are read-only: if one is wrong or missing something, stop and report it instead of editing or working around it. TypeScript under bun, no `any`, no non-null assertions, inferred types where possible, a short comment above each exported definition. Tests use bun:test, live next to the code as *.test.ts, and must pass with no API keys and no network. Delete the .gitkeep in folders you own. Finish with `bun run check` green. Wire everything into the `tsuzuki` command described in ARCHITECTURE sections 2 and 9. src/cli/main.ts is the entry (shebang `#!/usr/bin/env bun`, matches `bin` in package.json) and parses arguments with `node:util` parseArgs: no CLI framework. Export `main(argv: string[], deps?: { engines?: EngineProvider; stdout?: (text: string) => void; stderr?: (text: string) => void; stdin?: NodeJS.ReadStream; isTty?: boolean }): Promise<number>` returning the exit code, so tests run commands in-process with the fake engine. One file per command under src/cli/commands/: init, import, align, learn, prepass, translate, eval, export, status, with the flags in the section 2 table; unknown commands and flags print usage and return 2; errors print one plain sentence saying what to do next (e.g. 'No glossary yet. Run `tsuzuki learn` first.') and return 1. Preconditions: align needs both sides imported; learn needs an alignment; prepass and translate need learned/; translate warns (does not fail) when chapters in range have no prepass notes. `--engine/--model/--effort/--concurrency` override the config for the run after validation with parseConfig rules; `--budget` is saved to tsuzuki.json. `translate --dry-run` prints job count, estimated cost and the first chapter's full prompt and makes no engine call. src/cli/run-step.ts: `runStep(step, context)` records the run with store.startRun/endRun, creates the controller with spentBeforeUsd = store.totalSpendUsd(), attaches the status line and controls, calls `step.finish` only when the controller reaches finished, and for translate rebuilds the EPUB every 25 saved chapters and at pause, stop and finish (export logic lives in the export command and is reused). src/cli/status-line.ts: pure `renderStatus(view: { command: string; snapshot: RunSnapshot; engine: string; model: string; effort: string; cacheShare: number | null; hasEstimate: boolean }, width: number): string[]` producing the five lines in section 9 (progress bar, percent, state, spend of budget, per-chapter cost, projected total, counts, key hints; the last line replaced by a plain-language pause reason when paused; `~` before dollar amounts when hasEstimate), plus a small writer that redraws in place on a TTY at most every 250 ms and prints one plain line per 10 finished jobs and per state change without a TTY. src/cli/controls.ts: `attachControls(controller, input, options)` mapping keys p, r, s (second s to confirm when jobs are in flight), b (reads a dollar amount, Enter to apply, Esc to cancel), + and -, Ctrl-C once = pause and twice = stop; without a TTY, SIGINT once pauses and twice stops; always restores the terminal mode on exit. export: writes out/chapters/*.md and the EPUB from current translate rows with placeholders for refused and blocked chapters, `--with-human` prepends human chapters. status: chapter counts by state, spend by purpose/engine/model with a total, flagged/refused/blocked chapter numbers, last run outcome, and each engine's availability with the reason when unavailable; `--json` prints the same as JSON. Write README.md: what the tool is, setup (bun install; `ant auth login` or ANTHROPIC_API_KEY; OPENAI_API_KEY; neither provider is required to have both), the command sequence for a new novel, the key controls, how the budget works, how to edit learned/glossary.json, and how to run the opt-in smoke test.",
+    "acceptance": [
+      "`bun run tsuzuki --help` lists all nine commands; each command has --help; an unknown command returns exit code 2",
+      "src/cli/main.ts exports main with the signature in the spec",
+      "Status-line test: renderStatus output for running, draining, paused (each PauseReason kind) and finished snapshots contains the right progress, spend, projected total and counts, fits the given width, shows `~` when hasEstimate, and shows a plain-language reason when paused",
+      "Controls test (fake input stream and a controller stub): p calls pause, r resume, + and - setConcurrency, b followed by '60' and Enter calls setBudget(60), s with jobs in flight needs a second s, Ctrl-C once pauses and twice stops",
+      "End-to-end test in tests/e2e/ per source language (zh, ko, ja) in a temp dir with the fake engine: init -> import --raw --human (fixture folder) -> align -> learn -> prepass -> translate -> export -> status all return 0; out/chapters has one file per translated chapter; the EPUB opens and contains them in order; status --json shows spend > 0 and zero pending",
+      "Test: translate run twice makes zero engine calls the second time; translate with a budget below the estimated total ends paused with reason budget and exit code 0, and a rerun with a higher --budget finishes",
+      "Test: when the fake engine throws credit-exhausted mid-run, translate reports the pause reason in plain words, saved chapters remain, and nothing is marked failed",
+      "Test: translate --dry-run makes no engine calls and prints an estimated cost",
+      "Test: eval writes eval/report-<runId>.md and never writes to out/chapters",
+      "Test: commands run in the wrong order fail with exit code 1 and a message naming the command to run first",
+      "Test: status with no API keys set reports openai-api as unavailable and still returns 0",
+      "README.md exists and covers setup, the command sequence, controls, budget and the smoke test",
+      "bun run check passes"
+    ]
+  }
+]

@@ -1,0 +1,29 @@
+{
+	"name": "tsuzuki",
+	"version": "0.1.0",
+	"description": "Continue a fan translation of a CJK web novel with an LLM.",
+	"private": true,
+	"type": "module",
+	"bin": {
+		"tsuzuki": "src/cli/main.ts"
+	},
+	"scripts": {
+		"tsuzuki": "bun run src/cli/main.ts",
+		"test": "bun test",
+		"lint": "biome check .",
+		"format": "biome check --write .",
+		"typecheck": "tsc --noEmit",
+		"check": "bun run lint && bun run typecheck && bun run test"
+	},
+	"dependencies": {
+		"@anthropic-ai/sdk": "^1.17.0",
+		"@storyteller-platform/epub": "^1.1.0",
+		"linkedom": "^0.18.15",
+		"openai": "^7.69.0"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.10",
+		"@types/bun": "^1.4.5",
+		"typescript": "^7.0.2"
+	}
+}

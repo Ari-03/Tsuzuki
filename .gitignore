@@ -2,5 +2,9 @@ node_modules/
 .env*
 *.sqlite
 *.db
+*.db-wal
+*.db-shm
 novels/
 out/
+*.log
+.DS_Store
