@@ -6,20 +6,32 @@ Tsuzuki (続き, "continuation") picks up an English translation of a Chinese, K
 
 ## Setup
 
+Tsuzuki needs [Bun](https://bun.sh). In the Tsuzuki folder, run:
+
 ```sh
 bun install
+bun link      # once; gives you the `tsuzuki` command used below
 ```
 
-Set up at least one provider. Neither is required, and you do not need both:
+Without `bun link`, run `bun run tsuzuki <command> -C <novel folder>` from the Tsuzuki folder instead. Every command takes `-C <novel folder>` (default: the current folder) and `--help`.
+
+Set up at least one provider. Neither is required, and you do not need both. A key is set in the terminal before running a command, e.g. `export ANTHROPIC_API_KEY=...`:
 
 - **Claude (`claude-api`)**: run `ant auth login`, or set `ANTHROPIC_API_KEY` from the Console organization linked to your Claude plan.
 - **OpenAI (`openai-api`)**: set `OPENAI_API_KEY` from the API organization linked to your ChatGPT plan.
 
-The defaults translate with Claude and retry a refused chapter once on OpenAI. If OpenAI is not set up, refusals are simply not retried. To run on OpenAI only, change the `engine` and `model` fields in `tsuzuki.json`. `tsuzuki status` shows which engines are usable.
+The defaults translate with Claude and retry a refused chapter once on OpenAI. If OpenAI is not set up, refusals are simply not retried. `tsuzuki status` shows which engines are usable.
 
-To try every command with no keys, set `TSUZUKI_ENGINE=fake`: a fake engine answers every call with made-up text at $0, so use a throwaway novel folder. Its first engine call marks the folder as fake, and real-engine commands refuse to run in it afterwards (its content checks are fake), so start a new folder with `tsuzuki init` once you have keys.
+To run on OpenAI only, change both the `translate` and the `cheap` block in the novel's `tsuzuki.json` after `tsuzuki init` (`fallback` can stay as it is):
 
-Run the CLI as `bun run tsuzuki <command>`, or as `tsuzuki <command>` after `bun link`. Every command takes `-C <novel folder>` (default: the current folder) and `--help`.
+```json
+"translate": { "engine": "openai-api", "model": "gpt-6.2-sol", "effort": "medium", "thinking": "adaptive" },
+"cheap": { "engine": "openai-api", "model": "gpt-6-luna", "effort": "low", "thinking": "off" },
+```
+
+The Claude models are `claude-sonnet-5-5` (default), `claude-opus-5-5` and `claude-haiku-5-5` (default for `cheap`).
+
+To try every command with no keys, set `TSUZUKI_ENGINE=fake`: a fake engine answers every call with made-up text at $0, so use a throwaway novel folder. Its first engine call marks the folder as fake, and real-engine commands refuse to run in it afterwards (its content checks are fake), so start a new folder with `tsuzuki init` once you have keys. In a fake run every chapter comes back QC-flagged and the eval scores are the lowest possible; that is the made-up text, not a fault.
 
 ## A new novel, start to finish
 
@@ -49,7 +61,11 @@ translate paused: raw chapter 212 was flagged for sexual content involving minor
 
 Run `tsuzuki learn`, then `tsuzuki prepass`, then the command again. `learn` keeps the holdout you last gave it with `--holdout` (it is saved in `tsuzuki.json`), so the split does not change. Both replay saved replies, so the rebuild costs little or nothing. `tsuzuki status` says whether the learned data is current. Glossary entries you added or edited by hand survive the rebuild only when their `"origin"` is `"manual"`.
 
-To resume after a pause, a stop or a crash, run the same command again. Finished chapters are saved the moment they finish and are skipped next time. `translate --retry-flagged` retranslates only the chapters QC flagged.
+To resume after a pause, a stop or a crash, run the same command again. Finished chapters are saved the moment they finish and are skipped next time. `translate --retry-flagged` retranslates only the chapters QC flagged. A chapter the providers refused stays refused and is not sent again.
+
+`translate` rebuilds the EPUB with the machine-translated chapters only. Run `tsuzuki export --with-human` afterwards (also after a resumed run) for one book that starts with the fan translation.
+
+An EPUB item with under 200 characters of text (a cover or title page, usually) is skipped on import; `import --min-chars <n>` changes that.
 
 ## Status line and keys
 
