@@ -143,8 +143,11 @@ export async function makeFixtures(
 	};
 }
 
-/** Runs `tsuzuki` in-process without a TTY and returns the exit code and output. */
-export async function tsuzuki(args: string[], engines?: EngineProvider) {
+/**
+ * Runs `tsuzuki` in-process and returns the exit code and output. Without a
+ * TTY by default; with `isTty` the controls read keys from process.stdin.
+ */
+export async function tsuzuki(args: string[], engines?: EngineProvider, isTty = false) {
 	let stdout = "";
 	let stderr = "";
 	const code = await main(args, {
@@ -155,15 +158,23 @@ export async function tsuzuki(args: string[], engines?: EngineProvider) {
 		stderr: (text) => {
 			stderr += text;
 		},
-		isTty: false,
+		isTty,
 	});
 	return { code, stdout, stderr };
 }
 
-/** init, import, align, learn and prepass for `lang`, each expected to succeed. */
-export async function prepareNovel(lang: SourceLang, engines: EngineProvider) {
+/**
+ * init, import, align, learn and prepass for `lang`, each expected to succeed.
+ * `edit` may change the fixture folders before they are imported.
+ */
+export async function prepareNovel(
+	lang: SourceLang,
+	engines: EngineProvider,
+	edit?: (root: string) => void,
+) {
 	const fixtures = await makeFixtures(lang);
 	const { root, novel } = fixtures;
+	edit?.(root);
 	const steps = [
 		["init", novel, "--lang", lang, "--title", `Test ${lang}`],
 		["import", "-C", novel, "--raw", join(root, "raw"), "--human", join(root, "human")],

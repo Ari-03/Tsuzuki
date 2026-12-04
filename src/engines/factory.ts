@@ -5,16 +5,9 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
-import type { EngineId, Purpose } from "../core/types.ts";
+import type { EngineId } from "../core/types.ts";
 import { createClaudeApiEngine } from "./claude-api.ts";
-import {
-	type Engine,
-	type EngineAvailability,
-	EngineError,
-	type EngineErrorKind,
-	type EngineRequest,
-	type JsonSchema,
-} from "./engine.ts";
+import type { Engine, EngineAvailability, EngineRequest, JsonSchema } from "./engine.ts";
 import { createFakeEngine, type FakeReply } from "./fake.ts";
 import { createOpenAiApiEngine } from "./openai-api.ts";
 
@@ -26,8 +19,8 @@ type Env = Record<string, string | undefined>;
  * still resolved lazily by the SDK, so a broken one shows up as an `auth`
  * error on the first call. `openai-api` needs OPENAI_API_KEY.
  * SDK retries are off: both SDKs retry every 429, which would hide a quota
- * error behind several requests. `withRetries` retries only slow-down and
- * transient kinds, and leaves translate and eval calls to their worker.
+ * error behind several requests. The bare adapters are returned; retries live
+ * in `clearanceGate` (gate.ts), which retries only slow-down and transient kinds.
  *
  * `TSUZUKI_ENGINE=fake` serves the made-up engine from `fakeEngine` for every
  * id instead, so the CLI can be tried with no keys. `warn` prints its notice.
@@ -51,7 +44,7 @@ export function createEngine(
 			try {
 				// Without a key the SDK falls back to the profile.
 				const client = new Anthropic({ ...(apiKey && { apiKey }), maxRetries: 0 });
-				return { kind: "ready", engine: withRetries(createClaudeApiEngine(client)) };
+				return { kind: "ready", engine: createClaudeApiEngine(client) };
 			} catch (error) {
 				const reason = error instanceof Error ? error.message : String(error);
 				return { kind: "unavailable", id, reason };
@@ -61,7 +54,7 @@ export function createEngine(
 			const apiKey = env.OPENAI_API_KEY;
 			if (!apiKey) return { kind: "unavailable", id, reason: "OPENAI_API_KEY is not set" };
 			const client = new OpenAI({ apiKey, maxRetries: 0 });
-			return { kind: "ready", engine: withRetries(createOpenAiApiEngine(client)) };
+			return { kind: "ready", engine: createOpenAiApiEngine(client) };
 		}
 		case "claude-plan":
 			return { kind: "unavailable", id, reason: "not implemented in v1" };
@@ -155,74 +148,4 @@ function sampleOf(schema: JsonSchema): unknown {
 		default:
 			return null;
 	}
-}
-
-const RETRIED_KINDS = new Set<EngineErrorKind>(["rate-limited", "overloaded", "transient"]);
-const MAX_RETRIES = 4;
-/**
- * Chapter calls, which `withRetries` passes through untouched: the translate
- * worker retries them itself with `retrying`, rebuilding every attempt from
- * what is sendable right then, so a retry never resends context blocked
- * during the backoff.
- */
-const REBUILT_PURPOSES = new Set<Purpose>(["translate", "eval"]);
-
-/**
- * Retries failed calls of every purpose except translate and eval (see
- * REBUILT_PURPOSES) with `retrying`. Every other kind of error, including
- * credit, spend-limit and auth errors, surfaces on the first response.
- */
-export function withRetries(engine: Engine, baseDelayMs = 500): Engine {
-	return {
-		id: engine.id,
-		complete: (request, signal) =>
-			REBUILT_PURPOSES.has(request.purpose)
-				? engine.complete(request, signal)
-				: retrying(() => engine.complete(request, signal), signal, engine.id, baseDelayMs),
-	};
-}
-
-/**
- * Runs `attempt`, and again after `rate-limited`, `overloaded` and `transient`
- * EngineErrors, up to 4 retries, waiting the provider's `retryAfterMs` when it
- * is at most 60 s, else an exponential backoff from `baseDelayMs` (capped at
- * 8 s). Any other error surfaces at once. `engine` names the engine in the
- * `aborted` error of a cancelled wait.
- */
-export async function retrying<T>(
-	attempt: () => Promise<T>,
-	signal: AbortSignal,
-	engine: EngineId,
-	baseDelayMs = 500,
-): Promise<T> {
-	for (let retry = 0; ; retry++) {
-		try {
-			return await attempt();
-		} catch (error) {
-			if (!(error instanceof EngineError) || !RETRIED_KINDS.has(error.kind)) throw error;
-			if (retry >= MAX_RETRIES) throw error;
-			const hinted = error.detail.retryAfterMs;
-			const delay =
-				hinted !== undefined && hinted <= 60_000
-					? hinted
-					: Math.min(8000, baseDelayMs * 2 ** retry);
-			await sleep(delay, signal, engine);
-		}
-	}
-}
-
-// Waits `ms`, rejecting with an `aborted` EngineError if `signal` fires first.
-function sleep(ms: number, signal: AbortSignal, engine: EngineId): Promise<void> {
-	return new Promise((resolve, reject) => {
-		const aborted = () => {
-			clearTimeout(timer);
-			reject(new EngineError("aborted", "aborted", { engine }));
-		};
-		const timer = setTimeout(() => {
-			signal.removeEventListener("abort", aborted);
-			resolve();
-		}, ms);
-		if (signal.aborted) aborted();
-		else signal.addEventListener("abort", aborted, { once: true });
-	});
 }

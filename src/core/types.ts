@@ -55,14 +55,6 @@ export type ImportResult = {
 export type ChapterRange = { from: number; to: number };
 
 /**
- * The raw chapters something sent to a provider was derived from, directly or
- * through other derived data (a glossary entry, notes, a prompt). It may be
- * sent only while every chapter in it is sendable (`isCleared`, section 10).
- * Empty: derived from no chapter.
- */
-export type Basis = ChapterRange[];
-
-/**
  * A run of raw chapters that covers the same story as a run of human chapters.
  * 1:1 is the common case; splits and merges are n:m. A side is null when the
  * other side has no counterpart (translator notes, a skipped chapter).
@@ -105,13 +97,6 @@ export type Term = {
 export type GlossaryEntry = Term & {
 	status: "locked" | "provisional";
 	origin: "human" | "prepass" | "manual";
-	/**
-	 * The raw chapters the entry was built from: the aligned groups of its human
-	 * observations, the prepass chapters of its prepass ones (with their notes'
-	 * basis), and those of the entry it grew from. Ignored for `manual` entries,
-	 * which the owner wrote; any other entry without one is never sent.
-	 */
-	basis: Basis;
 	/** Renderings QC also accepts, e.g. a short form or a possessive. */
 	acceptedRenderings: string[];
 	/** Japanese reading, when known. */
@@ -134,37 +119,33 @@ export type Glossary = {
 /** A glossary entry found in a chapter, with how often. */
 export type GlossaryMatch = { entry: GlossaryEntry; count: number };
 
-/**
- * A short source passage with the human translator's version. `raw` is every raw
- * chapter of the aligned group the passage was taken from; an example is sendable
- * only when all of them are. Saved examples without `raw` predate it and are dropped.
- */
+/** A short source passage with the human translator's version. */
 export type ExamplePassage = {
 	rawIndex: number;
-	raw: ChapterRange;
 	source: string;
 	translation: string;
 };
 
-/**
- * How one character speaks, in a few lines. `basis` is that of the whole
- * voices call (every character entry it was given and every group its lines
- * were sampled from), since any sheet may draw on any of them.
- */
-export type VoiceSheet = { source: string; name: string; voice: string; basis: Basis };
+/** How one character speaks, in a few lines. */
+export type VoiceSheet = { source: string; name: string; voice: string };
 
 /** Everything `learn` produces. Files under `learned/` are the source of truth. */
 export type Learned = {
 	glossary: Glossary;
 	/** One page of markdown. */
 	styleGuide: string;
-	/** The aligned groups the style guide was written from. Null: not recorded, never sent. */
-	styleBasis: Basis | null;
 	examples: ExamplePassage[];
 	voices: VoiceSheet[];
 	/** Median English chars per source char in the training pairs. Calibrates QC. */
 	lengthRatio: number;
 };
+
+/**
+ * `learned/` as read back, with the clearance generation it was stamped at
+ * (ADR 0001). Null when it carries no stamp: never learned under schema 3, or
+ * a save that failed partway.
+ */
+export type SavedLearned = Learned & { generation: number | null };
 
 /**
  * Content flags from a chapter's content check (the prepass notes call).
@@ -179,10 +160,9 @@ export type ContentFlags = {
 
 /**
  * Prepass output for one raw chapter, written from the raw text and the
- * glossary in the content check's prefix. `basis` is the chapter itself plus
- * that glossary's basis: the summary and terms are sent only while it is
- * cleared, while the flags alone decide whether the chapter is clean. Null for
- * notes saved before it was recorded; their summary and terms are never sent.
+ * glossary in the content check's prefix. The flags alone decide whether the
+ * chapter is clean (`isClean`); the summary and terms are sent only while
+ * `generation` is current (ADR 0001).
  */
 export type ChapterNotes = {
 	rawIndex: number;
@@ -190,8 +170,18 @@ export type ChapterNotes = {
 	terms: Term[];
 	contentFlags: ContentFlags;
 	model: string;
-	basis: Basis | null;
+	/** The clearance generation the summary and terms were built at. Null on rows older than schema 3. */
+	generation: number | null;
+	/** sha256 of the model choice and full prompt that produced them. Null when not recorded. */
+	promptHash: string | null;
 };
+
+/** True when a chapter's content check ran, was answered, and found no sexual content with minors. */
+export function isClean(notes: ChapterNotes | null): boolean {
+	return (
+		notes !== null && !notes.contentFlags.minorsInSexualContent && !notes.contentFlags.checkRefused
+	);
+}
 
 /**
  * A chapter ready to send. `prefix` is identical for every chapter of a run
@@ -205,8 +195,6 @@ export type ChapterPrompt = {
 	body: string;
 	/** Entries found in this chapter. QC checks the locked ones. */
 	matched: GlossaryMatch[];
-	/** Everything the prefix and body were built from, saved with the translation. */
-	basis: Basis;
 };
 
 /**
@@ -265,6 +253,12 @@ type TranslationBase = {
 	costUsd: number;
 	costIsEstimate: boolean;
 	createdAt: string;
+	/**
+	 * The clearance generation the request was built at. The text and findings
+	 * are sent again (judge, retry note) only while it is current. Null on rows
+	 * older than schema 3.
+	 */
+	generation: number | null;
 };
 
 /**
@@ -279,11 +273,6 @@ export type Translation = TranslationBase &
 				text: string;
 				findings: QcFinding[];
 				prefixHash: string;
-				/**
-				 * The prompt's basis: the text and findings derive from it, so they are sent
-				 * again (judge, retry note) only while it is cleared. Null on rows saved before it.
-				 */
-				basis: Basis | null;
 		  }
 		| { status: "refused"; refusedBy: EngineId[]; detail: string }
 		| { status: "blocked"; reason: "minors-in-sexual-content" | "content-check-refused" }

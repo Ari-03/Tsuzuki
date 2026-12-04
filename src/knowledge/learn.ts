@@ -2,36 +2,30 @@
 // then glossary, style guide, examples, voices and length ratio in `finish`
 // (ARCHITECTURE section 4). The holdout never reaches the engine.
 
-import { createHash } from "node:crypto";
 import type { Job, Step } from "../core/run.ts";
 import type { Store, Workspace } from "../core/store.ts";
 import type {
 	AlignmentGroup,
-	Basis,
-	ChapterRange,
 	ExamplePassage,
 	Glossary,
 	GlossaryEntry,
 	NovelConfig,
-	Term,
 	VoiceSheet,
 } from "../core/types.ts";
-import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
-import type { Engine, EngineProvider, JsonSchema } from "../engines/engine.ts";
+import type { EngineProvider, JsonSchema } from "../engines/engine.ts";
 import { paragraphs } from "../text/index.ts";
-import { mergeTerms } from "./glossary.ts";
+import { cachedCall, cachedReply, currentLearned } from "./clearance.ts";
+import { mergeTerms, type TermObservation } from "./glossary.ts";
 import { contentCheck } from "./prepass.ts";
 import {
 	type ExampleReply,
 	isStyleReply,
-	isTerm,
 	isTermsReply,
 	isVoicesReply,
 	STYLE_SCHEMA,
 	TERMS_SCHEMA,
 	VOICES_SCHEMA,
 } from "./schemas.ts";
-import { basisOf, sendableGlossary } from "./sendable.ts";
 import {
 	DEFAULT_LENGTH_RATIO,
 	emptyGlossary,
@@ -39,7 +33,6 @@ import {
 	estimateUsd,
 	isPaired,
 	isSendable,
-	joinBasis,
 	LANGUAGE,
 	type Paired,
 	rangeLabel,
@@ -65,36 +58,31 @@ export function holdoutStart(groups: AlignmentGroup[], holdout: number): number 
 	return paired[paired.length - holdout]?.raw.from ?? null;
 }
 
-/** Meta key holding the terms learned from the group that starts at `rawFrom`. */
-export function termsKey(rawFrom: number): string {
-	return `learn:terms:${rawFrom}`;
-}
-
 /**
- * Builds the learn step. Jobs are the paired groups wholly before the
- * holdout whose terms are not stored yet or that have a raw chapter without
- * notes, so a rerun resumes. A job first runs the content check on its
- * unchecked raw chapters, then makes the terms call only when the group is
- * sendable (section 10); otherwise it marks the group `blocked`. `finish`
- * merges the stored terms of the sendable groups into the glossary as
- * `sendableGlossary` gives it, makes one style-guide call and one voices
- * call on the translate model, saves `learned/` with the basis of each part,
- * and then records `meta.holdout_raw_from` (with no holdout, the raw chapter
- * after the last pair), so the meta always names the split the saved glossary
- * was built for. When that split changed, human-origin entries are rebuilt
- * from the current training groups instead of merged into, keeping manual and
- * prepass entries. Only sendable groups give terms, style or voice samples,
- * checked again right before those uses, and `skipped` counts the groups
- * left out so far (blocked, or never checked because their check failed).
- * Throws when an engine is unavailable or there is nothing to learn from;
- * `finish` throws when no training group is sendable.
+ * Builds the learn step. Training is the paired groups wholly before the
+ * holdout. Right after it records the holdout start (with no holdout, the raw
+ * chapter after the last pair; a change raises the generation) it reads the
+ * clearance generation, which stamps every request and the saved bundle.
+ * Jobs are the training groups with a raw chapter without notes or whose
+ * terms prompt has no cached reply, so a rerun resumes. A job first runs the
+ * content check on its unchecked raw chapters, then asks for terms (through
+ * `cachedCall`) only when the group is sendable (section 10); otherwise it is
+ * marked `blocked`. `finish` reads the sendable training groups once and
+ * builds everything from them: their cached terms (none for a group whose
+ * job failed, which stays a job for the next learn) merged into the current
+ * bundle's glossary (or, when it is stale or missing, into its `manual`
+ * entries alone, and `rebuilt` gives why), one style-guide call and one voices
+ * call on the translate model, and the length ratio. `skipped` counts the
+ * training groups not sendable (blocked, or unchecked because their check
+ * failed). Throws when an engine is unavailable or there is nothing to learn
+ * from; `finish` throws when no training group is sendable.
  */
 export function learnStep(
 	workspace: Workspace,
 	engines: EngineProvider,
 	runId: number,
 	options: { holdout: number },
-): Step<Job> & { skipped: number } {
+): Step<Job> & { skipped: number; rebuilt: string | null } {
 	const { store, config } = workspace;
 	const cheap = engineFor(engines, config.cheap);
 	const translate = engineFor(engines, config.translate);
@@ -107,30 +95,40 @@ export function learnStep(
 		);
 	}
 	const training = start === null ? paired : paired.filter((g) => g.raw.to < start);
-	const holdoutFrom = String(start ?? Math.max(...paired.map((g) => g.raw.to)) + 1);
-	// Only sendable groups reach a model or the glossary; the length ratio, a number never
-	// sent, still uses all of `training`. Rechecked right before every call, since a
-	// concurrent translate or prepass may flag a chapter meanwhile; `blocked` collects every
-	// group left out.
-	const blocked = new Set<Paired>();
-	const sendableNow = () => {
-		const sendable = training.filter((g) => {
-			const ok = isSendable(store, g.raw);
-			if (!ok) blocked.add(g);
-			return ok;
-		});
-		if (sendable.length === 0) throw new Error("Every aligned pair to learn from is blocked");
-		return sendable;
-	};
-	const check = contentCheck(workspace, cheap, runId);
+	store.setHoldout(start ?? Math.max(...paired.map((g) => g.raw.to)) + 1);
+	const generation = store.clearance();
+	const check = contentCheck(workspace, cheap, runId, generation);
 	const unchecked = (g: Paired) =>
 		Array.from({ length: g.raw.to - g.raw.from + 1 }, (_, i) => g.raw.from + i).filter(
 			(index) => store.getNotes(index) === null,
 		);
-	const hasTerms = (g: Paired) => store.getMeta(termsKey(g.raw.from)) !== null;
 
 	const lang = config.book.sourceLang;
 	const prefix = termsInstructions(LANGUAGE[lang]);
+	const termsPrompt = (g: Paired) => ({
+		choice: config.cheap,
+		prefix,
+		body: [
+			`Source chapters ${rangeLabel(g.raw)}:`,
+			rangeText(store, "raw", g.raw),
+			`Human translation, chapters ${rangeLabel(g.human)}:`,
+			rangeText(store, "human", g.human),
+		].join("\n\n"),
+		isValid: isTermsReply,
+	});
+	const termsOf = (g: Paired, signal: AbortSignal) =>
+		cachedCall(
+			workspace,
+			{
+				...termsPrompt(g),
+				engine: cheap,
+				runId,
+				rawIndex: g.raw.from,
+				generation,
+				json: TERMS_SCHEMA,
+			},
+			signal,
+		);
 	const chars = {
 		raw: new Map(store.listChapters("raw").map((c) => [c.index, c.charCount])),
 		human: new Map(store.listChapters("human").map((c) => [c.index, c.charCount])),
@@ -144,10 +142,11 @@ export function learnStep(
 
 	const pending = new Map(
 		training
-			.filter((g) => !hasTerms(g) || unchecked(g).length > 0)
-			.map((g) => [`learn:${g.raw.from}`, g]),
+			.map((g) => ({ g, cached: cachedReply(store, termsPrompt(g)) !== null }))
+			.filter(({ g, cached }) => !cached || unchecked(g).length > 0)
+			.map(({ g, cached }) => [`learn:${g.raw.from}`, { g, cached }]),
 	);
-	const jobs: Job[] = [...pending].map(([id, g]) => {
+	const jobs: Job[] = [...pending].map(([id, { g, cached }]) => {
 		const checks = unchecked(g).reduce(
 			(sum, index) =>
 				sum +
@@ -158,7 +157,7 @@ export function learnStep(
 				}),
 			0,
 		);
-		const terms = hasTerms(g)
+		const terms = cached
 			? 0
 			: estimateUsd(config.cheap.model, {
 					prefixChars: prefix.length,
@@ -172,94 +171,59 @@ export function learnStep(
 			estimateUsd: checks + terms,
 		};
 	});
+	let rebuilt: string | null = null;
 
 	return {
 		jobs,
 		get skipped() {
-			return blocked.size;
+			return training.filter((g) => !isSendable(store, g.raw)).length;
+		},
+		get rebuilt() {
+			return rebuilt;
 		},
 		primeFirst: false,
 		worker: async (job, signal) => {
-			const group = pending.get(job.id);
+			const group = pending.get(job.id)?.g;
 			if (!group) throw new Error(`Unknown learn job ${job.id}`);
 			const checkUsd = await check.checkRange(group.raw, signal);
-			// Read after the checks: a chapter may be flagged, refused, or flagged meanwhile by a concurrent translate.
-			if (!isSendable(store, group.raw)) {
-				blocked.add(group);
-				return { costUsd: checkUsd, mark: "blocked" };
-			}
-			if (hasTerms(group)) return { costUsd: checkUsd, mark: "done" };
-			const result = await cheap.complete(
-				requestFor(config.cheap, {
-					purpose: "learn",
-					prefix,
-					body: [
-						`Source chapters ${rangeLabel(group.raw)}:`,
-						rangeText(store, "raw", group.raw),
-						`Human translation, chapters ${rangeLabel(group.human)}:`,
-						rangeText(store, "human", group.human),
-					].join("\n\n"),
-					json: TERMS_SCHEMA,
-					maxOutputTokens: config.maxOutputTokens,
-					cacheTtl: config.cacheTtl,
-				}),
-				signal,
-			);
-			store.addLedger([ledgerEntry(result, { runId, purpose: "learn", rawIndex: group.raw.from })]);
-			const { terms } = parseJsonReply(result, isTermsReply);
-			store.setMeta(termsKey(group.raw.from), JSON.stringify(terms));
-			return { costUsd: checkUsd + result.costUsd, mark: "done" };
+			if (!isSendable(store, group.raw)) return { costUsd: checkUsd, mark: "blocked" };
+			const { costUsd } = await termsOf(group, signal);
+			return { costUsd: checkUsd + costUsd, mark: "done" };
 		},
 		finish: async (signal) => {
-			// Terms only of groups sendable now: stored terms outlive a split change and a flag.
-			const observations = sendableNow().flatMap((g) =>
-				storedTerms(store, g.raw.from).map((term) => ({
+			const sendable = training.filter((g) => isSendable(store, g.raw));
+			if (sendable.length === 0) throw new Error("Every aligned pair to learn from is blocked");
+			// Cached replies only: a group whose terms job failed adds none, and the next learn asks again.
+			const observations: TermObservation[] = sendable.flatMap((g) =>
+				(cachedReply(store, termsPrompt(g))?.terms ?? []).map((term) => ({
 					term,
 					rawIndex: g.raw.from,
-					basis: [g.raw],
 				})),
 			);
-			// Merged into what may be sent now, so an entry or alias of a chapter flagged since
-			// neither takes in an observation nor is saved again. Human entries built for another
-			// split may carry chapters now held out: rebuild them.
-			const existing = sendableGlossary(
-				store,
-				workspace.loadLearned()?.glossary ?? emptyGlossary(lang),
+			const current = currentLearned(workspace, generation);
+			const saved = current ? null : workspace.loadLearned();
+			if (saved) rebuilt = store.clearanceReason() ?? "it was out of date";
+			const base = current?.glossary ?? {
+				...emptyGlossary(lang),
+				entries: saved?.glossary.entries.filter((e) => e.origin === "manual") ?? [],
+			};
+			const glossary = mergeTerms(observations, base, "human");
+			const call: Call = async (prefix, body, json, isValid) => {
+				const request = { choice: config.translate, engine: translate, runId, rawIndex: null };
+				const parts = { ...request, generation, prefix, body, json, isValid };
+				return (await cachedCall(workspace, parts, signal)).reply;
+			};
+			const style = await learnStyle(store, config, sendable, call);
+			const voices = await learnVoices(store, config, sendable, glossary, call);
+			workspace.saveLearned(
+				{ glossary, ...style, voices, lengthRatio: measureLengthRatio(sendable, sumChars) },
+				generation,
 			);
-			const splitChanged = store.getMeta("holdout_raw_from") !== holdoutFrom;
-			const glossary = mergeTerms(
-				observations,
-				splitChanged
-					? { ...existing, entries: existing.entries.filter((e) => e.origin !== "human") }
-					: existing,
-				"human",
-			);
-			const call = callFor(translate, store, config, runId, signal);
-			const style = await learnStyle(store, config, sendableNow(), call);
-			// Read again right before the voices call: a chapter may have been flagged meanwhile.
-			const characters = sendableGlossary(store, glossary);
-			const voices = await learnVoices(store, config, sendableNow(), characters, call);
-			workspace.saveLearned({
-				glossary,
-				...style,
-				voices,
-				lengthRatio: measureLengthRatio(training, sumChars),
-			});
-			store.setMeta("holdout_raw_from", holdoutFrom);
 		},
 	};
 }
 
-function storedTerms(store: Store, rawFrom: number): Term[] {
-	const stored = store.getMeta(termsKey(rawFrom));
-	if (stored === null) return [];
-	const terms: unknown = JSON.parse(stored);
-	if (!Array.isArray(terms) || !terms.every(isTerm)) {
-		throw new Error(`Meta ${termsKey(rawFrom)} does not hold a list of terms`);
-	}
-	return terms;
-}
-
+// One structured call on the translate choice, answered from the reply cache when it can be.
 type Call = <T>(
 	prefix: string,
 	body: string,
@@ -267,47 +231,7 @@ type Call = <T>(
 	isValid: (value: unknown) => value is T,
 ) => Promise<T>;
 
-// One structured call on the translate choice, booked in the ledger under purpose `learn`.
-// The parsed reply is kept in meta under a hash of the full model choice (engine, model,
-// effort, thinking) and prompt, so a resume skips it and a changed choice asks again.
-function callFor(
-	engine: Engine,
-	store: Store,
-	config: NovelConfig,
-	runId: number,
-	signal: AbortSignal,
-): Call {
-	return async (prefix, body, json, isValid) => {
-		const { engine: id, model, effort, thinking } = config.translate;
-		const hash = createHash("sha256").update(
-			`${id}\n${model}\n${effort}\n${thinking}\n${prefix}\n${body}`,
-		);
-		const key = `learn:reply:${hash.digest("hex")}`;
-		const saved = store.getMeta(key);
-		if (saved !== null) {
-			const value: unknown = JSON.parse(saved);
-			if (isValid(value)) return value;
-		}
-		const result = await engine.complete(
-			requestFor(config.translate, {
-				purpose: "learn",
-				prefix,
-				body,
-				json,
-				maxOutputTokens: config.maxOutputTokens,
-				cacheTtl: config.cacheTtl,
-			}),
-			signal,
-		);
-		store.addLedger([ledgerEntry(result, { runId, purpose: "learn", rawIndex: null })]);
-		const reply = parseJsonReply(result, isValid);
-		store.setMeta(key, JSON.stringify(reply));
-		return reply;
-	};
-}
-
-// `range` is every raw chapter of the sample's group, so an example from it records them all.
-type Sample = { rawIndex: number; range: ChapterRange; raw: string; human: string };
+type Sample = { rawIndex: number; raw: string; human: string };
 
 /** Up to `count` items spread evenly over `items`, first and last included. */
 function spread<T>(items: T[], count: number): T[] {
@@ -323,12 +247,11 @@ async function learnStyle(
 	config: NovelConfig,
 	training: Paired[],
 	call: Call,
-): Promise<{ styleGuide: string; styleBasis: Basis; examples: ExamplePassage[] }> {
+): Promise<{ styleGuide: string; examples: ExamplePassage[] }> {
 	const oneToOne = training.filter((g) => g.raw.from === g.raw.to && g.human.from === g.human.to);
 	const samples: Sample[] = spread(oneToOne.length > 0 ? oneToOne : training, STYLE_SAMPLES).map(
 		(g) => ({
 			rawIndex: g.raw.from,
-			range: g.raw,
 			raw: rangeText(store, "raw", g.raw),
 			human: rangeText(store, "human", g.human),
 		}),
@@ -342,14 +265,13 @@ async function learnStyle(
 	const reply = await call(instructions, body, STYLE_SCHEMA, isStyleReply);
 	return {
 		styleGuide: reply.styleGuide.trim(),
-		styleBasis: joinBasis(...samples.map((s) => [s.range])),
 		examples: checkExamples(reply.examples, samples),
 	};
 }
 
 /**
  * Keeps the proposed examples that are verbatim substrings of their sample
- * group (source and translation), up to 3, each with its group's raw range. Each failed one is replaced by
+ * group (source and translation), up to 3. Each failed one is replaced by
  * the opening paragraphs of a 1:1 pair, preferring its own chapter, and the
  * list is topped up to 2 the same way.
  */
@@ -363,7 +285,6 @@ function checkExamples(proposed: ExampleReply[], samples: Sample[]): ExamplePass
 		usedFallbacks.add(sample.rawIndex);
 		return {
 			rawIndex: sample.rawIndex,
-			raw: sample.range,
 			source: opening(sample.raw),
 			translation: opening(sample.human),
 		};
@@ -381,7 +302,7 @@ function checkExamples(proposed: ExampleReply[], samples: Sample[]): ExamplePass
 			sample.raw.includes(source) &&
 			sample.human.includes(translation);
 		const passage = verbatim
-			? { rawIndex: example.rawIndex, raw: sample.range, source, translation }
+			? { rawIndex: example.rawIndex, source, translation }
 			: fallback(example.rawIndex);
 		if (passage) examples.push(passage);
 	}
@@ -402,6 +323,8 @@ function opening(text: string): string {
 	return text.slice(0, end).trim();
 }
 
+// One voices call for the most seen characters among the human and manual entries, so the
+// prompt (and its cached reply) changes only with what learn or the owner wrote.
 async function learnVoices(
 	store: Store,
 	config: NovelConfig,
@@ -410,25 +333,20 @@ async function learnVoices(
 	call: Call,
 ): Promise<VoiceSheet[]> {
 	const characters = glossary.entries
-		.filter((e) => e.type === "character")
+		.filter((e) => e.type === "character" && e.origin !== "prepass")
 		.sort((a, b) => b.chapterCount - a.chapterCount || (a.source < b.source ? -1 : 1))
 		.slice(0, VOICE_CHARACTERS);
 	if (characters.length === 0) return [];
 	const lines = sampleLines(store, training, characters);
 	const body = characters
 		.map((c) => {
-			const sampled = (lines.get(c.source) ?? []).map(({ line }) => `- ${line}`).join("\n");
+			const sampled = (lines.get(c.source) ?? []).map((line) => `- ${line}`).join("\n");
 			return `## ${c.source} → ${c.rendering} (${c.gender})\n\n${sampled || "(no lines found)"}`;
 		})
 		.join("\n\n");
 	const instructions = voicesInstructions(LANGUAGE[config.book.sourceLang]);
 	const reply = await call(instructions, body, VOICES_SCHEMA, isVoicesReply);
 	const bySource = new Map(characters.map((c) => [c.source, c]));
-	// Every sheet may draw on every character and line of the call, so each records them all.
-	const basis = joinBasis(
-		...characters.map(basisOf),
-		...[...lines.values()].flat().map(({ raw }) => [raw]),
-	);
 	const voices = new Map<string, VoiceSheet>();
 	for (const voice of reply.voices) {
 		const character = bySource.get(voice.source);
@@ -437,29 +355,27 @@ async function learnVoices(
 			source: voice.source,
 			name: voice.name.trim() || character.rendering,
 			voice: voice.voice.trim(),
-			basis,
 		});
 	}
 	return [...voices.values()];
 }
 
 // Paragraphs of the human training chapters that mention each character, dialogue first,
-// spread over the book, each with the raw range of its group.
+// spread over the book.
 function sampleLines(
 	store: Store,
 	training: Paired[],
 	characters: GlossaryEntry[],
-): Map<string, { line: string; raw: ChapterRange }[]> {
-	type Line = { line: string; raw: ChapterRange };
+): Map<string, string[]> {
 	const found = new Map(
-		characters.map((c) => [c.source, { dialogue: [] as Line[], other: [] as Line[] }]),
+		characters.map((c) => [c.source, { dialogue: [] as string[], other: [] as string[] }]),
 	);
 	for (const group of training) {
 		for (const paragraph of paragraphs(rangeText(store, "human", group.human))) {
 			for (const character of characters) {
 				if (!paragraph.includes(character.rendering)) continue;
 				const bucket = found.get(character.source);
-				const line = { line: [...paragraph].slice(0, VOICE_LINE_CHARS).join(""), raw: group.raw };
+				const line = [...paragraph].slice(0, VOICE_LINE_CHARS).join("");
 				(DIALOGUE.test(paragraph) ? bucket?.dialogue : bucket?.other)?.push(line);
 			}
 		}

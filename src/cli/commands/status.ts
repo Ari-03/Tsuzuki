@@ -31,6 +31,8 @@ export type StatusReport = {
 		translate: Record<TranslationStatus | "pending", number>;
 	};
 	spend: { totalUsd: number; hasEstimate: boolean; budgetUsd: number | null; rows: SpendRow[] };
+	/** Whether `learned/` is stamped at the current clearance generation, and if not, why. */
+	learned: { current: true } | { current: false; reason: string };
 	flagged: number[];
 	refused: number[];
 	blocked: number[];
@@ -61,6 +63,12 @@ export const statusCommand: Command = {
 			let pending = 0;
 			for (let i = start; i <= rawCount; i++) if (!saved.has(i)) pending += 1;
 			const rows = store.spendByPurpose();
+			const bundle = workspace.loadLearned();
+			const reason = bundle ? store.clearanceReason() : "nothing was learned yet";
+			const learned: StatusReport["learned"] =
+				bundle?.generation === store.clearance()
+					? { current: true }
+					: { current: false, reason: reason ?? "the clearance changed" };
 
 			const report: StatusReport = {
 				book: { title: config.book.title, sourceLang: config.book.sourceLang },
@@ -84,6 +92,7 @@ export const statusCommand: Command = {
 					budgetUsd: config.budgetUsd,
 					rows,
 				},
+				learned,
 				flagged: byStatus("flagged"),
 				refused: byStatus("refused"),
 				blocked: byStatus("blocked"),
@@ -120,6 +129,12 @@ export const statusCommand: Command = {
 				report.spend.budgetUsd === null
 					? "no budget"
 					: `budget ${formatUsd(report.spend.budgetUsd)}`;
+			print(
+				cli,
+				report.learned.current
+					? "Learned data: current"
+					: `Learned data: out of date (${report.learned.reason}). Run tsuzuki learn, then tsuzuki prepass.`,
+			);
 			print(cli, `Spend: ${tilde}${formatUsd(report.spend.totalUsd)} in total (${budget}).`);
 			for (const r of rows) {
 				print(

@@ -17,7 +17,6 @@ import type { EngineProvider } from "../engines/engine.ts";
 import type { FakeEngine } from "../engines/fake.ts";
 import { initWorkspace } from "../store/index.ts";
 import { paragraphs, stripRuby } from "../text/index.ts";
-import { HOLDOUT_META_KEY } from "./chapters.ts";
 import { CHAPTER_HEADING } from "./prompt.ts";
 
 /** Source paragraphs of chapter `i`, per language. Each names both glossary terms. */
@@ -83,7 +82,6 @@ function entry(lang: SourceLang, index: number): GlossaryEntry {
 		chapterCount: 10 - index,
 		firstSeen: 1,
 		note: null,
-		basis: [],
 	};
 }
 
@@ -116,11 +114,9 @@ export function learnedFor(lang: SourceLang): Learned {
 	return {
 		glossary: { version: 1, sourceLang: lang, entries: [0, 1, 2].map((i) => entry(lang, i)) },
 		styleGuide: "Keep honorifics out. Short sentences in action scenes.",
-		styleBasis: [],
 		examples: [
 			{
 				rawIndex: 1,
-				raw: { from: 1, to: 1 },
 				source: PARAGRAPHS[lang](1)[0] ?? "",
 				translation: "Example rendering.",
 			},
@@ -130,7 +126,6 @@ export function learnedFor(lang: SourceLang): Learned {
 				source: TERMS[lang][0][0],
 				name: TERMS[lang][0][1],
 				voice: "Terse and dry.",
-				basis: [],
 			},
 		],
 		lengthRatio: 3,
@@ -167,8 +162,9 @@ export function chapterInBody(body: string): { title: string; text: string } {
 
 /**
  * A temp workspace holding a synthetic book. `human` chapters are aligned 1:1
- * with raw 1..human unless `alignment` is given. Every raw chapter has clean
- * prepass notes except those in `withoutNotes`.
+ * with raw 1..human unless `alignment` is given. Every raw chapter has
+ * prepass notes, clean unless `blocked`, except those in `withoutNotes`. The
+ * notes and `learnedFor` are stamped current.
  */
 export function makeBook(
 	lang: SourceLang,
@@ -178,7 +174,11 @@ export function makeBook(
 		holdoutFrom?: number;
 		config?: (config: NovelConfig) => NovelConfig;
 		withoutNotes?: number[];
+		/** Chapters whose first notes are flagged for minors, or record a refused check. */
+		blocked?: Record<number, "minors" | "refused">;
 		alignment?: AlignmentGroup[];
+		/** Rewrites raw chapter texts before they are imported. */
+		rawText?: (index: number, text: string) => string;
 	},
 ): { ws: Workspace; cleanup: () => void } {
 	const dir = mkdtempSync(join(tmpdir(), `tsuzuki-translate-${lang}-`));
@@ -191,7 +191,10 @@ export function makeBook(
 	const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
 	ws.store.replaceChapters(
 		"raw",
-		range(options.raw).map((i) => rawChapter(lang, i)),
+		range(options.raw).map((i) => {
+			const chapter = rawChapter(lang, i);
+			return { ...chapter, text: options.rawText?.(i, chapter.text) ?? chapter.text };
+		}),
 	);
 	ws.store.replaceChapters(
 		"human",
@@ -214,15 +217,18 @@ export function makeBook(
 			rawIndex: i,
 			summary: `Summary of chapter ${i}.`,
 			terms: [],
-			contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
+			contentFlags: {
+				sexualContent: "none",
+				minorsInSexualContent: options.blocked?.[i] === "minors",
+				checkRefused: options.blocked?.[i] === "refused",
+			},
 			model: "claude-haiku-5-5",
-			basis: [{ from: i, to: i }],
+			generation: ws.store.clearance(),
+			promptHash: null,
 		});
 	}
-	ws.saveLearned(learnedFor(lang));
-	if (options.holdoutFrom !== undefined) {
-		ws.store.setMeta(HOLDOUT_META_KEY, String(options.holdoutFrom));
-	}
+	if (options.holdoutFrom !== undefined) ws.store.setHoldout(options.holdoutFrom);
+	ws.saveLearned(learnedFor(lang), ws.store.clearance());
 	return {
 		ws,
 		cleanup: () => {

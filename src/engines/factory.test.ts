@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type EngineId, ZERO_USAGE } from "../core/types.ts";
+import type { EngineId } from "../core/types.ts";
 import {
 	isNotesReply,
 	isStyleReply,
@@ -11,14 +11,8 @@ import {
 	STYLE_SCHEMA,
 	TERMS_SCHEMA,
 } from "../knowledge/index.ts";
-import { type Engine, EngineError, type JsonSchema } from "./engine.ts";
-import {
-	createEngine,
-	FAKE_ENGINE_WARNING,
-	FAKE_TEXT,
-	hasAntProfile,
-	withRetries,
-} from "./factory.ts";
+import { EngineError, type JsonSchema } from "./engine.ts";
+import { createEngine, FAKE_ENGINE_WARNING, FAKE_TEXT, hasAntProfile } from "./factory.ts";
 
 // A temp folder for one test, removed afterwards.
 function withTempDir(run: (dir: string) => void | Promise<void>) {
@@ -98,6 +92,7 @@ describe("TSUZUKI_ENGINE=fake", () => {
 			json,
 			maxOutputTokens: 100,
 			cacheTtl: "short",
+			generation: 1,
 		}) as const;
 
 	// The only in-process fake-mode test, because the warning is once per process.
@@ -173,8 +168,7 @@ describe("TSUZUKI_ENGINE=fake", () => {
 	);
 });
 
-describe("retries", () => {
-	// A purpose withRetries retries; translate and eval calls are retried by their worker.
+describe("bare adapters", () => {
 	const request = {
 		purpose: "learn",
 		model: "gpt-6.2-sol",
@@ -185,6 +179,7 @@ describe("retries", () => {
 		json: null,
 		maxOutputTokens: 100,
 		cacheTtl: "short",
+		generation: 1,
 	} as const;
 
 	test("a 429 insufficient_quota surfaces after one request", async () => {
@@ -212,46 +207,5 @@ describe("retries", () => {
 		} finally {
 			globalThis.fetch = original;
 		}
-	});
-
-	test("transient failures are retried, then the answer comes back", async () => {
-		let calls = 0;
-		const engine: Engine = {
-			id: "openai-api",
-			async complete() {
-				calls++;
-				if (calls < 3) throw new EngineError("overloaded", "busy", { engine: "openai-api" });
-				return {
-					kind: "ok",
-					text: "ok",
-					engine: "openai-api",
-					model: "gpt-6.2-sol",
-					usage: ZERO_USAGE,
-					costUsd: 0,
-					costIsEstimate: false,
-				};
-			},
-		};
-		const result = await withRetries(engine, 0).complete(request, new AbortController().signal);
-		expect(result.kind).toBe("ok");
-		expect(calls).toBe(3);
-	});
-
-	test("translate and eval calls pass through unretried, for their worker to rebuild", async () => {
-		let calls = 0;
-		const engine: Engine = {
-			id: "openai-api",
-			async complete() {
-				calls++;
-				throw new EngineError("rate-limited", "slow down", { engine: "openai-api" });
-			},
-		};
-		for (const purpose of ["translate", "eval"] as const) {
-			const error = await withRetries(engine, 0)
-				.complete({ ...request, purpose }, new AbortController().signal)
-				.catch((caught: unknown) => caught);
-			expect(error).toBeInstanceOf(EngineError);
-		}
-		expect(calls).toBe(2);
 	});
 });

@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Store } from "../core/store.ts";
 import {
+	type AlignmentGroup,
 	type Chapter,
+	type ChapterNotes,
+	type ContentFlags,
 	type LedgerEntry,
 	type Translation,
 	type Usage,
@@ -59,6 +62,7 @@ const base = {
 	costUsd: 0.04,
 	costIsEstimate: false,
 	createdAt: "2026-12-03T00:00:00.000Z",
+	generation: 1,
 } as const;
 
 function done(): Translation & { status: "done" } {
@@ -69,7 +73,6 @@ function done(): Translation & { status: "done" } {
 		text: "# One\n\nHello.",
 		findings: [],
 		prefixHash: "h1",
-		basis: [{ from: 1, to: 1 }],
 	};
 }
 
@@ -83,7 +86,6 @@ function translations(): Translation[] {
 			status: "flagged",
 			text: "# Two\n\n王明 left.",
 			prefixHash: "h1",
-			basis: null,
 			findings: [
 				{ severity: "flag", check: "leftover-cjk", samples: ["王明"] },
 				{ severity: "warn", check: "glossary-missing", source: "李", expected: "Li" },
@@ -156,8 +158,14 @@ test("reimport invalidates what was derived from changed or removed chapters onl
 	const group = { raw: { from: 1, to: 1 }, human: { from: 1, to: 1 }, confidence: 0.9 } as const;
 	store.saveAlignment([{ ...group, method: "auto" }]);
 	store.setMeta("learn:terms:1", "[]");
-	store.setMeta("holdout_raw_from", "3");
-	const notes = { summary: "s", terms: [], model: "claude-haiku-5-5", basis: [] };
+	store.setHoldout(3);
+	const notes = {
+		summary: "s",
+		terms: [],
+		model: "claude-haiku-5-5",
+		generation: 1,
+		promptHash: null,
+	};
 	const flags = {
 		sexualContent: "none",
 		minorsInSexualContent: false,
@@ -180,7 +188,8 @@ test("reimport invalidates what was derived from changed or removed chapters onl
 	expect(store.listTranslations("translate").map((t) => t.rawIndex)).toEqual([1]);
 	expect(store.listTranslations("eval").map((t) => t.rawIndex)).toEqual([1]);
 	expect(store.getAlignment()).toEqual([]);
-	expect(store.getMeta("learn:terms:1")).toBeNull();
+	// Meta is left alone: the raised generation makes what was derived stale instead.
+	expect(store.getMeta("learn:terms:1")).toBe("[]");
 	expect(store.getMeta("holdout_raw_from")).toBe("3");
 	expect(store.spendByPurpose()).toEqual([
 		expect.objectContaining({ purpose: "translate", calls: 3 }),
@@ -191,8 +200,7 @@ test("reimport invalidates what was derived from changed or removed chapters onl
 	store.replaceChapters("human", [hashed(1, "y", "human")]);
 	expect(store.getAlignment()).toEqual([]);
 	expect(store.listTranslations("translate")).toHaveLength(1);
-	// ...and drops the recorded split, so learn rebuilds the human glossary entries.
-	expect(store.getMeta("holdout_raw_from")).toBeNull();
+	expect(store.getMeta("holdout_raw_from")).toBe("3");
 });
 
 test("alignment round-trips in order, including a null side", () => {
@@ -223,10 +231,13 @@ test("notes round-trip and list by range", () => {
 			],
 			contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
 			model: "claude-haiku-5-5",
-			basis: [],
+			generation: rawIndex === 3 ? null : 1,
+			promptHash: rawIndex === 3 ? null : `hash ${rawIndex}`,
 		});
 	}
 	expect(store.getNotes(2)?.terms[0]?.rendering).toBe("Cheolsu");
+	expect(store.getNotes(2)).toMatchObject({ generation: 1, promptHash: "hash 2" });
+	expect(store.getNotes(3)).toMatchObject({ generation: null, promptHash: null });
 	expect(store.getNotes(9)).toBeNull();
 	expect(store.listNotes({ from: 2, to: 3 }).map((n) => n.rawIndex)).toEqual([2, 3]);
 	expect(store.listNotes()).toHaveLength(3);
@@ -308,11 +319,11 @@ test("runs and meta", () => {
 		[second, "eval", null],
 	]);
 	expect(runs[0]?.endedAt).toBeString();
-	expect(store.getMeta("schema_version")).toBe("2");
+	expect(store.getMeta("schema_version")).toBe("3");
 	expect(store.getMeta("missing")).toBeNull();
-	store.setMeta("holdout_raw_from", "301");
-	store.setMeta("holdout_raw_from", "302");
-	expect(store.getMeta("holdout_raw_from")).toBe("302");
+	store.setMeta("learn:reply:x", "301");
+	store.setMeta("learn:reply:x", "302");
+	expect(store.getMeta("learn:reply:x")).toBe("302");
 });
 
 test("a database file uses WAL, reopens with its data, and a newer schema is refused", () => {
@@ -328,15 +339,15 @@ test("a database file uses WAL, reopens with its data, and a newer schema is ref
 
 		const again = openStore(path);
 		expect(again.getMeta("k")).toBe("v");
-		again.setMeta("schema_version", "3");
+		again.setMeta("schema_version", "4");
 		again.close();
-		expect(() => openStore(path)).toThrow(/schema version 3/);
+		expect(() => openStore(path)).toThrow(/schema version 4/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-test("a schema 1 database is upgraded on open, and its notes read back with no basis", () => {
+test("a schema 1 database is upgraded on open, and its notes read back unstamped", () => {
 	const dir = mkdtempSync(join(tmpdir(), "tsuzuki-db-"));
 	try {
 		const path = join(dir, "tsuzuki.db");
@@ -355,17 +366,235 @@ test("a schema 1 database is upgraded on open, and its notes read back with no b
 		old.close();
 
 		const upgraded = openStore(path);
-		expect(upgraded.getMeta("schema_version")).toBe("2");
-		expect(upgraded.getNotes(1)).toMatchObject({ summary: "Old summary.", basis: null });
-		const basis = [{ from: 1, to: 2 }];
+		expect(upgraded.getMeta("schema_version")).toBe("3");
+		expect(upgraded.getNotes(1)).toMatchObject({
+			summary: "Old summary.",
+			generation: null,
+			promptHash: null,
+		});
 		const notes = upgraded.getNotes(1);
 		if (!notes) throw new Error("no notes");
-		upgraded.saveNotes({ ...notes, rawIndex: 2, basis });
-		expect(upgraded.getNotes(2)?.basis).toEqual(basis);
+		upgraded.saveNotes({ ...notes, rawIndex: 2, generation: 1, promptHash: "h" });
+		expect(upgraded.getNotes(2)).toMatchObject({ generation: 1, promptHash: "h" });
 		upgraded.close();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+describe("clearance generation", () => {
+	const flags = (overrides: Partial<ContentFlags> = {}): ContentFlags => ({
+		sexualContent: "none",
+		minorsInSexualContent: false,
+		checkRefused: false,
+		...overrides,
+	});
+	const notes = (rawIndex: number, contentFlags = flags()): ChapterNotes => ({
+		rawIndex,
+		summary: `Summary ${rawIndex}`,
+		terms: [],
+		contentFlags,
+		model: "claude-haiku-5-5",
+		generation: 1,
+		promptHash: null,
+	});
+	const group = (raw: number, human: number, method: AlignmentGroup["method"] = "auto") => ({
+		raw: { from: raw, to: raw },
+		human: { from: human, to: human },
+		confidence: 0.9,
+		method,
+	});
+	// Asserts that `write` raises the counter by exactly one and records `reason`.
+	const raises = (write: () => void, reason: string) => {
+		const before = store.clearance();
+		write();
+		expect(store.clearance()).toBe(before + 1);
+		expect(store.clearanceReason()).toBe(reason);
+	};
+	const keeps = (write: () => void) => {
+		const before = store.clearance();
+		write();
+		expect(store.clearance()).toBe(before);
+	};
+
+	test("a fresh store starts at generation 1 with no reason", () => {
+		expect(store.clearance()).toBe(1);
+		expect(store.clearanceReason()).toBeNull();
+	});
+
+	test("each of the four events raises the counter by one and records why", () => {
+		store.saveNotes(notes(5));
+		raises(
+			() => store.saveNotes(notes(5, flags({ minorsInSexualContent: true }))),
+			"raw chapter 5 was flagged for sexual content involving minors",
+		);
+		store.saveNotes(notes(6));
+		raises(
+			() => store.saveNotes(notes(6, flags({ checkRefused: true }))),
+			"the content check of raw chapter 6 was refused",
+		);
+
+		store.replaceChapters("raw", [chapter(1, "一")]);
+		raises(
+			() => store.replaceChapters("raw", [{ ...chapter(1, "二"), sha256: "changed" }]),
+			"raw chapters were reimported with changed text",
+		);
+		store.replaceChapters("human", [chapter(1, "One", "human")]);
+		raises(
+			() => store.replaceChapters("human", []),
+			"human chapters were reimported with changed text",
+		);
+
+		store.saveAlignment([group(1, 1)]);
+		raises(() => store.saveAlignment([group(1, 2)]), "the alignment changed");
+
+		store.setHoldout(9);
+		raises(() => store.setHoldout(8), "the holdout changed");
+		expect(store.getMeta("holdout_raw_from")).toBe("8");
+	});
+
+	test("writes that cannot make derived data wrong leave the counter alone", () => {
+		keeps(() => store.saveNotes(notes(1, flags({ minorsInSexualContent: true }))));
+		keeps(() => store.saveNotes(notes(2)));
+		keeps(() => store.saveNotes(notes(1, flags({ minorsInSexualContent: true }))));
+		keeps(() => store.saveNotes(notes(2)));
+		store.saveAlignment([group(1, 1)]);
+		keeps(() => store.saveAlignment([{ ...group(1, 1, "verified"), confidence: 0.95 }]));
+		keeps(() => store.replaceChapters("raw", [chapter(1, "一")]));
+		keeps(() =>
+			store.replaceChapters("raw", [chapter(1, "一"), { ...chapter(2, "二"), sha256: "cd" }]),
+		);
+		keeps(() => store.setHoldout(9));
+		keeps(() => store.setHoldout(9));
+	});
+
+	test("a reimport that changes only a raw chapter's title raises the counter and drops its notes", () => {
+		store.replaceChapters("raw", [chapter(1, "一")]);
+		store.saveNotes(notes(1));
+		raises(
+			() => store.replaceChapters("raw", [{ ...chapter(1, "一"), title: "New title" }]),
+			"raw chapters were reimported with changed text",
+		);
+		expect(store.getNotes(1)).toBeNull();
+	});
+
+	test("a blocked raw text gets its flags back when a later import brings it back", () => {
+		const text = (index: number, sha256: string) => ({ ...chapter(index, sha256), sha256 });
+		store.replaceChapters("raw", [text(1, "a"), text(2, "b")]);
+		store.saveNotes(notes(1));
+		store.saveNotes(notes(1, flags({ minorsInSexualContent: true })));
+		store.saveNotes(notes(2, flags({ checkRefused: true })));
+		store.replaceChapters("raw", [text(1, "a2")]);
+		expect(store.getNotes(1)).toBeNull();
+		expect(store.getNotes(2)).toBeNull();
+
+		store.replaceChapters("raw", [text(1, "a"), text(2, "x"), text(3, "b")]);
+		expect(store.getNotes(1)?.contentFlags.minorsInSexualContent).toBe(true);
+		expect(store.getNotes(2)).toBeNull();
+		expect(store.getNotes(3)?.contentFlags.checkRefused).toBe(true);
+		expect(() => store.saveNotes(notes(1))).toThrow(/blocked/);
+	});
+
+	test("clean notes never replace flagged or refused ones", () => {
+		const blocked = [
+			notes(1, flags({ minorsInSexualContent: true })),
+			notes(2, flags({ checkRefused: true })),
+		];
+		for (const saved of blocked) {
+			store.saveNotes(saved);
+			const before = store.getNotes(saved.rawIndex);
+			expect(() => store.saveNotes(notes(saved.rawIndex))).toThrow(/blocked/);
+			expect(store.getNotes(saved.rawIndex)).toEqual(before);
+		}
+		expect(store.clearance()).toBe(1);
+	});
+
+	test("setMeta refuses the keys only the store writes", () => {
+		for (const key of ["clearance_generation", "clearance_reason", "holdout_raw_from"]) {
+			expect(() => store.setMeta(key, "7")).toThrow(/only by the store/);
+		}
+		expect(store.clearance()).toBe(1);
+		expect(store.getMeta("holdout_raw_from")).toBeNull();
+	});
+
+	test("a schema 2 database opens as schema 3 with every stamp NULL and its flags intact", () => {
+		const dir = mkdtempSync(join(tmpdir(), "tsuzuki-db-"));
+		try {
+			const path = join(dir, "tsuzuki.db");
+			const old = new Database(path);
+			old.run("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+			old.run(`CREATE TABLE chapter_notes (
+			  raw_idx INTEGER PRIMARY KEY, summary TEXT NOT NULL,
+			  terms_json TEXT NOT NULL, flags_json TEXT NOT NULL,
+			  model TEXT NOT NULL, created_at TEXT NOT NULL, basis_json TEXT)`);
+			old.run(`CREATE TABLE runs (
+			  id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL,
+			  started_at TEXT NOT NULL, ended_at TEXT, outcome TEXT)`);
+			old.run(`CREATE TABLE translations (
+			  id INTEGER PRIMARY KEY AUTOINCREMENT,
+			  raw_idx INTEGER NOT NULL, purpose TEXT NOT NULL,
+			  is_current INTEGER NOT NULL, run_id INTEGER NOT NULL REFERENCES runs(id),
+			  status TEXT NOT NULL,
+			  engine TEXT NOT NULL, model TEXT NOT NULL, requested_json TEXT NOT NULL,
+			  attempts INTEGER NOT NULL,
+			  text TEXT,
+			  detail_json TEXT NOT NULL,
+			  usage_json TEXT NOT NULL, cost_usd REAL NOT NULL, cost_is_estimate INTEGER NOT NULL,
+			  created_at TEXT NOT NULL)`);
+			const meta = {
+				schema_version: "2",
+				"learn:terms:1": "[]",
+				"learn:reply:x": "{}",
+				learned_generation: "1",
+			};
+			for (const [key, value] of Object.entries(meta)) {
+				old.run("INSERT INTO meta VALUES (?, ?)", [key, value]);
+			}
+			const insertNotes = old.prepare(
+				"INSERT INTO chapter_notes VALUES (?, 'Old.', '[]', ?, 'claude-haiku-5-5', 'then', '[{\"from\":1,\"to\":1}]')",
+			);
+			insertNotes.run(1, JSON.stringify(flags()));
+			insertNotes.run(2, JSON.stringify(flags({ minorsInSexualContent: true })));
+			old.run("INSERT INTO runs (command, started_at) VALUES ('translate', 'then')");
+			old.run(
+				`INSERT INTO translations (raw_idx, purpose, is_current, run_id, status, engine, model,
+				   requested_json, attempts, text, detail_json, usage_json, cost_usd, cost_is_estimate, created_at)
+				 VALUES (1, 'translate', 1, 1, 'done', 'claude-api', 'claude-sonnet-5-5', ?, 1, '# One', ?, ?, 0.04, 0, 'then')`,
+				[
+					JSON.stringify(base.requested),
+					JSON.stringify({ findings: [], prefixHash: "h1", basis: [{ from: 1, to: 1 }] }),
+					JSON.stringify(usage),
+				],
+			);
+			old.close();
+
+			const upgraded = openStore(path);
+			expect(upgraded.getMeta("schema_version")).toBe("3");
+			expect(upgraded.clearance()).toBe(1);
+			expect(upgraded.clearanceReason()).toBe(
+				"this novel folder was last used by an older Tsuzuki",
+			);
+			expect(upgraded.getNotes(1)).toMatchObject({ generation: null, promptHash: null });
+			expect(upgraded.getNotes(2)?.contentFlags.minorsInSexualContent).toBe(true);
+			expect(upgraded.getNotes(2)).not.toHaveProperty("basis");
+			const row = upgraded.currentTranslation(1, "translate");
+			expect(row).toMatchObject({ status: "done", generation: null, prefixHash: "h1" });
+			expect(row).not.toHaveProperty("basis");
+			expect(upgraded.getMeta("learn:terms:1")).toBeNull();
+			expect(upgraded.getMeta("learn:reply:x")).toBe("{}");
+			expect(upgraded.getMeta("learned_generation")).toBeNull();
+			upgraded.close();
+
+			const columns = new Database(path)
+				.query<{ name: string }, []>("PRAGMA table_info(chapter_notes)")
+				.all()
+				.map((c) => c.name);
+			expect(columns).toContain("generation");
+			expect(columns).not.toContain("basis_json");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 /** Starts a process that holds `path`'s write lock for 500 ms; resolves once it has it.
@@ -400,7 +629,7 @@ describe("while another process writes", () => {
 		const path = join(dir, "tsuzuki.db");
 		const { exited } = await holdWriteLock(path);
 		const opened = openStore(path);
-		expect(opened.getMeta("schema_version")).toBe("2");
+		expect(opened.getMeta("schema_version")).toBe("3");
 		opened.close();
 		await exited;
 	});
@@ -411,7 +640,7 @@ describe("while another process writes", () => {
 		const { exited } = await holdWriteLock(path);
 		const started = Date.now();
 		const opened = openStore(path);
-		expect(opened.getMeta("schema_version")).toBe("2");
+		expect(opened.getMeta("schema_version")).toBe("3");
 		opened.close();
 		expect(Date.now() - started).toBeLessThan(400);
 		await exited;

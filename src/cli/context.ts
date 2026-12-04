@@ -5,6 +5,7 @@ import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
 import type { Workspace } from "../core/store.ts";
 import type { EngineId, ModelChoice, NovelConfig } from "../core/types.ts";
 import type { EngineProvider } from "../engines/engine.ts";
+import { clearanceGate } from "../engines/gate.ts";
 import { openWorkspace, parseConfig } from "../store/index.ts";
 
 /** Everything a command needs from the outside world. Tests build one with fakes. */
@@ -131,7 +132,8 @@ function guardFakeMarker(workspace: Workspace, env: NodeJS.ProcessEnv = process.
 /**
  * Under TSUZUKI_ENGINE=fake, wraps `engines` so the folder is marked right before
  * its first engine call; otherwise returns `engines` as is. Every command that
- * calls an engine passes its provider through here while it holds the novel's lock.
+ * calls an engine gets its provider from `workspaceEngines`, which passes it through
+ * here while the command holds the novel's lock.
  */
 export function markFakeUse(
 	workspace: Workspace,
@@ -157,6 +159,15 @@ export function markFakeUse(
 			},
 		};
 	};
+}
+
+/**
+ * The provider every step that sends gets: `cli.engines` behind the clearance
+ * gate (ADR 0001), marked under TSUZUKI_ENGINE=fake. Injected fakes pass the
+ * same gate. Nothing else may hand a provider to a step that sends.
+ */
+export function workspaceEngines(cli: CliContext, workspace: Workspace): EngineProvider {
+	return markFakeUse(workspace, clearanceGate(cli.engines, workspace.store));
 }
 
 /**

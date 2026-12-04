@@ -158,7 +158,8 @@ describe("align", () => {
 			terms: [],
 			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
-			basis: [],
+			generation: workspace.store.clearance(),
+			promptHash: null,
 		});
 		const runId = workspace.store.startRun("align");
 		const { fake, engines } = fakeProvider({
@@ -191,7 +192,8 @@ describe("align", () => {
 							checkRefused: false,
 						},
 						model: "claude-haiku-5-5",
-						basis: [],
+						generation: workspace.store.clearance(),
+						promptHash: null,
 					});
 				}
 				return base(request);

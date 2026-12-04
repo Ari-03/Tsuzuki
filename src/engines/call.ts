@@ -23,6 +23,7 @@ export function requestFor(
 		json: JsonSchema | null;
 		maxOutputTokens: number;
 		cacheTtl: "short" | "long";
+		generation: number;
 	},
 ): EngineRequest {
 	return { model: choice.model, effort: choice.effort, thinking: choice.thinking, ...parts };

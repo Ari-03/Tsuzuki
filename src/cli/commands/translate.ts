@@ -2,7 +2,7 @@
 
 import { existsSync } from "node:fs";
 import type { Workspace } from "../../core/store.ts";
-import { sendableLearned } from "../../knowledge/index.ts";
+import { currentLearned } from "../../knowledge/index.ts";
 import {
 	buildChapterPrompt,
 	buildPrefix,
@@ -83,10 +83,10 @@ function dryRun(cli: CliContext, workspace: Workspace, options: TranslateStepOpt
 		`Estimated cost: ${formatUsd(total)} (a rough estimate; measured costs replace it once chapters finish).`,
 	);
 	const first = step.jobs[0];
-	const saved = workspace.loadLearned();
+	const { generation } = step;
+	const learned = currentLearned(workspace, generation);
 	const chapter = first ? store.getChapter("raw", first.rawIndex) : null;
-	if (!first || !saved || !chapter) return 0;
-	const learned = sendableLearned(store, saved);
+	if (!learned || !chapter) return 0;
 
 	// The same inputs the worker uses for its prompt.
 	const { prefix, prefixHash } = buildPrefix(learned, config);
@@ -97,8 +97,8 @@ function dryRun(cli: CliContext, workspace: Workspace, options: TranslateStepOpt
 		learned,
 		config,
 		chapter,
-		...contextOf(workspace, chapter.index),
-		retryFindings: retryFindingsOf(store, previousRow, options.retryFlagged),
+		...contextOf(workspace, chapter.index, generation),
+		retryFindings: retryFindingsOf(previousRow, options.retryFlagged, generation),
 	});
 	print(cli, `\nPrompt for raw chapter ${chapter.index}:\n`);
 	print(cli, "----- prefix (cached) -----");
@@ -109,14 +109,14 @@ function dryRun(cli: CliContext, workspace: Workspace, options: TranslateStepOpt
 }
 
 /**
- * Warns, without failing, about pending chapters left out because the prepass
- * has not checked them. Translate and eval never send an unchecked chapter.
+ * Warns, without failing, about pending chapters left out because they have no
+ * current prepass notes. Translate and eval never send an unchecked chapter.
  */
 export function warnNeedsPrepass(cli: CliContext, needsPrepass: number[]): void {
 	if (needsPrepass.length === 0) return;
 	warn(
 		cli,
-		`Warning: ${needsPrepass.length} chapters in range have no prepass notes and were skipped until a successful \`tsuzuki prepass\` checks them: ${needsPrepass.join(", ")}`,
+		`Warning: ${needsPrepass.length} chapters in range have no current prepass notes and were skipped until a successful \`tsuzuki prepass\` checks them: ${needsPrepass.join(", ")}`,
 	);
 }
 

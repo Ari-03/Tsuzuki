@@ -41,6 +41,14 @@ Every raw chapter gets a content check (the prepass notes call) before anything 
 
 Read the eval report before translating the whole book. It shows the measured cost per chapter, the projected cost of the rest, QC findings, and how close the output is to the human translation. Run `eval` again with `--model` or `--effort` to compare settings.
 
+If a chapter that was already used to learn or take notes from becomes unsendable later (a provider refuses it for minors, or you reimport changed text, fix the alignment or change the holdout), the run stops:
+
+```
+translate paused: raw chapter 212 was flagged for sexual content involving minors. What was learned and noted before that is out of date and is not sent. Run `tsuzuki learn`, then `tsuzuki prepass`, then run this command again.
+```
+
+Run `tsuzuki learn`, then `tsuzuki prepass`, then the command again. Both replay saved replies, so the rebuild costs little or nothing. `tsuzuki status` says whether the learned data is current. Glossary entries you added or edited by hand survive the rebuild only when their `"origin"` is `"manual"`.
+
 To resume after a pause, a stop or a crash, run the same command again. Finished chapters are saved the moment they finish and are skipped next time. `translate --retry-flagged` retranslates only the chapters QC flagged.
 
 ## Status line and keys

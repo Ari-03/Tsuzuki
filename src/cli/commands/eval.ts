@@ -47,7 +47,9 @@ ${RUN_FLAGS_HELP}
 						...step,
 						finish: async (signal: AbortSignal) => {
 							const judge = values.judge ? { engines, choice: judgeChoice, signal } : null;
-							reportPath = (await writeEvalReport(workspace, runId, { choice, judge })).reportPath;
+							const { generation } = step;
+							const report = await writeEvalReport(workspace, runId, { choice, judge, generation });
+							reportPath = report.reportPath;
 						},
 					};
 				},

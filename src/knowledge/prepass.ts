@@ -3,27 +3,18 @@
 // fixes the glossary that translation then uses.
 
 import type { Job, JobResult, Step } from "../core/run.ts";
-import type { Workspace } from "../core/store.ts";
-import type { ChapterRange, Glossary } from "../core/types.ts";
+import type { Store, Workspace } from "../core/store.ts";
+import type { Chapter, ChapterRange, Glossary } from "../core/types.ts";
 import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import type { Engine, EngineProvider } from "../engines/engine.ts";
-import { mergeTerms } from "./glossary.ts";
+import { currentLearned, notesCurrent, promptHash, staleLearned } from "./clearance.ts";
+import { mergeTerms, type TermObservation } from "./glossary.ts";
 import { isNotesReply, NOTES_SCHEMA } from "./schemas.ts";
 import {
-	basisOf,
-	holdoutFromOf,
-	notesCleared,
-	prepassObservations,
-	sendableGlossary,
-} from "./sendable.ts";
-import {
-	chapterBasis,
-	DEFAULT_LENGTH_RATIO,
 	emptyGlossary,
 	engineFor,
 	estimateUsd,
 	isClean,
-	joinBasis,
 	LANGUAGE,
 	MINORS_REFUSAL,
 } from "./shared.ts";
@@ -32,6 +23,13 @@ import {
 export type ContentCheck = {
 	/** Length of the cached prefix, for estimates. */
 	prefixChars: number;
+	/**
+	 * True when `hash` is the `promptHash` of a request that could check `chapter`
+	 * now: with this prefix, or with the empty glossary learn and align --verify
+	 * use when no bundle is current. Both are built from data sendable now, so
+	 * their reply may be reused (ADR 0001).
+	 */
+	reuses: (chapter: Chapter, hash: string | null) => boolean;
 	/**
 	 * Checks one raw chapter: one notes call, its ledger row, then its notes.
 	 * A refusal saves notes without summary or terms that block the chapter:
@@ -49,40 +47,46 @@ export type ContentCheck = {
 };
 
 /**
- * Builds the content check on `engine` (the cheap choice). Its cached prefix
- * carries the human and manual entries of the saved glossary, as
- * `sendableGlossary` gives them right before each call, so new renderings
- * stay consistent with the human ones. Prepass entries are left out: a
- * rendering the notes copied from one would outlive its chapter being
- * flagged. The notes record the chapter and that glossary's basis. Used by
- * the prepass, and by learn and align --verify before they send a chapter
- * nobody has checked.
+ * Builds the content check on `engine` (the cheap choice). Its cached prefix,
+ * built once, carries the human and manual entries of the bundle current at
+ * `generation` (none without one), so new renderings stay consistent with the
+ * human ones; prepass entries are left out so the prompt, and its hash, only
+ * change with what learn or the owner wrote. Requests and notes carry
+ * `generation`, and notes the `promptHash` of their request. Used by the
+ * prepass, and by learn and align --verify before they send a chapter nobody
+ * has checked.
  */
-export function contentCheck(workspace: Workspace, engine: Engine, runId: number): ContentCheck {
+export function contentCheck(
+	workspace: Workspace,
+	engine: Engine,
+	runId: number,
+	generation: number,
+): ContentCheck {
 	const { store, config } = workspace;
 	const lang = config.book.sourceLang;
-	const prefixNow = () => {
-		const saved = workspace.loadLearned()?.glossary ?? emptyGlossary(lang);
-		const { entries } = sendableGlossary(store, saved);
-		const glossary = { ...saved, entries: entries.filter((e) => e.origin !== "prepass") };
-		return {
-			prefix: prepassPrefix(LANGUAGE[lang], glossary),
-			basis: joinBasis(...glossary.entries.map(basisOf)),
-		};
-	};
+	const prefixOf = (glossary: Glossary) =>
+		prepassPrefix(LANGUAGE[lang], {
+			...glossary,
+			entries: glossary.entries.filter((e) => e.origin !== "prepass"),
+		});
+	const prefix = prefixOf(currentLearned(workspace, generation)?.glossary ?? emptyGlossary(lang));
+	const prefixes = [prefix, prefixOf(emptyGlossary(lang))];
+	const bodyOf = (chapter: Chapter) =>
+		`Chapter ${chapter.index}: ${chapter.title}\n\n${chapter.text}`;
+	const hashOf = (chapter: Chapter, p = prefix) => promptHash(config.cheap, p, bodyOf(chapter));
 
 	const checkChapter = async (rawIndex: number, signal: AbortSignal): Promise<JobResult> => {
 		const chapter = store.getChapter("raw", rawIndex);
 		if (!chapter) throw new Error(`Raw chapter ${rawIndex} is not in the database`);
-		const { prefix, basis } = prefixNow();
 		const result = await engine.complete(
 			requestFor(config.cheap, {
 				purpose: "prepass",
 				prefix,
-				body: `Chapter ${chapter.index}: ${chapter.title}\n\n${chapter.text}`,
+				body: bodyOf(chapter),
 				json: NOTES_SCHEMA,
 				maxOutputTokens: config.maxOutputTokens,
 				cacheTtl: config.cacheTtl,
+				generation,
 			}),
 			signal,
 		);
@@ -101,7 +105,8 @@ export function contentCheck(workspace: Workspace, engine: Engine, runId: number
 					checkRefused: !minors,
 				},
 				model: result.model,
-				basis: chapterBasis(chapter.index),
+				generation,
+				promptHash: hashOf(chapter),
 			});
 			return { costUsd: result.costUsd, mark: "refused" };
 		}
@@ -116,13 +121,15 @@ export function contentCheck(workspace: Workspace, engine: Engine, runId: number
 				checkRefused: false,
 			},
 			model: result.model,
-			basis: joinBasis(chapterBasis(chapter.index), basis),
+			generation,
+			promptHash: hashOf(chapter),
 		});
 		return { costUsd: result.costUsd, mark: "done" };
 	};
 
 	return {
-		prefixChars: prefixNow().prefix.length,
+		prefixChars: prefix.length,
+		reuses: (chapter, hash) => prefixes.some((p) => hashOf(chapter, p) === hash),
 		checkChapter,
 		async checkRange(range, signal) {
 			let costUsd = 0;
@@ -137,18 +144,16 @@ export function contentCheck(workspace: Workspace, engine: Engine, runId: number
 /**
  * Builds the prepass step over `range`, or by default from
  * `meta.holdout_raw_from - context.summaries` (at least 1) to the last raw
- * chapter. One job per chapter without notes, or with clean notes whose basis
- * is no longer cleared (`notesCleared`), each a `checkChapter` call. Flagged
- * or refused notes are never asked again. The
- * glossary is the cached prefix, so the first job primes it. `finish` merges
- * the terms of clean stored notes at or after `meta.holdout_raw_from` (all
- * clean notes when it is unset) into the glossary as provisional prepass
- * entries, so the cheap model's renderings of training chapters never compete
- * with the human ones and a flagged chapter's source terms never reach a
- * prompt; notes whose basis is not cleared give no terms (`prepassObservations`).
- * Existing prepass entries are recomputed from those notes too, so one seen
- * only in a chapter flagged since is dropped and the rest are recounted.
- * Throws when the cheap engine is unavailable.
+ * chapter. It reads the clearance generation first and throws `staleLearned`
+ * unless the bundle is current. Clean notes built at another generation are
+ * restamped without a call when a prompt they could be asked with now has
+ * their `promptHash` (`ContentCheck.reuses`); the rest are jobs, one `checkChapter` call each, with
+ * the chapters without notes. Flagged or refused notes are never asked again.
+ * The glossary is the cached prefix, so the first job primes it. `finish`
+ * merges `prepassObservations` into the current bundle's glossary as
+ * provisional prepass entries, so the cheap model's renderings of training
+ * chapters never compete with the human ones; existing prepass entries are
+ * rebuilt from those notes alone. Throws when the cheap engine is unavailable.
  */
 export function prepassStep(
 	workspace: Workspace,
@@ -158,23 +163,26 @@ export function prepassStep(
 ): Step<Job> {
 	const { store, config } = workspace;
 	const engine = engineFor(engines, config.cheap);
-	const lang = config.book.sourceLang;
-	const holdoutFrom = holdoutFromOf(store);
+	const generation = store.clearance();
+	const learned = currentLearned(workspace, generation);
+	if (!learned) throw staleLearned(store);
 	const span = range ?? {
-		from: Math.max(1, holdoutFrom - config.context.summaries),
+		from: Math.max(1, holdoutFromOf(store) - config.context.summaries),
 		to: store.chapterCount("raw"),
 	};
-	const check = contentCheck(workspace, engine, runId);
-	const lengthRatio = workspace.loadLearned()?.lengthRatio ?? DEFAULT_LENGTH_RATIO;
+	const check = contentCheck(workspace, engine, runId, generation);
 
-	// Notes count as done unless the chapter is clean but its summary and terms are withheld
-	// (saved without a basis, or built from a glossary entry flagged since): those are asked again.
-	const noted = new Set(
-		store
-			.listNotes(span)
-			.filter((n) => !isClean(n) || notesCleared(store, n))
-			.map((n) => n.rawIndex),
-	);
+	// Notes count as done unless the chapter is clean and its notes are stale under a prompt
+	// that cannot be sent now: those are asked again.
+	const noted = new Set<number>();
+	for (const notes of store.listNotes(span)) {
+		if (isClean(notes) && notes.generation !== generation) {
+			const chapter = store.getChapter("raw", notes.rawIndex);
+			if (!chapter || !check.reuses(chapter, notes.promptHash)) continue;
+			store.saveNotes({ ...notes, generation });
+		}
+		noted.add(notes.rawIndex);
+	}
 	const pending = new Map(
 		store
 			.listChapters("raw", span)
@@ -187,7 +195,7 @@ export function prepassStep(
 		estimateUsd: estimateUsd(config.cheap.model, {
 			prefixChars: check.prefixChars,
 			sourceChars: c.charCount,
-			lengthRatio,
+			lengthRatio: learned.lengthRatio,
 		}),
 	}));
 
@@ -200,12 +208,30 @@ export function prepassStep(
 			return check.checkChapter(info.index, signal);
 		},
 		finish: async () => {
-			const current = workspace.loadLearned()?.glossary ?? emptyGlossary(lang);
-			workspace.saveLearned({
-				glossary: mergeTerms(prepassObservations(store), current, "prepass"),
-			});
+			const current = currentLearned(workspace, generation);
+			if (!current) throw staleLearned(store);
+			const observations = prepassObservations(store, generation);
+			workspace.saveLearned(
+				{ glossary: mergeTerms(observations, current.glossary, "prepass") },
+				generation,
+			);
 		},
 	};
+}
+
+// The first holdout raw chapter, or 1 when no split is saved.
+function holdoutFromOf(store: Store): number {
+	const parsed = Number.parseInt(store.getMeta("holdout_raw_from") ?? "", 10);
+	return Number.isNaN(parsed) ? 1 : parsed;
+}
+
+// What the prepass merges: the terms of notes current at `generation` at or after the holdout start.
+function prepassObservations(store: Store, generation: number): TermObservation[] {
+	const holdoutFrom = holdoutFromOf(store);
+	return store
+		.listNotes()
+		.filter((notes) => notes.rawIndex >= holdoutFrom && notesCurrent(notes, generation))
+		.flatMap((notes) => notes.terms.map((term) => ({ term, rawIndex: notes.rawIndex })));
 }
 
 // Instructions, then the glossary sorted by source, one entry per line. Byte-stable for a given glossary.

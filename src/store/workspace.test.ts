@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CONFIG, type Glossary } from "../core/types.ts";
@@ -31,7 +31,6 @@ const glossary: Glossary = {
 			chapterCount: 12,
 			firstSeen: 1,
 			note: null,
-			basis: [],
 		},
 	],
 };
@@ -44,7 +43,7 @@ test("init then open yields the defaults, and reopening sees saved data", () => 
 	}
 	expect(ws.paths.epub).toBe(join(ws.paths.root, "out", "my-novel.epub"));
 	expect(JSON.parse(readFileSync(ws.paths.config, "utf8"))).toEqual({ book, ...DEFAULT_CONFIG });
-	ws.store.setMeta("holdout_raw_from", "301");
+	ws.store.setHoldout(301);
 	ws.close();
 
 	const again = openWorkspace(dir);
@@ -71,36 +70,55 @@ test("saveConfig validates, persists and updates paths", () => {
 	again.close();
 });
 
-test("loadLearned is null before learn; saveLearned writes only the keys given", () => {
+test("loadLearned is null before learn; saveLearned writes only the keys given and stamps them", () => {
 	const ws = initWorkspace(dir, book);
 	expect(ws.loadLearned()).toBeNull();
 
-	ws.saveLearned({ styleGuide: "# Style\n\nKeep honorifics." });
+	ws.saveLearned({ styleGuide: "# Style\n\nKeep honorifics." }, 1);
 	expect(ws.loadLearned()).toBeNull();
-	ws.saveLearned({ glossary });
+	ws.saveLearned({ glossary }, 1);
 	expect(readFileSync(ws.paths.styleGuide, "utf8")).toBe("# Style\n\nKeep honorifics.");
 	expect(readFileSync(ws.paths.glossary, "utf8")).toBe(`${JSON.stringify(glossary, null, 2)}\n`);
 	expect(ws.loadLearned()).toEqual({
 		glossary,
 		styleGuide: "# Style\n\nKeep honorifics.",
-		styleBasis: null,
 		examples: [],
 		voices: [],
 		lengthRatio: 3,
+		generation: 1,
 	});
-	ws.saveLearned({ styleBasis: [{ from: 1, to: 2 }] });
-	expect(ws.loadLearned()?.styleBasis).toEqual([{ from: 1, to: 2 }]);
 
-	const examples = [
-		{
-			rawIndex: 3,
-			raw: { from: 3, to: 3 },
-			source: "철수가 웃었다.",
-			translation: "Cheolsu laughed.",
-		},
-	];
-	ws.saveLearned({ examples, lengthRatio: 2.4 });
+	const examples = [{ rawIndex: 3, source: "철수가 웃었다.", translation: "Cheolsu laughed." }];
+	ws.saveLearned({ examples, lengthRatio: 2.4 }, 1);
 	expect(ws.loadLearned()).toMatchObject({ examples, lengthRatio: 2.4, voices: [] });
+	ws.close();
+});
+
+test("a partial save leaves the other files alone and stamps the whole bundle", () => {
+	const ws = initWorkspace(dir, book);
+	ws.saveLearned({ glossary, styleGuide: "Guide.", lengthRatio: 2 }, 1);
+	const guide = readFileSync(ws.paths.styleGuide, "utf8");
+	const next = { ...glossary, entries: [] };
+	ws.saveLearned({ glossary: next }, 4);
+	expect(readFileSync(ws.paths.styleGuide, "utf8")).toBe(guide);
+	expect(ws.loadLearned()).toMatchObject({ glossary: next, lengthRatio: 2, generation: 4 });
+	ws.close();
+});
+
+test("A20: a save that fails partway leaves the bundle unstamped until one succeeds", () => {
+	const ws = initWorkspace(dir, book);
+	ws.saveLearned({ glossary }, 1);
+	writeFileSync(join(ws.paths.learnedDir, "style-basis.json"), "[]");
+	mkdirSync(ws.paths.examples);
+	const learned = { glossary, styleGuide: "New guide.", examples: [], voices: [] };
+	expect(() => ws.saveLearned(learned, 2)).toThrow();
+	expect(readFileSync(ws.paths.styleGuide, "utf8")).toBe("New guide.");
+	expect(ws.loadLearned()?.generation).toBeNull();
+
+	rmSync(ws.paths.examples, { recursive: true });
+	ws.saveLearned(learned, 2);
+	expect(ws.loadLearned()?.generation).toBe(2);
+	expect(existsSync(join(ws.paths.learnedDir, "style-basis.json"))).toBe(false);
 	ws.close();
 });
 

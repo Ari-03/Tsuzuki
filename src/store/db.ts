@@ -2,31 +2,35 @@
 
 import { Database } from "bun:sqlite";
 import type { RunRecord, SpendRow, Store, TranslationInfo } from "../core/store.ts";
-import type {
-	AlignmentGroup,
-	Basis,
-	Chapter,
-	ChapterInfo,
-	ChapterNotes,
-	ChapterRange,
-	ContentFlags,
-	EngineId,
-	LedgerEntry,
-	ModelChoice,
-	Purpose,
-	QcFinding,
-	Side,
-	Term,
-	Translation,
-	TranslationStatus,
-	Usage,
+import {
+	type AlignmentGroup,
+	type Chapter,
+	type ChapterInfo,
+	type ChapterNotes,
+	type ChapterRange,
+	type ContentFlags,
+	type EngineId,
+	isClean,
+	type LedgerEntry,
+	type ModelChoice,
+	type Purpose,
+	type QcFinding,
+	type Side,
+	type Term,
+	type Translation,
+	type TranslationStatus,
+	type Usage,
 } from "../core/types.ts";
 
 /**
  * Schema version this code writes. A database with a newer one is refused; an
- * older one is upgraded on open. 2 added `chapter_notes.basis_json`.
+ * older one is upgraded on open. 3 replaced the notes' basis with clearance
+ * stamps (ADR 0001).
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
+
+/** Meta keys only the store writes; `setMeta` refuses them. */
+const RESERVED_META = new Set(["clearance_generation", "clearance_reason", "holdout_raw_from"]);
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS chapters (
@@ -44,7 +48,11 @@ CREATE TABLE IF NOT EXISTS alignment (
 CREATE TABLE IF NOT EXISTS chapter_notes (
   raw_idx INTEGER PRIMARY KEY, summary TEXT NOT NULL,
   terms_json TEXT NOT NULL, flags_json TEXT NOT NULL,
-  model TEXT NOT NULL, created_at TEXT NOT NULL, basis_json TEXT);
+  model TEXT NOT NULL, created_at TEXT NOT NULL,
+  generation INTEGER, prompt_hash TEXT);
+-- Raw texts once flagged or refused, so a reimport of the same text is blocked again.
+CREATE TABLE IF NOT EXISTS blocked_texts (
+  sha256 TEXT PRIMARY KEY, flags_json TEXT NOT NULL, model TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL,
@@ -60,7 +68,7 @@ CREATE TABLE IF NOT EXISTS translations (
   text TEXT,
   detail_json TEXT NOT NULL,
   usage_json TEXT NOT NULL, cost_usd REAL NOT NULL, cost_is_estimate INTEGER NOT NULL,
-  created_at TEXT NOT NULL);
+  created_at TEXT NOT NULL, generation INTEGER);
 CREATE UNIQUE INDEX IF NOT EXISTS translations_current
   ON translations (raw_idx, purpose) WHERE is_current = 1;
 
@@ -100,8 +108,9 @@ type NotesRow = {
 	terms_json: string;
 	flags_json: string;
 	model: string;
-	/** Null for notes saved before schema 2. */
-	basis_json: string | null;
+	/** Null for notes saved before schema 3. */
+	generation: number | null;
+	prompt_hash: string | null;
 };
 
 type TranslationRow = {
@@ -119,6 +128,7 @@ type TranslationRow = {
 	cost_usd: number;
 	cost_is_estimate: number;
 	created_at: string;
+	generation: number | null;
 };
 
 type SpendQueryRow = {
@@ -139,8 +149,8 @@ type RunRow = {
 };
 
 // Status-specific fields of each Translation variant, as stored in detail_json.
-// Rows saved before the basis was recorded lack it; they read back as null.
-type DoneDetail = { findings: QcFinding[]; prefixHash: string; basis?: Basis | null };
+// Rows from schema 2 may also hold a `basis`; it is ignored on read.
+type DoneDetail = { findings: QcFinding[]; prefixHash: string };
 type RefusedDetail = { refusedBy: EngineId[]; detail: string };
 type BlockedDetail = { reason: Extract<Translation, { status: "blocked" }>["reason"] };
 
@@ -168,16 +178,14 @@ export function openStore(path: string): Store {
 		// An up-to-date database opens without writing, so status and export never wait on a run
 		// (a read transaction that upgrades to a write fails at once, busy timeout or not).
 		if (found?.value !== String(SCHEMA_VERSION)) {
+			const setMeta = db.query<unknown, Bindings>(
+				"INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value)",
+			);
 			db.transaction(() => {
 				db.run(SCHEMA);
-				// Schema 1 → 2: notes record their basis. Existing notes keep NULL (not recorded).
-				const columns = db.query<{ name: string }, Bindings>("PRAGMA table_info(chapter_notes)");
-				if (!columns.all({}).some((c) => c.name === "basis_json")) {
-					db.run("ALTER TABLE chapter_notes ADD COLUMN basis_json TEXT");
-				}
-				db.query<unknown, Bindings>(
-					"INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', $v)",
-				).run({ v: String(SCHEMA_VERSION) });
+				if (found) upgrade(db);
+				setMeta.run({ key: "clearance_generation", value: "1" });
+				setMeta.run({ key: "schema_version", value: String(SCHEMA_VERSION) });
 			})();
 		}
 	} catch (error) {
@@ -185,6 +193,35 @@ export function openStore(path: string): Store {
 		throw error;
 	}
 	return createStore(db);
+}
+
+/**
+ * Schema 1 or 2 → 3 (ADR 0001): stamp columns in, `basis_json` out, cached
+ * terms keyed by group and the learned stamp dropped, and the reason recorded.
+ * Every existing stamp is NULL, so every derived artifact is stale; flags are kept.
+ */
+function upgrade(db: Database): void {
+	const columnsOf = (table: string) =>
+		db
+			.query<{ name: string }, Bindings>(`PRAGMA table_info(${table})`)
+			.all({})
+			.map((c) => c.name);
+	const added = [
+		["chapter_notes", "generation", "INTEGER"],
+		["chapter_notes", "prompt_hash", "TEXT"],
+		["translations", "generation", "INTEGER"],
+	] as const;
+	for (const [table, column, type] of added) {
+		if (!columnsOf(table).includes(column))
+			db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+	}
+	if (columnsOf("chapter_notes").includes("basis_json")) {
+		db.run("ALTER TABLE chapter_notes DROP COLUMN basis_json");
+	}
+	db.run("DELETE FROM meta WHERE key LIKE 'learn:terms:%' OR key = 'learned_generation'");
+	db.run(
+		"INSERT OR REPLACE INTO meta (key, value) VALUES ('clearance_reason', 'this novel folder was last used by an older Tsuzuki')",
+	);
 }
 
 function createStore(db: Database): Store {
@@ -222,37 +259,71 @@ function createStore(db: Database): Store {
 	const rangeBindings = (range: ChapterRange | undefined): Bindings =>
 		range ? { from: range.from, to: range.to } : {};
 
+	const getMeta = (key: string) =>
+		db.query<{ value: string }, Bindings>("SELECT value FROM meta WHERE key = $key").get({ key })
+			?.value ?? null;
+	const writeMeta = (key: string, value: string) =>
+		exec("INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value)", { key, value });
+	const clearance = () => Number(getMeta("clearance_generation"));
+	// The only writer of the clearance generation. Callers run inside the transaction of the
+	// write that makes existing derived data wrong (ADR 0001).
+	const bump = (reason: string) => {
+		writeMeta("clearance_generation", String(clearance() + 1));
+		writeMeta("clearance_reason", reason);
+	};
+
+	const getNotes = (rawIndex: number) => {
+		const row = db
+			.query<NotesRow, Bindings>("SELECT * FROM chapter_notes WHERE raw_idx = $rawIdx")
+			.get({ rawIdx: rawIndex });
+		return row ? toNotes(row) : null;
+	};
+
+	const getAlignment = (): AlignmentGroup[] =>
+		db
+			.query<AlignmentRow, Bindings>("SELECT * FROM alignment ORDER BY pos")
+			.all({})
+			.map((row) => ({
+				raw: toRange(row.raw_from, row.raw_to),
+				human: toRange(row.human_from, row.human_to),
+				confidence: row.confidence,
+				method: row.method,
+			}));
+
 	return {
 		close: () => db.close(),
 
-		// Chapters that existed before with another hash, or are gone, invalidate what was
-		// derived from them: the alignment and learned terms, and for raw chapters their notes
-		// and current translations (older rows and the ledger are kept). A changed human chapter also
-		// clears meta holdout_raw_from, so the next learn rebuilds the glossary's human entries
-		// (locked ones included) from the new text. New chapters invalidate nothing.
+		// Chapters that existed before with another hash or title, or are gone, invalidate what
+		// was derived from them: the alignment, and for raw chapters their notes and current
+		// translations (older rows and the ledger are kept), and raise the generation.
+		// New chapters invalidate nothing. A raw text whose notes were not clean is remembered
+		// by hash, and gets those flags back whenever it is imported again.
 		replaceChapters: db.transaction((side: Side, chapters: Chapter[]) => {
-			const incoming = new Map(chapters.map((c) => [c.index, c.sha256]));
+			const incoming = new Map(chapters.map((c) => [c.index, `${c.sha256}\n${c.title}`]));
 			const changed = db
-				.query<{ idx: number; sha256: string }, Bindings>(
-					"SELECT idx, sha256 FROM chapters WHERE side = $side",
+				.query<{ idx: number; sha256: string; title: string }, Bindings>(
+					"SELECT idx, sha256, title FROM chapters WHERE side = $side",
 				)
 				.all({ side })
-				.filter((row) => incoming.get(row.idx) !== row.sha256)
-				.map((row) => row.idx);
+				.filter((row) => incoming.get(row.idx) !== `${row.sha256}\n${row.title}`);
 			if (changed.length > 0) {
 				db.run("DELETE FROM alignment");
-				db.run("DELETE FROM meta WHERE key LIKE 'learn:terms:%'");
-				if (side === "human") db.run("DELETE FROM meta WHERE key = 'holdout_raw_from'");
+				bump(`${side} chapters were reimported with changed text`);
 			}
 			if (side === "raw") {
-				for (const rawIdx of changed) {
+				for (const { idx: rawIdx, sha256 } of changed) {
+					const notes = getNotes(rawIdx);
+					if (notes && !isClean(notes)) {
+						exec("INSERT OR REPLACE INTO blocked_texts VALUES ($sha256, $flags, $model)", {
+							sha256,
+							flags: JSON.stringify(notes.contentFlags),
+							model: notes.model,
+						});
+					}
 					exec("DELETE FROM chapter_notes WHERE raw_idx = $rawIdx", { rawIdx });
-					exec(
-						"UPDATE translations SET is_current = 0 WHERE raw_idx = $rawIdx AND is_current = 1",
-						{
-							rawIdx,
-						},
-					);
+					const stale =
+						"UPDATE translations SET is_current = 0 WHERE raw_idx = $rawIdx AND is_current = 1";
+					exec(stale, { rawIdx });
 				}
 			}
 			exec("DELETE FROM chapters WHERE side = $side", { side });
@@ -273,6 +344,12 @@ function createStore(db: Database): Store {
 					sha256: c.sha256,
 				});
 			}
+			exec(
+				`INSERT OR IGNORE INTO chapter_notes (raw_idx, summary, terms_json, flags_json, model, created_at)
+				 SELECT c.idx, '', '[]', b.flags_json, b.model, $now FROM chapters c
+				 JOIN blocked_texts b ON b.sha256 = c.sha256 WHERE c.side = 'raw'`,
+				{ now: now() },
+			);
 		}),
 
 		chapterCount: (side) =>
@@ -306,6 +383,9 @@ function createStore(db: Database): Store {
 				.map(toChapterInfo),
 
 		saveAlignment: db.transaction((groups: AlignmentGroup[]) => {
+			const ranges = (list: AlignmentGroup[]) =>
+				JSON.stringify(list.map(({ raw, human }) => [raw?.from, raw?.to, human?.from, human?.to]));
+			if (ranges(getAlignment()) !== ranges(groups)) bump("the alignment changed");
 			db.run("DELETE FROM alignment");
 			const insert = db.query<unknown, Bindings>(
 				`INSERT INTO alignment (pos, raw_from, raw_to, human_from, human_to, confidence, method)
@@ -324,21 +404,26 @@ function createStore(db: Database): Store {
 			});
 		}),
 
-		getAlignment: () =>
-			db
-				.query<AlignmentRow, Bindings>("SELECT * FROM alignment ORDER BY pos")
-				.all({})
-				.map((row) => ({
-					raw: toRange(row.raw_from, row.raw_to),
-					human: toRange(row.human_from, row.human_to),
-					confidence: row.confidence,
-					method: row.method,
-				})),
+		getAlignment,
 
-		saveNotes: (notes) => {
+		// A flag never clears here, and a chapter that loses its clearance raises the generation.
+		saveNotes: db.transaction((notes: ChapterNotes) => {
+			const stored = getNotes(notes.rawIndex);
+			if (stored && !isClean(stored) && isClean(notes)) {
+				throw new Error(
+					`Raw chapter ${notes.rawIndex} is blocked; its notes clear only when its text is reimported changed`,
+				);
+			}
+			if (isClean(stored) && !isClean(notes)) {
+				bump(
+					notes.contentFlags.minorsInSexualContent
+						? `raw chapter ${notes.rawIndex} was flagged for sexual content involving minors`
+						: `the content check of raw chapter ${notes.rawIndex} was refused`,
+				);
+			}
 			exec(
-				`INSERT OR REPLACE INTO chapter_notes (raw_idx, summary, terms_json, flags_json, model, created_at, basis_json)
-				 VALUES ($rawIdx, $summary, $terms, $flags, $model, $createdAt, $basis)`,
+				`INSERT OR REPLACE INTO chapter_notes (raw_idx, summary, terms_json, flags_json, model, created_at, generation, prompt_hash)
+				 VALUES ($rawIdx, $summary, $terms, $flags, $model, $createdAt, $generation, $promptHash)`,
 				{
 					rawIdx: notes.rawIndex,
 					summary: notes.summary,
@@ -346,17 +431,13 @@ function createStore(db: Database): Store {
 					flags: JSON.stringify(notes.contentFlags),
 					model: notes.model,
 					createdAt: now(),
-					basis: notes.basis === null ? null : JSON.stringify(notes.basis),
+					generation: notes.generation,
+					promptHash: notes.promptHash,
 				},
 			);
-		},
+		}),
 
-		getNotes: (rawIndex) => {
-			const row = db
-				.query<NotesRow, Bindings>("SELECT * FROM chapter_notes WHERE raw_idx = $rawIdx")
-				.get({ rawIdx: rawIndex });
-			return row ? toNotes(row) : null;
-		},
+		getNotes,
 
 		listNotes: (range) =>
 			db
@@ -375,9 +456,10 @@ function createStore(db: Database): Store {
 			exec(
 				`INSERT INTO translations (raw_idx, purpose, is_current, run_id, status, engine, model,
 				   requested_json, attempts, text, detail_json, usage_json, cost_usd, cost_is_estimate,
-				   created_at)
+				   created_at, generation)
 				 VALUES ($rawIdx, $purpose, 1, $runId, $status, $engine, $model,
-				   $requested, $attempts, $text, $detail, $usage, $costUsd, $costIsEstimate, $createdAt)`,
+				   $requested, $attempts, $text, $detail, $usage, $costUsd, $costIsEstimate, $createdAt,
+				   $generation)`,
 				{
 					rawIdx: t.rawIndex,
 					purpose: t.purpose,
@@ -393,6 +475,7 @@ function createStore(db: Database): Store {
 					costUsd: t.costUsd,
 					costIsEstimate: t.costIsEstimate ? 1 : 0,
 					createdAt: t.createdAt,
+					generation: t.generation,
 				},
 			);
 			appendLedger(ledger);
@@ -484,12 +567,21 @@ function createStore(db: Database): Store {
 					}),
 				),
 
-		getMeta: (key) =>
-			db.query<{ value: string }, Bindings>("SELECT value FROM meta WHERE key = $key").get({ key })
-				?.value ?? null,
+		clearance,
+
+		clearanceReason: () => getMeta("clearance_reason"),
+
+		setHoldout: db.transaction((rawFrom: number) => {
+			const stored = getMeta("holdout_raw_from");
+			if (stored !== null && stored !== String(rawFrom)) bump("the holdout changed");
+			writeMeta("holdout_raw_from", String(rawFrom));
+		}),
+
+		getMeta,
 
 		setMeta: (key, value) => {
-			exec("INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value)", { key, value });
+			if (RESERVED_META.has(key)) throw new Error(`Meta ${key} is written only by the store`);
+			writeMeta(key, value);
 		},
 	};
 }
@@ -512,14 +604,14 @@ function toRange(from: number | null, to: number | null): ChapterRange | null {
 function toNotes(row: NotesRow): ChapterNotes {
 	const terms: Term[] = JSON.parse(row.terms_json);
 	const contentFlags: ContentFlags = JSON.parse(row.flags_json);
-	const basis: Basis | null = row.basis_json === null ? null : JSON.parse(row.basis_json);
 	return {
 		rawIndex: row.raw_idx,
 		summary: row.summary,
 		terms,
 		contentFlags,
 		model: row.model,
-		basis,
+		generation: row.generation,
+		promptHash: row.prompt_hash,
 	};
 }
 
@@ -530,11 +622,7 @@ function splitTranslation(t: Translation) {
 		case "flagged":
 			return {
 				text: t.text,
-				detail: {
-					findings: t.findings,
-					prefixHash: t.prefixHash,
-					basis: t.basis,
-				} satisfies DoneDetail,
+				detail: { findings: t.findings, prefixHash: t.prefixHash } satisfies DoneDetail,
 			};
 		case "refused":
 			return {
@@ -562,18 +650,13 @@ function toTranslation(row: TranslationRow): Translation {
 		costUsd: row.cost_usd,
 		costIsEstimate: row.cost_is_estimate === 1,
 		createdAt: row.created_at,
+		generation: row.generation,
 	};
 	switch (row.status) {
 		case "done":
 		case "flagged": {
-			const detail: DoneDetail = JSON.parse(row.detail_json);
-			return {
-				...base,
-				status: row.status,
-				text: row.text ?? "",
-				...detail,
-				basis: detail.basis ?? null,
-			};
+			const { findings, prefixHash }: DoneDetail = JSON.parse(row.detail_json);
+			return { ...base, status: row.status, text: row.text ?? "", findings, prefixHash };
 		}
 		case "refused": {
 			const detail: RefusedDetail = JSON.parse(row.detail_json);

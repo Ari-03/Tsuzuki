@@ -1,16 +1,19 @@
 // Run behavior through the CLI: resume, budget, pausing errors, dry run,
 // eval, preconditions, status without keys, and help.
 
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
 import { COMMANDS } from "../../src/cli/main.ts";
-import { EngineError } from "../../src/engines/engine.ts";
+import { EngineError, type EngineRequest } from "../../src/engines/engine.ts";
 import { createFakeEngine } from "../../src/engines/fake.ts";
 import { NOTES_SCHEMA } from "../../src/knowledge/index.ts";
 import {
+	BOOKS,
 	fakeEngines,
+	HOLDOUT,
 	HUMAN,
 	makeFixtures,
 	prepareNovel,
@@ -128,6 +131,29 @@ describe("translate runs", () => {
 		expect(status.chapters.translate.done).toBe(1);
 		expect(status.chapters.translate.pending).toBe(2);
 		expect(readdirSync(join(novel, "out", "chapters"))).toEqual(["0011.md"]);
+	});
+
+	test("a clearance change on a TTY ends the run paused, says what to run, and exits 0", async () => {
+		const novel = await novelWithLearned();
+		// The first chapter is refused naming minors, which flags its notes and raises the
+		// generation; the gate then rejects every later attempt.
+		const { engines, fake } = fakeEngines("zh", (request) =>
+			request.purpose === "translate" && request.body.includes("第11章")
+				? { kind: "refusal", category: "sexual content involving minors" }
+				: reply("zh", request),
+		);
+		const run = await tsuzuki(["translate", "-C", novel], engines, true);
+		expect(run.code).toBe(0);
+		const sentence =
+			"translate paused: raw chapter 11 was flagged for sexual content involving minors. What was learned and noted before that is out of date and is not sent. Run `tsuzuki learn`, then `tsuzuki prepass`, then run this command again.";
+		expect(run.stdout.split(sentence)).toHaveLength(2);
+		expect(fake.calls.filter((c) => c.purpose === "translate")).toHaveLength(1);
+		const status = await tsuzuki(["status", "-C", novel]);
+		expect(status.stdout).toContain("Last run: translate #");
+		expect(status.stdout).toMatch(/Last run: translate #\d+, paused/);
+		expect(status.stdout).toContain(
+			"Learned data: out of date (raw chapter 11 was flagged for sexual content involving minors). Run tsuzuki learn, then tsuzuki prepass.",
+		);
 	});
 
 	test("--dry-run calls nothing and prints an estimated cost", async () => {
@@ -452,6 +478,201 @@ describe("status", () => {
 		}
 	});
 });
+
+describe("clearance generation (ADR 0001)", () => {
+	const pause =
+		"translate paused: raw chapter 12 was flagged for sexual content involving minors. What was learned and noted before that is out of date and is not sent. Run `tsuzuki learn`, then `tsuzuki prepass`, then run this command again.";
+
+	test("a minors refusal mid-run pauses; the rebuild is free; nothing of the chapter is sent after it", async () => {
+		// Chapter 12 has its own paragraph, summary and term, so anything derived from it is visible.
+		const marker = "白雪";
+		const isTranslate12 = (request: EngineRequest) =>
+			request.purpose === "translate" && request.body.includes("## Chapter to translate\n\n第12章");
+		const { fake, engines } = fakeEngines("zh", (request) => {
+			if (request.json === NOTES_SCHEMA && request.body.startsWith("Chapter 12:")) {
+				const own = {
+					source: marker,
+					rendering: "Snow Marker",
+					type: "character",
+					gender: "female",
+				};
+				return {
+					kind: "ok",
+					text: JSON.stringify({
+						summary: "SUMMARY-12: a girl stands in the snow.",
+						terms: [...BOOKS.zh.terms, { ...own, aliases: [] }],
+						contentFlags: { sexualContent: "none", minorsInSexualContent: false },
+					}),
+				};
+			}
+			return isTranslate12(request)
+				? { kind: "refusal", category: "sexual content involving minors" }
+				: reply("zh", request);
+		});
+		const { novel, cleanup } = await prepareNovel("zh", engines, (root) =>
+			appendFileSync(join(root, "raw", "12.txt"), `\n\n${marker}站在雪地里，一句话也没有说。`),
+		);
+		cleanups.push(cleanup);
+
+		const first = await tsuzuki(["translate", "-C", novel, "--concurrency", "1"], engines);
+		expect(first.code).toBe(0);
+		expect(first.stdout.split(pause)).toHaveLength(2);
+		const refusedAt = fake.calls.findIndex(isTranslate12);
+		expect(refusedAt).toBeGreaterThan(0);
+		const status = await tsuzuki(["status", "-C", novel]);
+		expect(status.stdout).toContain(
+			"Learned data: out of date (raw chapter 12 was flagged for sexual content involving minors). Run tsuzuki learn, then tsuzuki prepass.",
+		);
+
+		const calls = fake.calls.length;
+		expect(
+			(await tsuzuki(["learn", "-C", novel, "--holdout", String(HOLDOUT)], engines)).code,
+		).toBe(0);
+		expect((await tsuzuki(["prepass", "-C", novel], engines)).code).toBe(0);
+		expect(fake.calls).toHaveLength(calls);
+		expect((await tsuzuki(["status", "-C", novel])).stdout).toContain("Learned data: current");
+
+		const resumed = await tsuzuki(["translate", "-C", novel], engines);
+		expect(resumed.code).toBe(0);
+		expect(resumed.stdout).toContain("translate finished");
+		expect((await statusJson(novel)).chapters.translate.pending).toBe(0);
+		expect(fake.calls.length).toBeGreaterThan(calls);
+
+		const text = (request: EngineRequest) => `${request.prefix}\n${request.body}`;
+		const holding = fake.calls.filter((c) => text(c).includes(`${marker}站在雪地里`));
+		expect(holding.map((c) => c.purpose)).toEqual(["prepass", "translate"]);
+		for (const call of fake.calls.slice(refusedAt + 1)) {
+			expect(text(call)).not.toContain(marker);
+			expect(text(call)).not.toContain("SUMMARY-12");
+			expect(text(call)).not.toContain("Snow Marker");
+		}
+	});
+
+	test("a minors refusal on the last translate job still ends the run paused", async () => {
+		const novel = await novelWithLearned();
+		const { engines } = fakeEngines("zh", (request) =>
+			request.purpose === "translate" && request.body.includes("## Chapter to translate\n\n第13章")
+				? { kind: "refusal", category: "sexual content involving minors" }
+				: reply("zh", request),
+		);
+		const run = await tsuzuki(["translate", "-C", novel, "--concurrency", "1"], engines);
+		expect(run.code).toBe(0);
+		expect(run.stdout).toContain(
+			"translate paused: raw chapter 13 was flagged for sexual content involving minors. What was learned",
+		);
+		expect(run.stdout).not.toContain("translate finished");
+	});
+
+	test("eval --judge with a minors refusal on the last holdout job pauses and sends no judge request", async () => {
+		const novel = await novelWithLearned();
+		const { fake, engines } = fakeEngines("zh", (request) =>
+			request.purpose === "eval" && request.body.includes("## Chapter to translate\n\n第10章")
+				? { kind: "refusal", category: "sexual content involving minors" }
+				: reply("zh", request),
+		);
+		const run = await tsuzuki(["eval", "-C", novel, "--judge", "--concurrency", "1"], engines);
+		expect(run.code).toBe(0);
+		expect(run.stdout).toContain("eval paused: raw chapter 10 was flagged");
+		expect(fake.calls.some((c) => c.purpose === "eval-judge")).toBe(false);
+		const evalDir = join(novel, "eval");
+		const reports = existsSync(evalDir)
+			? readdirSync(evalDir).filter((f) => f.startsWith("report"))
+			: [];
+		expect(reports).toEqual([]);
+	});
+
+	test("a prepass whose last re-asked chapter comes back flagged pauses and leaves the glossary alone", async () => {
+		const novel = await novelWithLearned();
+		// A manual entry changes the content check's prompt, so a rebuild asks every chapter again.
+		const glossaryPath = join(novel, "learned", "glossary.json");
+		const glossary: { entries: Record<string, unknown>[] } = JSON.parse(
+			readFileSync(glossaryPath, "utf8"),
+		);
+		const manual = {
+			...glossary.entries[0],
+			source: "师父",
+			rendering: "Master",
+			origin: "manual",
+		};
+		writeFileSync(
+			glossaryPath,
+			JSON.stringify({ ...glossary, entries: [...glossary.entries, manual] }),
+		);
+		const { engines } = fakeEngines("zh");
+		expect((await tsuzuki(["learn", "-C", novel, "--holdout", "3"], engines)).code).toBe(0);
+		const before = readFileSync(glossaryPath, "utf8");
+
+		const flagging = fakeEngines("zh", (request) =>
+			request.json === NOTES_SCHEMA && request.body.startsWith("Chapter 13:")
+				? {
+						kind: "ok",
+						text: JSON.stringify({
+							summary: "",
+							terms: [],
+							contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+						}),
+					}
+				: reply("zh", request),
+		);
+		const run = await tsuzuki(["prepass", "-C", novel], flagging.engines);
+		expect(run.code).toBe(0);
+		expect(flagging.fake.calls.at(-1)?.body.startsWith("Chapter 13:")).toBe(true);
+		expect(run.stdout).toContain("prepass paused: raw chapter 13 was flagged");
+		expect(run.stdout).not.toContain("prepass finished");
+		expect(readFileSync(glossaryPath, "utf8")).toBe(before);
+	});
+
+	test("a schema 2 folder fails translate before any call, and runs after learn and prepass", async () => {
+		const novel = await novelWithLearned();
+		downgradeToSchema2(novel);
+		const { fake, engines } = fakeEngines("zh");
+		const stale = await tsuzuki(["translate", "-C", novel], engines);
+		expect(stale.code).toBe(1);
+		expect(stale.stderr).toContain(
+			'What was learned is out of date: this novel folder was last used by an older Tsuzuki. Run "tsuzuki learn", then "tsuzuki prepass".',
+		);
+		expect(fake.calls).toHaveLength(0);
+
+		expect(
+			(await tsuzuki(["learn", "-C", novel, "--holdout", String(HOLDOUT)], engines)).code,
+		).toBe(0);
+		expect((await tsuzuki(["prepass", "-C", novel], engines)).code).toBe(0);
+		expect(existsSync(join(novel, "learned", "style-basis.json"))).toBe(false);
+		const run = await tsuzuki(["translate", "-C", novel], engines);
+		expect(run.code).toBe(0);
+		expect(run.stdout).toContain("translate finished: 3 done");
+	});
+});
+
+// Rewrites a schema 3 novel folder the way schema 2 left it: notes with a basis and no
+// stamps, translations without one, no clearance keys, terms cached by group, and the
+// basis fields and style-basis.json in learned/.
+function downgradeToSchema2(novel: string) {
+	const db = new Database(join(novel, "tsuzuki.db"));
+	try {
+		db.run("ALTER TABLE chapter_notes DROP COLUMN generation");
+		db.run("ALTER TABLE chapter_notes DROP COLUMN prompt_hash");
+		db.run("ALTER TABLE chapter_notes ADD COLUMN basis_json TEXT");
+		db.run(
+			`UPDATE chapter_notes SET basis_json = '[{"from":' || raw_idx || ',"to":' || raw_idx || '}]'`,
+		);
+		db.run("ALTER TABLE translations DROP COLUMN generation");
+		db.run(
+			"DELETE FROM meta WHERE key IN ('clearance_generation', 'clearance_reason', 'learned_generation')",
+		);
+		db.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('learn:terms:1', '[]')");
+		db.run("UPDATE meta SET value = '2' WHERE key = 'schema_version'");
+	} finally {
+		db.close();
+	}
+	const glossaryPath = join(novel, "learned", "glossary.json");
+	const glossary: { entries: Record<string, unknown>[] } = JSON.parse(
+		readFileSync(glossaryPath, "utf8"),
+	);
+	const withBasis = glossary.entries.map((entry) => ({ ...entry, basis: [{ from: 1, to: 8 }] }));
+	writeFileSync(glossaryPath, JSON.stringify({ ...glossary, entries: withBasis }, null, "\t"));
+	writeFileSync(join(novel, "learned", "style-basis.json"), '[{"from":1,"to":8}]');
+}
 
 describe("help and usage", () => {
 	test("--help lists all nine commands", async () => {

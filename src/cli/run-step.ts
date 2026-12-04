@@ -7,7 +7,7 @@ import type { ModelChoice } from "../core/types.ts";
 import { EngineError, type EngineProvider, pausesRun } from "../engines/engine.ts";
 import { BudgetReached, budgetGuard } from "../knowledge/index.ts";
 import { createRunController } from "../run/controller.ts";
-import { type CliContext, formatUsd, markFakeUse, print, warn } from "./context.ts";
+import { type CliContext, formatUsd, print, warn, workspaceEngines } from "./context.ts";
 import { attachControls } from "./controls.ts";
 import { countsText, createStatusWriter, describePause, savedOf } from "./status-line.ts";
 
@@ -44,12 +44,15 @@ const MAX_ATTEMPTS = 2;
  * Records a run, builds the step for it (`build` gets the run id and an engine
  * provider that meters cache use), and drives it with the controller, the
  * status line and the controls. Budget is the novel's total: spend before
- * this run counts. `step.finish` runs only when the controller finishes; its
+ * this run counts. `step.finish` runs only when the controller finishes with
+ * the clearance generation where the step was built (else the run ends
+ * `paused` for `clearance-changed`, as when the gate stops it); its
  * paid calls go through `budgetGuard`, a call the budget cannot cover ends
  * the run `paused` with reason budget, and their spend is added to the
  * outcome's totals. Any other error from `finish` is rethrown after the
  * failed jobs are printed. Without a TTY nobody can resume, so a pause ends the run
- * as `paused`. A budget raised with `b` is saved to tsuzuki.json.
+ * as `paused`; so does a `clearance-changed` pause on a TTY, since nothing in this
+ * process can fix it and learn needs the lock. A budget raised with `b` is saved to tsuzuki.json.
  */
 export async function runStep<J extends Job>(
 	build: (runId: number, engines: EngineProvider) => Step<J>,
@@ -63,7 +66,7 @@ export async function runStep<J extends Job>(
 		const meter = { cacheRead: 0, prompt: 0, estimate: false };
 		// Null while the controller runs, since it guards the jobs; the budget once `finish` runs.
 		let finishBudget: number | null = null;
-		const source = markFakeUse(workspace, cli.engines);
+		const source = workspaceEngines(cli, workspace);
 		const metered: EngineProvider = (id) => {
 			const availability = source(id);
 			if (availability.kind === "unavailable") return availability;
@@ -86,6 +89,8 @@ export async function runStep<J extends Job>(
 		const engines = budgetGuard(metered, store, () => finishBudget);
 
 		const step = build(runId, engines);
+		// The generation the step was built at: `build` is synchronous, so nothing moved it since.
+		const generation = store.clearance();
 		// Each job's last error, dropped when a retry succeeds. Aborted jobs and errors that
 		// pause the run (the pause reason says why) are not failures.
 		const failures = new Map<string, JobFailure>();
@@ -154,9 +159,12 @@ export async function runStep<J extends Job>(
 			lastBatch = batch;
 			const { state } = snapshot;
 			if (state.kind === "paused" && lastState !== "paused") {
-				if (cli.isTty) rebuild();
+				const clearance =
+					state.reason.kind === "engine" && state.reason.error === "clearance-changed";
+				if (cli.isTty && !clearance) rebuild();
 				else {
-					// Nobody can press r: end the run here (the EPUB is rebuilt at the end); the next invocation resumes.
+					// Nobody can press r, or resuming cannot help: end the run here (the EPUB is
+					// rebuilt at the end); the next invocation resumes.
 					pausedFor = state.reason;
 					queueMicrotask(() => controller.stop());
 				}
@@ -176,7 +184,11 @@ export async function runStep<J extends Job>(
 		if (final.budgetUsd !== workspace.config.budgetUsd) {
 			workspace.saveConfig({ ...workspace.config, budgetUsd: final.budgetUsd });
 		}
-		if (final.state.kind === "finished" && step.finish) {
+		// A job may raise the generation with no later attempt left for the gate to stop.
+		if (final.state.kind === "finished" && store.clearance() !== generation) {
+			const message = store.clearanceReason() ?? "the clearance changed";
+			pausedFor = { kind: "engine", error: "clearance-changed", message };
+		} else if (final.state.kind === "finished" && step.finish) {
 			finishBudget = final.budgetUsd;
 			const before = store.totalSpendUsd();
 			try {

@@ -25,6 +25,8 @@ export type EngineRequest = {
 	maxOutputTokens: number;
 	/** Cache lifetime for `prefix`: 5m/1h on Anthropic, 30m/12h on OpenAI. */
 	cacheTtl: "short" | "long";
+	/** The clearance generation read before anything in this request was built. */
+	generation: number;
 };
 
 /** What every completed call reports, whatever its outcome. */
@@ -54,7 +56,8 @@ export type EngineResult = Billed &
  * - rate-limited, overloaded: the provider wants us to slow down.
  * - aborted: we cancelled it (stop).
  * - invalid-request: the provider rejected this request (bad parameter, prompt too long).
- * - transient: network or server error left after retries (withRetries; translate and eval retry in their worker so each attempt is rebuilt).
+ * - transient: network or server error left after retries (the clearance gate retries every purpose).
+ * - clearance-changed: the clearance generation moved after the request was built (ADR 0001).
  */
 export type EngineErrorKind =
 	| "credit-exhausted"
@@ -64,13 +67,15 @@ export type EngineErrorKind =
 	| "overloaded"
 	| "aborted"
 	| "invalid-request"
-	| "transient";
+	| "transient"
+	| "clearance-changed";
 
 /** Kinds that pause the whole run instead of failing one chapter. */
 export const PAUSING_KINDS = [
 	"credit-exhausted",
 	"spend-limit",
 	"auth",
+	"clearance-changed",
 ] as const satisfies readonly EngineErrorKind[];
 
 /** Extra facts about a failure, for logs and backoff. */

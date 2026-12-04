@@ -33,13 +33,13 @@ Shows the status line and accepts the key controls; run it again to resume.
 			requireEngine(cli, config.cheap);
 			requireEngine(cli, config.translate);
 			const holdout = holdoutFlag ?? config.holdout;
-			// Groups left out because a raw chapter is blocked or unchecked; read after the run,
-			// since the step rechecks before every call.
-			let skippedSoFar = () => 0;
+			// Read after the run: groups left out because a raw chapter is blocked or unchecked,
+			// and why a stale glossary was rebuilt.
+			let built: { skipped: number; rebuilt: string | null } = { skipped: 0, rebuilt: null };
 			const outcome = await runStep(
 				(runId, engines) => {
 					const step = learnStep(workspace, engines, runId, { holdout });
-					skippedSoFar = () => step.skipped;
+					built = step;
 					return step;
 				},
 				{
@@ -50,7 +50,7 @@ Shows the status line and accepts the key controls; run it again to resume.
 					concurrency: config.concurrency,
 				},
 			);
-			const skipped = skippedSoFar();
+			const { skipped, rebuilt } = built;
 			if (skipped > 0) {
 				print(
 					cli,
@@ -59,6 +59,12 @@ Shows the status line and accepts the key controls; run it again to resume.
 			}
 			const code = reportOutcome(cli, "learn", outcome);
 			if (outcome.kind === "finished") {
+				if (rebuilt !== null) {
+					print(
+						cli,
+						`The glossary was rebuilt because ${rebuilt}. Entries with "origin": "manual" were kept; other hand edits were not.`,
+					);
+				}
 				const learned = workspace.loadLearned();
 				print(
 					cli,

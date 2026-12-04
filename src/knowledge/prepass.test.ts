@@ -1,11 +1,21 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
 import type { Workspace } from "../core/store.ts";
-import type { GlossaryEntry } from "../core/types.ts";
-import { EngineError } from "../engines/engine.ts";
+import type { GlossaryEntry, Term } from "../core/types.ts";
+import { EngineError, type EngineRequest } from "../engines/engine.ts";
 import type { FakeReply } from "../engines/fake.ts";
-import { NOTES_SCHEMA, prepassStep } from "./index.ts";
+import { clearanceGate } from "../engines/gate.ts";
+import { createRunController } from "../run/controller.ts";
+import {
+	learnStep,
+	NOTES_SCHEMA,
+	prepassStep,
+	STYLE_SCHEMA,
+	TERMS_SCHEMA,
+	VOICES_SCHEMA,
+} from "./index.ts";
 import { contentCheck } from "./prepass.ts";
-import { fakeProvider, oneToOneBook, runStep, tempWorkspace } from "./test-books.ts";
+import { fakeProvider, LANGUAGES, oneToOneBook, runStep, tempWorkspace } from "./test-books.ts";
 
 const wangMing: GlossaryEntry = {
 	source: "王明",
@@ -21,7 +31,6 @@ const wangMing: GlossaryEntry = {
 	chapterCount: 8,
 	firstSeen: 1,
 	note: null,
-	basis: [],
 };
 
 const notesReply = JSON.stringify({
@@ -39,10 +48,18 @@ beforeEach(() => {
 	({ workspace, cleanup } = tempWorkspace("zh"));
 	// 10 translated chapters, 4 untranslated; holdout starts at raw 9.
 	oneToOneBook(workspace, 10, 4);
-	workspace.saveLearned({ glossary: { version: 1, sourceLang: "zh", entries: [wangMing] } });
-	workspace.store.setMeta("holdout_raw_from", "9");
+	workspace.saveLearned(
+		{ glossary: { version: 1, sourceLang: "zh", entries: [wangMing] } },
+		workspace.store.clearance(),
+	);
+	workspace.store.setHoldout(9);
 });
-afterEach(() => cleanup());
+// Extra workspaces a test makes for itself.
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+	cleanup();
+	for (const done of cleanups.splice(0)) done();
+});
 
 const signal = new AbortController().signal;
 
@@ -54,7 +71,8 @@ describe("prepassStep", () => {
 			terms: [],
 			contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
 			model: "claude-haiku-5-5",
-			basis: [],
+			generation: workspace.store.clearance(),
+			promptHash: null,
 		});
 		const { fake, engines } = fakeProvider({ respond: () => ({ kind: "ok", text: notesReply }) });
 		const step = prepassStep(workspace, engines, workspace.store.startRun("prepass"), null);
@@ -82,7 +100,8 @@ describe("prepassStep", () => {
 		expect(notes.find((n) => n.rawIndex === 4)).toMatchObject({
 			summary: "Wang Ming trains with his master.",
 			model: "claude-haiku-5-5",
-			basis: [{ from: 4, to: 4 }],
+			generation: workspace.store.clearance(),
+			promptHash: expect.stringMatching(/^[0-9a-f]{64}$/),
 		});
 		const [spend] = workspace.store.spendByPurpose();
 		expect(spend).toMatchObject({ purpose: "prepass", calls: 10 });
@@ -105,26 +124,21 @@ describe("prepassStep", () => {
 			minorsInSexualContent: false,
 			checkRefused: false,
 		} as const;
-		const save = (
-			rawIndex: number,
-			basis: { from: number; to: number }[] | null,
-			flagged = false,
-		) =>
+		const save = (rawIndex: number, generation: number | null, flagged = false) =>
 			workspace.store.saveNotes({
 				rawIndex,
 				summary: `old ${rawIndex}`,
 				terms: [],
 				contentFlags: { ...clean, minorsInSexualContent: flagged },
 				model: "claude-haiku-5-5",
-				basis,
+				generation,
+				promptHash: null,
 			});
-		save(2, [{ from: 2, to: 2 }], true); // flagged: never asked again
-		save(5, [{ from: 5, to: 5 }]); // cleared: done
-		save(6, [
-			{ from: 6, to: 6 },
-			{ from: 2, to: 2 },
-		]); // built from flagged chapter 2's entry
-		save(7, null); // saved before notes had a basis
+		const now = workspace.store.clearance();
+		save(2, now, true); // flagged: never asked again
+		save(5, now); // current: done
+		save(6, now - 1); // stale: built before the generation moved
+		save(7, null); // saved before schema 3
 		const { engines } = fakeProvider({ respond: () => ({ kind: "ok", text: notesReply }) });
 		const step = prepassStep(workspace, engines, workspace.store.startRun("prepass"), {
 			from: 2,
@@ -213,7 +227,12 @@ describe("prepassStep", () => {
 					? { kind: "refusal" }
 					: { kind: "ok", text: notesReply },
 		});
-		const check = contentCheck(workspace, fake, workspace.store.startRun("learn"));
+		const check = contentCheck(
+			workspace,
+			fake,
+			workspace.store.startRun("learn"),
+			workspace.store.clearance(),
+		);
 		await check.checkRange({ from: 11, to: 13 }, signal);
 		expect(fake.calls).toHaveLength(3);
 		expect([11, 12, 13].map((n) => workspace.store.getNotes(n) !== null)).toEqual([
@@ -252,5 +271,234 @@ describe("prepassStep", () => {
 		const engines = () =>
 			({ kind: "unavailable", id: "openai-api", reason: "OPENAI_API_KEY is not set" }) as const;
 		expect(() => prepassStep(workspace, engines, 1, null)).toThrow(/OPENAI_API_KEY is not set/);
+	});
+});
+
+describe("prepass under the clearance generation", () => {
+	const reply = (terms: Term[], minors = false) =>
+		JSON.stringify({
+			summary: "Notes.",
+			terms,
+			contentFlags: { sexualContent: minors ? "explicit" : "none", minorsInSexualContent: minors },
+		});
+	const chapterOf = (request: EngineRequest) => Number(/^Chapter (\d+):/.exec(request.body)?.[1]);
+	// Clean notes with `notesTerms` of each chapter, `termsFor` of each learn group, a style
+	// guide, and a voice per character asked for.
+	const responder =
+		(
+			notesTerms: (rawIndex: number) => Term[] = () => [],
+			termsFor: (rawFrom: number) => Term[] = () => LANGUAGES.zh.terms,
+		) =>
+		(request: EngineRequest): FakeReply => {
+			if (request.json === NOTES_SCHEMA) {
+				return { kind: "ok", text: reply(notesTerms(chapterOf(request))) };
+			}
+			if (request.json === TERMS_SCHEMA) {
+				const rawFrom = Number(/^Source chapters (\d+)/.exec(request.body)?.[1]);
+				return { kind: "ok", text: JSON.stringify({ terms: termsFor(rawFrom) }) };
+			}
+			if (request.json === STYLE_SCHEMA) {
+				return { kind: "ok", text: '{"styleGuide":"Plain.","examples":[]}' };
+			}
+			if (request.json === VOICES_SCHEMA) {
+				const sources = [...request.body.matchAll(/^## (\S+) →/gmu)].map((m) => m[1]);
+				const voices = sources.map((source) => ({ source, name: "Someone", voice: "Blunt." }));
+				return { kind: "ok", text: JSON.stringify({ voices }) };
+			}
+			throw new Error(`unexpected request ${request.purpose}`);
+		};
+	const learn = (ws: Workspace, respond: ReturnType<typeof responder>) => {
+		const { fake, engines } = fakeProvider({ respond });
+		return runStep(learnStep(ws, engines, ws.store.startRun("learn"), { holdout: 2 })).then(
+			() => fake,
+		);
+	};
+	const prepass = (
+		ws: Workspace,
+		respond: ReturnType<typeof responder>,
+		range = { from: 11, to: 14 },
+	) => {
+		const { fake, engines } = fakeProvider({ respond });
+		return runStep(prepassStep(ws, engines, ws.store.startRun("prepass"), range)).then(() => fake);
+	};
+	const flag = (ws: Workspace, rawIndex: number) => {
+		const notes = ws.store.getNotes(rawIndex);
+		if (!notes) throw new Error(`no notes for raw chapter ${rawIndex}`);
+		ws.store.saveNotes({
+			...notes,
+			contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+		});
+	};
+	const sent = (request: EngineRequest) => `${request.prefix}\n${request.body}`;
+
+	test("A18: a training chapter flagged during a backoff stops the prepass with no retry", async () => {
+		await learn(workspace, responder());
+		expect(workspace.loadLearned()?.glossary.entries.map((e) => e.rendering)).toContain(
+			"Wang Ming",
+		);
+		const transient = new EngineError("transient", "reset", { engine: "claude-api" });
+		const { fake, engines } = fakeProvider({
+			respond: (request, call) => {
+				if (call > 0) return responder()(request);
+				flag(workspace, 3);
+				return { kind: "error", error: transient };
+			},
+		});
+		const gated = clearanceGate(engines, workspace.store, 0);
+		const step = prepassStep(workspace, gated, workspace.store.startRun("prepass"), {
+			from: 11,
+			to: 12,
+		});
+		expect(step.jobs.map((j) => j.id)).toEqual(["raw:11", "raw:12"]);
+		for (const job of step.jobs) {
+			await expect(step.worker(job, signal)).rejects.toMatchObject({
+				kind: "clearance-changed",
+				message: "raw chapter 3 was flagged for sexual content involving minors",
+			});
+		}
+		expect(fake.calls).toHaveLength(1);
+		expect(fake.calls[0]?.prefix).toContain("Wang Ming");
+	});
+
+	test("A22: a prepass needs a current bundle, and merges a flagged chapter's alias as its own entry", async () => {
+		// Group 3 alone names H, with alias 甲.
+		const h: Term = {
+			source: "秘名",
+			rendering: "Hidden",
+			type: "character",
+			gender: "male",
+			aliases: ["甲"],
+		};
+		const termsFor = (rawFrom: number) =>
+			rawFrom === 3 ? [...LANGUAGES.zh.terms, h] : LANGUAGES.zh.terms;
+		await learn(
+			workspace,
+			responder(() => [], termsFor),
+		);
+		expect(
+			workspace.loadLearned()?.glossary.entries.find((e) => e.source === h.source)?.origin,
+		).toBe("human");
+		flag(workspace, 3);
+		const before = readFileSync(workspace.paths.glossary, "utf8");
+		const { engines } = fakeProvider({ respond: responder() });
+		expect(() => prepassStep(workspace, engines, 1, null)).toThrow(
+			/out of date: raw chapter 3 was flagged/,
+		);
+		expect(readFileSync(workspace.paths.glossary, "utf8")).toBe(before);
+
+		await learn(
+			workspace,
+			responder(() => [], termsFor),
+		);
+		expect(workspace.loadLearned()?.glossary.entries.map((e) => e.source)).not.toContain(h.source);
+		const jia: Term = {
+			source: "甲",
+			rendering: "Jia",
+			type: "character",
+			gender: "male",
+			aliases: [],
+		};
+		const fake = await prepass(
+			workspace,
+			responder((n) => (n === 11 ? [jia] : [])),
+		);
+		for (const call of fake.calls) expect(sent(call)).not.toContain(h.rendering);
+		const entries = workspace.loadLearned()?.glossary.entries ?? [];
+		expect(entries.map((e) => e.source)).not.toContain(h.source);
+		expect(entries.find((e) => e.source === "甲")).toMatchObject({
+			rendering: "Jia",
+			origin: "prepass",
+			status: "provisional",
+		});
+	});
+
+	test("restamp: notes whose prompt is unchanged are made current without a call", async () => {
+		const { workspace: ws, cleanup: done } = tempWorkspace("zh");
+		cleanups.push(done);
+		oneToOneBook(ws, 10, 22);
+		await learn(ws, responder());
+		const twenty = { from: 11, to: 30 };
+		await prepass(ws, responder(), { from: 11, to: 32 });
+		const current = () =>
+			ws.store.listNotes(twenty).filter((n) => n.generation === ws.store.clearance()).length;
+		expect(current()).toBe(20);
+
+		// A flag outside training and outside the span; learn replays its cached replies.
+		flag(ws, 31);
+		expect(current()).toBe(0);
+		expect((await learn(ws, responder())).calls).toHaveLength(0);
+		expect((await prepass(ws, responder(), twenty)).calls).toHaveLength(0);
+		expect(current()).toBe(20);
+
+		// Another flag, then a hand-changed human rendering: every prompt changes.
+		flag(ws, 32);
+		await learn(ws, responder());
+		const glossary = JSON.parse(readFileSync(ws.paths.glossary, "utf8"));
+		for (const entry of glossary.entries)
+			if (entry.source === "王明") entry.rendering = "King Ming";
+		writeFileSync(ws.paths.glossary, JSON.stringify(glossary));
+		expect((await prepass(ws, responder(), twenty)).calls).toHaveLength(20);
+		expect(current()).toBe(20);
+	});
+
+	test("restamp: notes learn checked with an empty glossary are made current without a call", async () => {
+		const { workspace: ws, cleanup: done } = tempWorkspace("zh");
+		cleanups.push(done);
+		oneToOneBook(ws, 10, 4);
+		await learn(ws, responder());
+		const training = { from: 4, to: 8 };
+		const current = () =>
+			ws.store.listNotes(training).filter((n) => n.generation === ws.store.clearance()).length;
+		expect(current()).toBe(5);
+
+		// Learn sent these with no bundle current; the prepass would now send the human glossary.
+		await prepass(ws, responder(), { from: 14, to: 14 });
+		flag(ws, 14);
+		await learn(ws, responder());
+		expect((await prepass(ws, responder(), training)).calls).toHaveLength(0);
+		expect(current()).toBe(5);
+	});
+
+	test("a re-asked chapter that comes back flagged raises the generation and pauses the run", async () => {
+		await learn(workspace, responder());
+		await prepass(workspace, responder(), { from: 11, to: 13 });
+		flag(workspace, 3);
+		await learn(workspace, responder());
+		// The owner edits the glossary, so the prepass asks every stale chapter again.
+		const glossary = JSON.parse(readFileSync(workspace.paths.glossary, "utf8"));
+		for (const entry of glossary.entries)
+			if (entry.source === "王明") entry.rendering = "King Ming";
+		writeFileSync(workspace.paths.glossary, JSON.stringify(glossary));
+		const generation = workspace.store.clearance();
+		const { fake, engines } = fakeProvider({
+			respond: (request) => ({ kind: "ok", text: reply([], chapterOf(request) === 11) }),
+		});
+		const step = prepassStep(workspace, clearanceGate(engines, workspace.store, 0), 1, {
+			from: 11,
+			to: 13,
+		});
+		expect(step.jobs).toHaveLength(3);
+		const controller = createRunController({
+			...step,
+			concurrency: 1,
+			budgetUsd: null,
+			spentBeforeUsd: 0,
+			maxAttempts: 2,
+		});
+		const run = controller.start();
+		for (let i = 0; i < 200 && controller.snapshot().state.kind !== "paused"; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 1));
+		}
+		expect(controller.snapshot().state).toMatchObject({
+			kind: "paused",
+			reason: { kind: "engine", error: "clearance-changed" },
+		});
+		controller.stop();
+		await run;
+		expect(workspace.store.clearance()).toBe(generation + 1);
+		expect(workspace.store.clearanceReason()).toBe(
+			"raw chapter 11 was flagged for sexual content involving minors",
+		);
+		expect(fake.calls.map(chapterOf)).toEqual([11]);
 	});
 });

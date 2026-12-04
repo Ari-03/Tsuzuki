@@ -100,7 +100,8 @@ export async function align(
 	let skipped = 0;
 	if (options.verify && engine) {
 		const { runId, signal } = options.verify;
-		const check = contentCheck(workspace, engine, runId);
+		const generation = store.clearance();
+		const check = contentCheck(workspace, engine, runId, generation);
 		// Known not sendable from notes already stored; unchecked groups stay candidates.
 		const knownBlocked = (range: ChapterRange) =>
 			store.listNotes(range).some((notes) => !isClean(notes));
@@ -143,6 +144,7 @@ export async function align(
 						json: SAME_SCHEMA,
 						maxOutputTokens: config.maxOutputTokens,
 						cacheTtl: config.cacheTtl,
+						generation,
 					}),
 					signal,
 				);

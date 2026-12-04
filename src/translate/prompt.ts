@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import type {
 	Chapter,
+	ChapterNotes,
 	ChapterPrompt,
 	GlossaryEntry,
 	Learned,
@@ -12,7 +13,6 @@ import type {
 	QcFinding,
 	SourceLang,
 } from "../core/types.ts";
-import { basisOf, type ClearedNotes, chapterBasis, joinBasis } from "../knowledge/index.ts";
 import { matchGlossary } from "../text/index.ts";
 
 const LANGUAGE: Record<SourceLang, string> = { zh: "Chinese", ko: "Korean", ja: "Japanese" };
@@ -73,7 +73,7 @@ export function buildPrefix(
 
 /**
  * Everything that goes into one chapter's prompt. `summaries` are the previous
- * chapters' notes, only those whose basis is cleared (`contextOf`).
+ * chapters' notes, only those that are current (`contextOf`).
  */
 export type ChapterPromptInput = {
 	prefix: string;
@@ -82,7 +82,7 @@ export type ChapterPromptInput = {
 	config: NovelConfig;
 	chapter: Chapter;
 	previous: Chapter | null;
-	summaries: ClearedNotes[];
+	summaries: ChapterNotes[];
 	/**
 	 * Findings of the last attempt, for `--retry-flagged` (`retryFindingsOf`).
 	 * Empty otherwise. A glossary-missing finding is repeated only for an entry
@@ -96,9 +96,7 @@ export type ChapterPromptInput = {
  * The per-chapter prompt: matched glossary entries not in the core, the story
  * so far, the end of the previous raw chapter, the chapter, and for a retry the
  * problems of the last attempt. Empty sections are left out, and so is a
- * glossary finding for a rendering `learned` no longer has. `basis` joins
- * the chapter, the previous chapter when its tail is sent, the summaries'
- * bases and those of everything `learned` puts in the prefix or the body.
+ * glossary finding for a rendering `learned` no longer has.
  */
 export function buildChapterPrompt(input: ChapterPromptInput): ChapterPrompt {
 	const { learned, config, chapter, previous } = input;
@@ -137,15 +135,6 @@ export function buildChapterPrompt(input: ChapterPromptInput): ChapterPrompt {
 		prefixHash: input.prefixHash,
 		body: `${sections.join("\n\n")}\n`,
 		matched,
-		basis: joinBasis(
-			chapterBasis(chapter.index),
-			previous && tail.trim().length > 0 ? chapterBasis(previous.index) : [],
-			...notes.map((n) => n.basis),
-			...[...coreEntries, ...extra].map(basisOf),
-			learned.styleGuide && learned.styleBasis ? learned.styleBasis : [],
-			...learned.examples.map((e) => [e.raw]),
-			...learned.voices.map((v) => v.basis),
-		),
 	};
 }
 

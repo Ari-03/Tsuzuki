@@ -61,7 +61,7 @@ The correction: S28 is not only a concurrency case (see the last bullet under G1
 |---|---|
 | S4: `align --verify` pays again after a budget stop | Root cause is worse than S4: every `align` run recomputes from scratch and discards saved `manual` and `verified` groups. Fixed by R3. |
 | S9: concurrent invocations | **Fix before use (R2).** Reproduced: a second `translate` started 0.5 s after the first made 9 paid calls for chapters the first was already translating (19 calls for 10 chapters). Two started at the same instant: one dies with a bare `database is locked`. |
-| S13: prepass notes and eval rows after a holdout change | Accept as a known limit. Notes do not depend on the split, and eval rows are matched by the current holdout. |
+| S13: prepass notes and eval rows after a holdout change | Closed by ADR 0001. A holdout change raises the clearance generation, so notes and eval rows become stale: `translate`, `eval` and `prepass` stop until `learn` and `prepass` have run again, and eval rows from before the change are translated again. |
 | S21: old dev schema | Accept. No owner data exists in an old schema. |
 | S25: refusal flag and blocked row not in one transaction | Accept. A crash between the two leaves the chapter flagged, so the next run blocks it without a call. It fails closed; the only loss is that refused call's ledger row. |
 
@@ -131,4 +131,4 @@ Test: `createEngine("claude-api", {})` with an empty config folder is `unavailab
 
 ## Known limits accepted
 
-S13, S21 and S25 as above. PID reuse can make a stale lock look live (delete `tsuzuki.lock` by hand). Derived data (glossary entries, style guide, examples, voice sheets, notes, retry findings) records a `basis` of raw chapter ranges and is sent only while that basis is sendable (`src/knowledge/sendable.ts`); data saved without a basis is withheld until `learn` or `prepass` rebuilds it. A group's human text is cleared by its own raw range only, so a misaligned group is as safe as its alignment (H7, ARCHITECTURE section 10).
+S21 and S25 as above. PID reuse can make a stale lock look live (delete `tsuzuki.lock` by hand). Derived data is sent only while its clearance generation is current (ADR 0001). Any clean chapter that is flagged or refused, any reimport that changes text, and any change to the alignment or the holdout makes all of it stale. `translate`, `eval` and `prepass` then stop until `tsuzuki learn` and `tsuzuki prepass` have run again, which replays cached replies. A request the provider already holds when a flag lands cannot be recalled. Eval rows from before a change are translated again. A `--retry-flagged` run after a change goes without the note for rows saved before it. Hand edits to glossary entries not marked `manual` are lost when learn rebuilds a stale bundle. A group's human text is cleared by its own raw range only, so a misaligned group is as safe as its alignment (H7, ARCHITECTURE section 10).

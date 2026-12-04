@@ -3,7 +3,7 @@
 import type { Store } from "../core/store.ts";
 import type { AlignmentGroup } from "../core/types.ts";
 
-/** Meta key `learn` writes: the first raw index of the holdout. */
+/** Meta key `learn` records through `Store.setHoldout`: the first raw index of the holdout. */
 export const HOLDOUT_META_KEY = "holdout_raw_from";
 
 /**

@@ -67,6 +67,7 @@ function stateText(snapshot: RunSnapshot): string {
 /**
  * Why the run paused, in plain words, starting with "paused". `interactive`
  * adds the keys to press; otherwise it says how to continue from the shell.
+ * A `clearance-changed` pause reads the same either way: no key can fix it.
  */
 export function describePause(reason: PauseReason, interactive: boolean): string {
 	const again = "run the command again";
@@ -80,6 +81,9 @@ export function describePause(reason: PauseReason, interactive: boolean): string
 				? `paused: budget reached (${formatUsd(reason.budgetUsd)}). Press b to raise it, r to resume, s to quit.`
 				: `paused: budget reached (${formatUsd(reason.spentUsd)} spent of ${formatUsd(reason.budgetUsd)}). Raise it with --budget and ${again}.`;
 		case "engine": {
+			if (reason.error === "clearance-changed") {
+				return `paused: ${reason.message}. What was learned and noted before that is out of date and is not sent. Run \`tsuzuki learn\`, then \`tsuzuki prepass\`, then run this command again.`;
+			}
 			const trouble = ENGINE_TROUBLE[reason.error] ?? `the engine failed (${reason.error})`;
 			const then = interactive ? "Then press r to resume, or s to quit." : `Then ${again}.`;
 			return `paused: ${trouble} (${reason.message}). ${then}`;

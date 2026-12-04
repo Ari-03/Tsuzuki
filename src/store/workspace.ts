@@ -7,18 +7,18 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Workspace, WorkspacePaths } from "../core/store.ts";
 import {
-	type Basis,
 	type Book,
 	DEFAULT_CONFIG,
 	type ExamplePassage,
 	type Glossary,
-	type Learned,
 	type NovelConfig,
+	type SavedLearned,
 	type VoiceSheet,
 } from "../core/types.ts";
 import { parseConfig } from "./config.ts";
@@ -26,6 +26,13 @@ import { openStore } from "./db.ts";
 
 /** Length ratio used before learn has measured one. */
 const DEFAULT_LENGTH_RATIO = 3;
+
+/**
+ * Meta key holding the clearance generation `learned/` was stamped at (ADR 0001).
+ * The Store has no delete, so an unstamped bundle holds a value that is not a number.
+ */
+const LEARNED_GENERATION = "learned_generation";
+const UNSTAMPED = "none";
 
 /** File-system-safe name for the book's EPUB. Keeps CJK letters; falls back to "book". */
 function slugify(title: string): string {
@@ -51,7 +58,6 @@ export function workspacePaths(dir: string, title = "book"): WorkspacePaths {
 		learnedDir,
 		glossary: join(learnedDir, "glossary.json"),
 		styleGuide: join(learnedDir, "style-guide.md"),
-		styleBasis: join(learnedDir, "style-basis.json"),
 		examples: join(learnedDir, "examples.json"),
 		voices: join(learnedDir, "voices.json"),
 		learnedStats: join(learnedDir, "stats.json"),
@@ -186,8 +192,9 @@ function createWorkspace(root: string, initial: NovelConfig, onClose = () => {})
 	let config = initial;
 	const store = openStore(workspacePaths(root).database);
 	const paths = () => workspacePaths(root, config.book.title);
+	// Anything but a file (a directory a failed save left, say) reads as absent.
 	const readJson = <T>(path: string, fallback: T): T =>
-		existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : fallback;
+		existsSync(path) && statSync(path).isFile() ? JSON.parse(readFileSync(path, "utf8")) : fallback;
 
 	return {
 		get paths() {
@@ -211,27 +218,31 @@ function createWorkspace(root: string, initial: NovelConfig, onClose = () => {})
 			const examples: ExamplePassage[] = readJson(p.examples, []);
 			const voices: VoiceSheet[] = readJson(p.voices, []);
 			const stats: { lengthRatio?: number } = readJson(p.learnedStats, {});
-			const styleBasis: Basis | null = readJson(p.styleBasis, null);
+			const stamp = store.getMeta(LEARNED_GENERATION) ?? UNSTAMPED;
 			return {
 				glossary,
 				styleGuide: existsSync(p.styleGuide) ? readFileSync(p.styleGuide, "utf8") : "",
-				styleBasis,
 				examples,
 				voices,
 				lengthRatio: stats.lengthRatio ?? DEFAULT_LENGTH_RATIO,
-			} satisfies Learned;
+				generation: /^\d+$/.test(stamp) ? Number(stamp) : null,
+			} satisfies SavedLearned;
 		},
 
-		saveLearned(learned) {
+		// Unstamped from before the first write until after the last, so a failure in
+		// between leaves the whole bundle stale (ADR 0001, A20).
+		saveLearned(learned, generation) {
 			const p = paths();
+			store.setMeta(LEARNED_GENERATION, UNSTAMPED);
+			rmSync(join(p.learnedDir, "style-basis.json"), { force: true });
 			if (learned.glossary) writeJson(p.glossary, learned.glossary);
 			if (learned.styleGuide !== undefined) writeFileAtomicSync(p.styleGuide, learned.styleGuide);
-			if (learned.styleBasis !== undefined) writeJson(p.styleBasis, learned.styleBasis);
 			if (learned.examples) writeJson(p.examples, learned.examples);
 			if (learned.voices) writeJson(p.voices, learned.voices);
 			if (learned.lengthRatio !== undefined) {
 				writeJson(p.learnedStats, { lengthRatio: learned.lengthRatio });
 			}
+			store.setMeta(LEARNED_GENERATION, String(generation));
 		},
 
 		close() {

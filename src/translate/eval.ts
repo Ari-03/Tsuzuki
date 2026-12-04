@@ -15,7 +15,7 @@ import type {
 import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import { EngineError, type EngineProvider, type JsonSchema } from "../engines/engine.ts";
 import { chapterFileName } from "../ingest/index.ts";
-import { isCleared, isSendable } from "../knowledge/index.ts";
+import { isSendable } from "../knowledge/index.ts";
 import { chrF, matchGlossary, stripRuby } from "../text/index.ts";
 import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
 import { describeFinding } from "./prompt.ts";
@@ -66,11 +66,13 @@ export type EvalRow = {
 
 /**
  * Options of `writeEvalReport`. Only rows requested with `choice` are scored.
- * `judge` null skips the paid judge calls.
+ * `judge` null skips the paid judge calls. `generation` is the eval step's
+ * clearance generation: only rows built at it are sent to the judge.
  */
 export type EvalReportOptions = {
 	choice: ModelChoice;
 	judge: { engines: EngineProvider; choice: ModelChoice; signal: AbortSignal } | null;
+	generation: number;
 };
 
 const JUDGE_PREFIX = `You review an English machine translation of a web novel chapter against the source text and the human fan translation of the same chapter.
@@ -146,8 +148,8 @@ const num = (value: number | null, digits = 2) => (value === null ? "–" : valu
  * with `options.choice`, and writes `eval/report-<runId>.md` and one
  * `eval/<runId>/NNNN.md` per aligned group (named by its first raw chapter).
  * With `judge`, asks the judge model once about every group whose raw
- * chapters all have text and are sendable, and whose eval rows' bases (what
- * their prompts were built from, which the output may echo) are cleared; it
+ * chapters all have text and are sendable, and whose eval rows were all built
+ * at `options.generation` (their output may echo their prompts); it
  * records those calls in the ledger as `eval-judge`. A group that fails either
  * test is never sent, with or without text; its verdict is `failed` with the
  * reason, and the report lists it under "Judge failures" even when none of its
@@ -159,6 +161,7 @@ export async function writeEvalReport(
 	options: EvalReportOptions,
 ): Promise<{ reportPath: string; rows: EvalRow[] }> {
 	const { store, config, paths } = workspace;
+	const { generation } = options;
 	const glossary = workspace.loadLearned()?.glossary ?? null;
 	const alignment = store.getAlignment();
 	const rawCount = store.chapterCount("raw");
@@ -182,8 +185,8 @@ export async function writeEvalReport(
 		const groupRows: EvalRow[] = [];
 		const sources: string[] = [];
 		const machine: (string | null)[] = [];
-		// Every row with text must have a cleared basis before its text is sent.
-		let machineCleared = true;
+		// Every row must be current before the group is sent.
+		let current = true;
 		for (const rawIndex of rangeOf(raw.from, raw.to)) {
 			const found = store.currentTranslation(rawIndex, "eval");
 			const translation = found && sameChoice(found.requested, options.choice) ? found : null;
@@ -195,13 +198,8 @@ export async function writeEvalReport(
 					? translation.text
 					: null;
 			machine.push(text);
-			if (
-				(translation?.status === "done" || translation?.status === "flagged") &&
-				!isCleared(store, translation.basis)
-			) {
-				machineCleared = false;
-			}
 			if (!translation) continue;
+			if (translation.generation !== generation) current = false;
 			translations.push(translation);
 			const findings =
 				translation.status === "done" || translation.status === "flagged"
@@ -238,11 +236,9 @@ export async function writeEvalReport(
 		}
 		// Tested before completeness and before rows, so a blocked or unchecked group (no
 		// text, or no row at all) still shows as not sent. A saved eval translation is no
-		// clearance: notes flagged after it are honoured, and so is its prompt's basis.
+		// clearance: notes flagged after it are honoured, and so is its stamp.
 		const unsent =
-			judge !== null &&
-			judgeEngine?.kind === "ready" &&
-			(!isSendable(store, raw) || !machineCleared);
+			judge !== null && judgeEngine?.kind === "ready" && (!isSendable(store, raw) || !current);
 		if (groupRows.length === 0) {
 			if (unsent) unsentGroups.push(raw);
 			continue;
@@ -275,6 +271,7 @@ export async function writeEvalReport(
 						json: JUDGE_SCHEMA,
 						maxOutputTokens: JUDGE_MAX_OUTPUT_TOKENS,
 						cacheTtl: config.cacheTtl,
+						generation,
 					}),
 					judge.signal,
 				);

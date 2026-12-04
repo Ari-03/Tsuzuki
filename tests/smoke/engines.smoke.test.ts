@@ -51,6 +51,7 @@ async function smokeTest(choice: ModelChoice) {
 		prefix: PREFIX,
 		maxOutputTokens: 2_000,
 		cacheTtl: "short",
+		generation: 1,
 	} as const;
 
 	const plain = await engine.complete(

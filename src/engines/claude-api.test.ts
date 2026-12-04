@@ -138,6 +138,7 @@ function request(overrides: Partial<EngineRequest> = {}): EngineRequest {
 		prefix: "You translate Chinese into English.",
 		body: "第一章\n\n你好。",
 		json: null,
+		generation: 1,
 		maxOutputTokens: 8_000,
 		cacheTtl: "short",
 		...overrides,

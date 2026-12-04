@@ -55,6 +55,7 @@ describe("requestFor", () => {
 			json: null,
 			maxOutputTokens: 2_000,
 			cacheTtl: "long",
+			generation: 1,
 		} as const;
 		expect(requestFor(DEFAULT_CONFIG.cheap, parts)).toEqual({
 			...parts,

@@ -13,6 +13,7 @@ import type {
 	LedgerEntry,
 	NovelConfig,
 	Purpose,
+	SavedLearned,
 	Side,
 	Translation,
 } from "./types.ts";
@@ -52,21 +53,31 @@ export interface Store {
 	close(): void;
 
 	/**
-	 * Replaces every chapter on one side. Used by import. A chapter whose hash
-	 * changed or that is gone invalidates the alignment, learned terms, and (raw)
-	 * its notes and current translations; the ledger is kept. A changed or
-	 * removed human chapter also clears meta `holdout_raw_from`, so the next
-	 * learn rebuilds the glossary's human entries.
+	 * Replaces every chapter on one side. Used by import. A chapter whose hash or
+	 * title changed or that is gone invalidates the alignment and (raw) its notes
+	 * and current translations, and raises the clearance generation; the ledger
+	 * is kept. Chapters that are only appended change nothing. A raw text whose
+	 * notes were flagged or refused gets those notes back whenever it returns.
 	 */
 	replaceChapters(side: Side, chapters: Chapter[]): void;
 	chapterCount(side: Side): number;
 	getChapter(side: Side, index: number): Chapter | null;
 	listChapters(side: Side, range?: ChapterRange): ChapterInfo[];
 
-	/** Replaces the whole alignment. Groups are stored in reading order. */
+	/**
+	 * Replaces the whole alignment. Groups are stored in reading order. Raises the
+	 * clearance generation when any group's ranges differ from the stored ones
+	 * (confidence and method do not count).
+	 */
 	saveAlignment(groups: AlignmentGroup[]): void;
 	getAlignment(): AlignmentGroup[];
 
+	/**
+	 * Saves a chapter's notes. Raises the clearance generation when clean notes
+	 * are replaced by notes that are not clean (flagged or check refused). Throws
+	 * when clean notes would replace notes that are not: only a reimport with
+	 * text never flagged clears a flag.
+	 */
 	saveNotes(notes: ChapterNotes): void;
 	getNotes(rawIndex: number): ChapterNotes | null;
 	listNotes(range?: ChapterRange): ChapterNotes[];
@@ -89,7 +100,15 @@ export interface Store {
 	endRun(runId: number, outcome: string): void;
 	listRuns(): RunRecord[];
 
+	/** The clearance generation (ADR 0001). Raised only by the store's own writes. */
+	clearance(): number;
+	/** Why it was last raised, as a clause for messages. Null before the first raise. */
+	clearanceReason(): string | null;
+	/** Records the first holdout raw chapter. Raises the generation when it replaces a different saved value. */
+	setHoldout(rawFrom: number): void;
+
 	getMeta(key: string): string | null;
+	/** Throws for `clearance_generation`, `clearance_reason` and `holdout_raw_from`, which only the store writes. */
 	setMeta(key: string, value: string): void;
 }
 
@@ -101,8 +120,6 @@ export type WorkspacePaths = {
 	learnedDir: string;
 	glossary: string;
 	styleGuide: string;
-	/** The aligned groups the style guide was written from (`Learned.styleBasis`). */
-	styleBasis: string;
 	examples: string;
 	voices: string;
 	/** Numbers measured by learn, e.g. the length ratio. */
@@ -119,9 +136,9 @@ export interface Workspace {
 	readonly store: Store;
 	/** Validates and rewrites `tsuzuki.json`. */
 	saveConfig(config: NovelConfig): void;
-	/** Reads `learned/`. Null until `learn` has run. */
-	loadLearned(): Learned | null;
-	/** Writes the files given in `learned` atomically; files for absent keys are left alone. */
-	saveLearned(learned: Partial<Learned>): void;
+	/** Reads `learned/` with its stamp. Null until learn has run. */
+	loadLearned(): SavedLearned | null;
+	/** Clears the stamp, writes the files for the keys given, then stamps the bundle with `generation`. */
+	saveLearned(learned: Partial<Learned>, generation: number): void;
 	close(): void;
 }
