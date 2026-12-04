@@ -5,7 +5,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
-import type { EngineId } from "../core/types.ts";
+import type { EngineId, Purpose } from "../core/types.ts";
 import { createClaudeApiEngine } from "./claude-api.ts";
 import {
 	type Engine,
@@ -27,7 +27,7 @@ type Env = Record<string, string | undefined>;
  * error on the first call. `openai-api` needs OPENAI_API_KEY.
  * SDK retries are off: both SDKs retry every 429, which would hide a quota
  * error behind several requests. `withRetries` retries only slow-down and
- * transient kinds.
+ * transient kinds, and leaves translate and eval calls to their worker.
  *
  * `TSUZUKI_ENGINE=fake` serves the made-up engine from `fakeEngine` for every
  * id instead, so the CLI can be tried with no keys. `warn` prints its notice.
@@ -159,33 +159,56 @@ function sampleOf(schema: JsonSchema): unknown {
 
 const RETRIED_KINDS = new Set<EngineErrorKind>(["rate-limited", "overloaded", "transient"]);
 const MAX_RETRIES = 4;
+/**
+ * Chapter calls, which `withRetries` passes through untouched: the translate
+ * worker retries them itself with `retrying`, rebuilding every attempt from
+ * what is sendable right then, so a retry never resends context blocked
+ * during the backoff.
+ */
+const REBUILT_PURPOSES = new Set<Purpose>(["translate", "eval"]);
 
 /**
- * Retries `rate-limited`, `overloaded` and `transient` failures up to 4 times,
- * waiting the provider's `retryAfterMs` when it is at most 60 s, else an
- * exponential backoff from `baseDelayMs` (capped at 8 s). Every other kind, including credit, spend-limit and auth errors,
- * surfaces on the first response.
+ * Retries failed calls of every purpose except translate and eval (see
+ * REBUILT_PURPOSES) with `retrying`. Every other kind of error, including
+ * credit, spend-limit and auth errors, surfaces on the first response.
  */
 export function withRetries(engine: Engine, baseDelayMs = 500): Engine {
 	return {
 		id: engine.id,
-		async complete(request, signal) {
-			for (let attempt = 0; ; attempt++) {
-				try {
-					return await engine.complete(request, signal);
-				} catch (error) {
-					if (!(error instanceof EngineError) || !RETRIED_KINDS.has(error.kind)) throw error;
-					if (attempt >= MAX_RETRIES) throw error;
-					const hinted = error.detail.retryAfterMs;
-					const delay =
-						hinted !== undefined && hinted <= 60_000
-							? hinted
-							: Math.min(8000, baseDelayMs * 2 ** attempt);
-					await sleep(delay, signal, engine.id);
-				}
-			}
-		},
+		complete: (request, signal) =>
+			REBUILT_PURPOSES.has(request.purpose)
+				? engine.complete(request, signal)
+				: retrying(() => engine.complete(request, signal), signal, engine.id, baseDelayMs),
 	};
+}
+
+/**
+ * Runs `attempt`, and again after `rate-limited`, `overloaded` and `transient`
+ * EngineErrors, up to 4 retries, waiting the provider's `retryAfterMs` when it
+ * is at most 60 s, else an exponential backoff from `baseDelayMs` (capped at
+ * 8 s). Any other error surfaces at once. `engine` names the engine in the
+ * `aborted` error of a cancelled wait.
+ */
+export async function retrying<T>(
+	attempt: () => Promise<T>,
+	signal: AbortSignal,
+	engine: EngineId,
+	baseDelayMs = 500,
+): Promise<T> {
+	for (let retry = 0; ; retry++) {
+		try {
+			return await attempt();
+		} catch (error) {
+			if (!(error instanceof EngineError) || !RETRIED_KINDS.has(error.kind)) throw error;
+			if (retry >= MAX_RETRIES) throw error;
+			const hinted = error.detail.retryAfterMs;
+			const delay =
+				hinted !== undefined && hinted <= 60_000
+					? hinted
+					: Math.min(8000, baseDelayMs * 2 ** retry);
+			await sleep(delay, signal, engine);
+		}
+	}
 }
 
 // Waits `ms`, rejecting with an `aborted` EngineError if `signal` fires first.

@@ -141,9 +141,13 @@ export function isClean(notes: ChapterNotes | null): boolean {
 /**
  * True only when every raw chapter in `range` has clean notes (section 10).
  * Missing notes mean not sendable: a raw chapter without clean notes is sent
- * to nothing except the content check itself.
+ * to nothing except the content check itself. A range that names no chapter
+ * (reversed, empty or not positive integers) is never sendable, so a malformed
+ * range cannot pass by checking nothing.
  */
 export function isSendable(store: Store, range: ChapterRange): boolean {
+	const { from, to } = range;
+	if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || from > to) return false;
 	for (let index = range.from; index <= range.to; index++) {
 		if (!isClean(store.getNotes(index))) return false;
 	}

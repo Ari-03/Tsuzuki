@@ -430,4 +430,58 @@ describe("learnStep", () => {
 			expect(call.body).not.toContain(humanOpening);
 		}
 	});
+
+	test("a prepass character seen only in a chapter flagged since reaches no request", async () => {
+		const { workspace, cleanup } = tempWorkspace("zh");
+		cleanups.push(cleanup);
+		oneToOneBook(workspace, CHAPTERS, 1);
+		const flagged = CHAPTERS + 1;
+		// A prepass merged raw 11's character while it was clean; raw 11 was flagged since.
+		workspace.saveLearned({
+			glossary: {
+				version: 1,
+				sourceLang: "zh",
+				entries: [
+					{
+						source: "玄冰剑",
+						rendering: "Frost Sword",
+						type: "character",
+						gender: "male",
+						aliases: [],
+						status: "provisional",
+						origin: "prepass",
+						acceptedRenderings: [],
+						reading: null,
+						allowShort: false,
+						chapterCount: 1,
+						firstSeen: flagged,
+						note: null,
+					},
+				],
+			},
+		});
+		workspace.store.saveNotes({
+			rawIndex: flagged,
+			summary: "",
+			terms: [
+				{
+					source: "玄冰剑",
+					rendering: "Frost Sword",
+					type: "character",
+					gender: "male",
+					aliases: [],
+				},
+			],
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
+			model: "claude-haiku-5-5",
+		});
+		const { fake, engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
+		await runStep(learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 }));
+		expect(fake.calls.filter((c) => c.json === VOICES_SCHEMA)).toHaveLength(1);
+		for (const call of fake.calls) {
+			expect(`${call.prefix}\n${call.body}`).not.toContain("玄冰剑");
+			expect(`${call.prefix}\n${call.body}`).not.toContain("Frost Sword");
+		}
+		expect(workspace.loadLearned()?.voices.map((v) => v.source)).not.toContain("玄冰剑");
+	});
 });

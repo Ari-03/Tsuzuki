@@ -39,7 +39,8 @@ export type JudgeOutcome = ({ kind: "scored" } & JudgeScores) | { kind: "failed"
  * One holdout chapter in the eval report. Length ratio, chrF and the judge are
  * scored once per aligned group (all its raw chapters against all its human
  * chapters) and repeated on each of the group's rows; they are null unless
- * every raw chapter of the group has text.
+ * every raw chapter of the group has text. An unsendable group's judge
+ * verdict is `failed` either way.
  */
 export type EvalRow = {
 	rawIndex: number;
@@ -59,7 +60,7 @@ export type EvalRow = {
 	sourceChars: number;
 	costUsd: number;
 	costPer1kChars: number | null;
-	/** Null when the judge was not asked. */
+	/** Null when the judge was not asked, or its group is sendable but lacks text. */
 	judge: JudgeOutcome | null;
 };
 
@@ -108,6 +109,9 @@ const JUDGE_SCHEMA: JsonSchema = {
 
 const JUDGE_MAX_OUTPUT_TOKENS = 4_000;
 
+const NOT_SENT =
+	"not sent: a raw chapter of the group is flagged, refused by the content check, or unchecked";
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -143,8 +147,9 @@ const num = (value: number | null, digits = 2) => (value === null ? "–" : valu
  * `eval/<runId>/NNNN.md` per aligned group (named by its first raw chapter).
  * With `judge`, asks the judge model once about every group whose raw
  * chapters all have text and are sendable, and records those calls in the
- * ledger as `eval-judge`. A group with text that is not sendable is not sent;
- * its verdict is `failed` with the reason.
+ * ledger as `eval-judge`. A group that is not sendable is never sent, with or
+ * without text; its verdict is `failed` with the reason, and the report lists
+ * it under "Judge failures" even when none of its chapters has an eval row.
  */
 export async function writeEvalReport(
 	workspace: Workspace,
@@ -163,6 +168,8 @@ export async function writeEvalReport(
 	}
 
 	const rows: EvalRow[] = [];
+	// Unsendable groups with no eval row at all, listed under the judge failures only.
+	const unsentGroups: ChapterRange[] = [];
 	const sideBySide: { rawIndex: number; content: string }[] = [];
 	const translations: Translation[] = [];
 	for (const { raw, human: humanRange } of alignment) {
@@ -219,7 +226,14 @@ export async function writeEvalReport(
 				judge: null,
 			});
 		}
-		if (groupRows.length === 0) continue;
+		// Tested before completeness and before rows, so a blocked or unchecked group (no
+		// text, or no row at all) still shows as not sent. A saved eval translation is no
+		// clearance: notes flagged after it are honoured.
+		const unsent = judge !== null && judgeEngine?.kind === "ready" && !isSendable(store, raw);
+		if (groupRows.length === 0) {
+			if (unsent) unsentGroups.push(raw);
+			continue;
+		}
 
 		// Group scores: only when every raw chapter of the group has text.
 		const complete = machine.length === raw.to - raw.from + 1 && machine.every((t) => t !== null);
@@ -227,13 +241,8 @@ export async function writeEvalReport(
 		const joined = machineText.join("\n\n");
 		const sourceText = sources.join("\n\n");
 		let verdict: JudgeOutcome | null = null;
-		if (judge && judgeEngine?.kind === "ready" && complete && !isSendable(store, raw)) {
-			// A saved eval translation is no clearance: notes flagged after it are honoured.
-			verdict = {
-				kind: "failed",
-				error:
-					"not sent: a raw chapter of the group is flagged, refused by the content check, or unchecked",
-			};
+		if (unsent) {
+			verdict = { kind: "failed", error: NOT_SENT };
 		} else if (judge && judgeEngine?.kind === "ready" && complete) {
 			const body = `## Source\n\n${sourceText}\n\n## Human translation\n\n${human.trim()}\n\n## Machine translation\n\n${joined}\n`;
 			// A parsed verdict is kept in meta, so an eval resumed after a budget pause skips it.
@@ -312,6 +321,7 @@ export async function writeEvalReport(
 	const report = renderReport({
 		runId,
 		rows,
+		unsentGroups,
 		totalCost,
 		totalChars,
 		cacheShare,
@@ -332,6 +342,7 @@ export async function writeEvalReport(
 function renderReport(input: {
 	runId: number;
 	rows: EvalRow[];
+	unsentGroups: ChapterRange[];
 	totalCost: number;
 	totalChars: number;
 	cacheShare: number | null;
@@ -384,12 +395,13 @@ function renderReport(input: {
 			for (const f of r.findings) lines.push(`- ${f.severity}: ${describeFinding(f)}`);
 		}
 	}
-	// The judge scores a whole group, so its mistranslations are listed once, under the group.
-	const withMistakes = rows.filter(
-		(r) =>
-			r.rawIndex === r.group.from &&
-			r.judge?.kind === "scored" &&
-			r.judge.mistranslations.length > 0,
+	// The judge scores a whole group, so its verdict is listed once, under the group, by the
+	// group's first row present (its first raw chapter may have no row).
+	const firstOfGroup = rows.filter(
+		(r, i) => rows.findIndex((o) => o.group.from === r.group.from) === i,
+	);
+	const withMistakes = firstOfGroup.filter(
+		(r) => r.judge?.kind === "scored" && r.judge.mistranslations.length > 0,
 	);
 	if (withMistakes.length > 0) {
 		lines.push("", "## Mistranslations (judge)");
@@ -402,15 +414,17 @@ function renderReport(input: {
 			}
 		}
 	}
-	const judgeFailures = rows.filter(
-		(r) => r.rawIndex === r.group.from && r.judge?.kind === "failed",
-	);
+	const judgeFailures = [
+		...firstOfGroup.flatMap((r) =>
+			r.judge?.kind === "failed" ? [{ group: r.group, error: r.judge.error }] : [],
+		),
+		...input.unsentGroups.map((group) => ({ group, error: NOT_SENT })),
+	].sort((a, b) => a.group.from - b.group.from);
 	if (judgeFailures.length > 0) {
 		lines.push("", "## Judge failures", "");
-		for (const r of judgeFailures) {
-			if (r.judge?.kind !== "failed") continue;
-			const label = r.group.to > r.group.from ? `${r.group.from}–${r.group.to}` : r.group.from;
-			lines.push(`- Raw ${label}: ${r.judge.error}`);
+		for (const { group, error } of judgeFailures) {
+			const label = group.to > group.from ? `${group.from}–${group.to}` : group.from;
+			lines.push(`- Raw ${label}: ${error}`);
 		}
 	}
 	lines.push(

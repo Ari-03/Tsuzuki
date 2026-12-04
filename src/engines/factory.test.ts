@@ -174,8 +174,9 @@ describe("TSUZUKI_ENGINE=fake", () => {
 });
 
 describe("retries", () => {
+	// A purpose withRetries retries; translate and eval calls are retried by their worker.
 	const request = {
-		purpose: "translate",
+		purpose: "learn",
 		model: "gpt-6.2-sol",
 		effort: "low",
 		thinking: "adaptive",
@@ -234,5 +235,23 @@ describe("retries", () => {
 		const result = await withRetries(engine, 0).complete(request, new AbortController().signal);
 		expect(result.kind).toBe("ok");
 		expect(calls).toBe(3);
+	});
+
+	test("translate and eval calls pass through unretried, for their worker to rebuild", async () => {
+		let calls = 0;
+		const engine: Engine = {
+			id: "openai-api",
+			async complete() {
+				calls++;
+				throw new EngineError("rate-limited", "slow down", { engine: "openai-api" });
+			},
+		};
+		for (const purpose of ["translate", "eval"] as const) {
+			const error = await withRetries(engine, 0)
+				.complete({ ...request, purpose }, new AbortController().signal)
+				.catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(EngineError);
+		}
+		expect(calls).toBe(2);
 	});
 });

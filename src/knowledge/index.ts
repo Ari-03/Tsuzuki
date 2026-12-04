@@ -4,7 +4,7 @@
 export { type AlignOptions, type AlignOverride, align, WEAK_CONFIDENCE } from "./align.ts";
 export { mergeTerms, type TermObservation } from "./glossary.ts";
 export { holdoutStart, learnStep, termsKey } from "./learn.ts";
-export { type ContentCheck, contentCheck, prepassStep } from "./prepass.ts";
+export { type ContentCheck, contentCheck, prepassStep, sendableGlossary } from "./prepass.ts";
 export {
 	isNotesReply,
 	isSameReply,

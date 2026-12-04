@@ -27,7 +27,12 @@ const byString = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  *
  * Existing entries that are locked or manual are never changed, and prepass
  * never changes a human entry. Other existing entries are recomputed from the
- * observations, keeping their hand-set fields. Entries come out sorted by source.
+ * observations, keeping their hand-set fields. With origin `prepass`,
+ * `observations` is the whole current set, and a provisional prepass entry is
+ * rebuilt from it alone: its saved aliases and rendering neither route nor
+ * fold an observation into it and are not kept, and an entry none of them
+ * names (its chapters were flagged since, say) is dropped. Entries come out
+ * sorted by source.
  */
 export function mergeTerms(
 	observations: TermObservation[],
@@ -37,8 +42,13 @@ export function mergeTerms(
 	const lang = existing.sourceLang;
 	const normalize = (form: string) => normalizeTerm(form, lang);
 	const bySource = new Map(existing.entries.map((entry) => [entry.source, entry]));
+	// A prepass merge rebuilds provisional prepass entries from `observations` only, so
+	// what they took from chapters since flagged (aliases, renderings) shapes nothing.
+	const rebuilt = (entry: GlossaryEntry) =>
+		origin === "prepass" && entry.origin === "prepass" && entry.status === "provisional";
+	const standing = existing.entries.filter((entry) => !rebuilt(entry));
 	const aliasOwner = new Map<string, string>();
-	for (const entry of existing.entries) {
+	for (const entry of standing) {
 		for (const alias of entry.aliases) aliasOwner.set(normalize(alias), entry.source);
 	}
 
@@ -46,7 +56,7 @@ export function mergeTerms(
 	const renderings = new Map<string, Set<string>>();
 	const know = (form: string, rendering: string) =>
 		renderings.set(form, (renderings.get(form) ?? new Set()).add(rendering));
-	for (const entry of existing.entries) know(entry.source, entry.rendering);
+	for (const entry of standing) know(entry.source, entry.rendering);
 	for (const { term } of observations) know(normalize(term.source), term.rendering.trim());
 	const stemOf = (form: string, rendering: string) => {
 		if (lang !== "ko") return form;
@@ -92,10 +102,15 @@ export function mergeTerms(
 			entries.delete(form);
 		}
 	}
+	for (const [source, entry] of bySource) {
+		if (rebuilt(entry) && !groups.has(source)) entries.delete(source);
+	}
 	for (const [source, group] of groups) {
 		const current = bySource.get(source);
 		if (kept(current)) continue;
-		entries.set(source, buildEntry(source, group, origin, current ?? null, normalize));
+		// A rebuilt entry keeps only its hand-set fields, not the aliases it was seen with.
+		const base = current && rebuilt(current) ? { ...current, aliases: [] } : (current ?? null);
+		entries.set(source, buildEntry(source, group, origin, base, normalize));
 	}
 
 	return {

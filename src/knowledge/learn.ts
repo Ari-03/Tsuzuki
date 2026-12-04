@@ -19,7 +19,7 @@ import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import type { Engine, EngineProvider, JsonSchema } from "../engines/engine.ts";
 import { paragraphs } from "../text/index.ts";
 import { mergeTerms } from "./glossary.ts";
-import { contentCheck } from "./prepass.ts";
+import { contentCheck, sendableGlossary } from "./prepass.ts";
 import {
 	type ExampleReply,
 	isStyleReply,
@@ -221,7 +221,9 @@ export function learnStep(
 			);
 			const call = callFor(translate, store, config, runId, signal);
 			const { styleGuide, examples } = await learnStyle(store, config, sendableNow(), call);
-			const voices = await learnVoices(store, config, sendableNow(), glossary, call);
+			// Characters only from what may be sent now: no prepass term of a chapter flagged since.
+			const characters = sendableGlossary(store, glossary);
+			const voices = await learnVoices(store, config, sendableNow(), characters, call);
 			workspace.saveLearned({
 				glossary,
 				styleGuide,

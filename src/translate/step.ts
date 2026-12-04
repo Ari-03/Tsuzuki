@@ -6,6 +6,7 @@ import { costUsd } from "../core/pricing.ts";
 import type { Job, Step, Worker } from "../core/run.ts";
 import type { Store, Workspace } from "../core/store.ts";
 import {
+	type ChapterNotes,
 	type ChapterRange,
 	type EngineId,
 	type Learned,
@@ -22,8 +23,9 @@ import {
 	type EngineProvider,
 	type EngineResult,
 } from "../engines/engine.ts";
+import { retrying } from "../engines/factory.ts";
 import { writeChapterFile } from "../ingest/index.ts";
-import { isClean, isSendable, MINORS_REFUSAL } from "../knowledge/index.ts";
+import { isClean, isSendable, MINORS_REFUSAL, sendableGlossary } from "../knowledge/index.ts";
 import { looksLikeRefusal, runQc, stripRuby } from "../text/index.ts";
 import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
 import { buildChapterPrompt, buildPrefix, type ChapterPromptInput } from "./prompt.ts";
@@ -79,26 +81,67 @@ export const sameChoice = (a: ModelChoice, b: ModelChoice) =>
 	a.thinking === b.thinking;
 
 // Saved examples are loaded as untyped JSON; files learned before `raw` existed lack it.
-const isRange = (value: unknown): value is ChapterRange =>
-	typeof value === "object" &&
-	value !== null &&
-	"from" in value &&
-	"to" in value &&
-	Number.isInteger(value.from) &&
-	Number.isInteger(value.to);
+// A range counts only with positive integer bounds in order.
+const isRange = (value: unknown): value is ChapterRange => {
+	if (typeof value !== "object" || value === null || !("from" in value) || !("to" in value)) {
+		return false;
+	}
+	const { from, to } = value;
+	return (
+		typeof from === "number" &&
+		typeof to === "number" &&
+		Number.isInteger(from) &&
+		Number.isInteger(to) &&
+		from >= 1 &&
+		from <= to
+	);
+};
 
 /**
  * `learned` without the examples that are not sendable: any raw chapter of
  * the example's aligned group flagged, refused by the check, or unchecked, or
- * no `raw` range saved at all (older learned files). The prefix never carries
- * them. Covers workspaces learned before learn checked its chapters, and a
- * chapter flagged after learn.
+ * no valid `raw` range containing the example's own chapter (older learned
+ * files have none). The prefix never carries them. Covers workspaces learned
+ * before learn checked its chapters, and a chapter flagged after learn.
  */
-export function withSendableExamples(store: Store, learned: Learned): Learned {
+function withSendableExamples(store: Store, learned: Learned): Learned {
 	return {
 		...learned,
-		examples: learned.examples.filter((e) => isRange(e.raw) && isSendable(store, e.raw)),
+		examples: learned.examples.filter(
+			(e) =>
+				isRange(e.raw) &&
+				e.raw.from <= e.rawIndex &&
+				e.rawIndex <= e.raw.to &&
+				isSendable(store, e.raw),
+		),
 	};
+}
+
+/**
+ * What of `learned` may be sent right now: the sendable examples, the glossary
+ * with its prepass entries rebuilt from clean notes (`sendableGlossary`), and
+ * the voices of characters still in that glossary. A term or voice taken from
+ * a chapter flagged later never reaches a prompt, even before the next prepass.
+ */
+export function sendableLearned(store: Store, learned: Learned): Learned {
+	const glossary = sendableGlossary(store, learned.glossary);
+	const sources = new Set(glossary.entries.map((e) => e.source));
+	return {
+		...withSendableExamples(store, learned),
+		glossary,
+		voices: learned.voices.filter((v) => sources.has(v.source)),
+	};
+}
+
+/**
+ * Why a chapter's notes block it, or null when they are clean. Throws when
+ * they are missing: such a chapter is never a job, and nothing is sent for it.
+ */
+function blockedReasonOf(notes: ChapterNotes | null, rawIndex: number) {
+	if (!notes) throw new Error(`Raw chapter ${rawIndex} has no prepass notes`);
+	if (notes.contentFlags.minorsInSexualContent) return "minors-in-sexual-content";
+	if (notes.contentFlags.checkRefused) return "content-check-refused";
+	return null;
 }
 
 /** Resolves an engine or throws `auth`, which pauses the run with the reason. */
@@ -128,22 +171,31 @@ export function translateStep(
 	const { store, config, paths } = workspace;
 	const saved = workspace.loadLearned();
 	if (!saved) throw new Error('Nothing learned yet. Run "tsuzuki learn" first.');
-	const learned = withSendableExamples(store, saved);
+	const { lengthRatio } = saved;
 	// Without an alignment every human-covered chapter would look pending and be paid for.
 	if (store.chapterCount("human") > 0 && store.getAlignment().length === 0) {
 		throw new Error('The human chapters are not aligned. Run "tsuzuki align" first.');
 	}
 	const { purpose, choice } = options;
-	// The prefix with the examples sendable right now, checked before every call: a chapter
-	// flagged mid-run (a minors refusal in an earlier or concurrent job) drops its example
-	// from the next call. Rebuilt, with its hash, only when the example set changes.
-	let current = { examples: learned.examples, ...buildPrefix(learned, config) };
+	// What is sendable right now and its prefix, checked before every attempt: a chapter
+	// flagged mid-run (a minors refusal in an earlier or concurrent job) drops its example,
+	// its prepass terms and their voices from the next attempt. The prefix and its hash are
+	// rebuilt only when the examples, voices or glossary change (rebuilt glossary entries
+	// are new objects each time, so they are compared by content).
+	const sameItems = <T>(a: T[], b: T[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+	const sendableNow = () => {
+		const learned = sendableLearned(store, saved);
+		return { learned, glossaryKey: JSON.stringify(learned.glossary.entries) };
+	};
+	const initial = sendableNow();
+	let current = { ...initial, ...buildPrefix(initial.learned, config) };
 	const prefixNow = () => {
-		const { examples } = withSendableExamples(store, saved);
+		const now = sendableNow();
 		const same =
-			examples.length === current.examples.length &&
-			examples.every((e, i) => e === current.examples[i]);
-		if (!same) current = { examples, ...buildPrefix({ ...learned, examples }, config) };
+			sameItems(now.learned.examples, current.learned.examples) &&
+			sameItems(now.learned.voices, current.learned.voices) &&
+			now.glossaryKey === current.glossaryKey;
+		if (!same) current = { ...now, ...buildPrefix(now.learned, config) };
 		return current;
 	};
 	const rawCount = store.chapterCount("raw");
@@ -179,7 +231,7 @@ export function translateStep(
 			...ZERO_USAGE,
 			cacheRead: prefixTokens,
 			inputUncached: Math.ceil(chars * TOKENS_PER_SOURCE_CHAR + bodyOverhead),
-			output: Math.ceil((OUTPUT_MARGIN * chars * learned.lengthRatio) / ENGLISH_CHARS_PER_TOKEN),
+			output: Math.ceil((OUTPUT_MARGIN * chars * lengthRatio) / ENGLISH_CHARS_PER_TOKEN),
 		});
 		return { id: `raw:${rawIndex}`, label: `ch ${rawIndex}`, estimateUsd, rawIndex };
 	});
@@ -195,7 +247,6 @@ export function translateStep(
 		const chapter = store.getChapter("raw", job.rawIndex);
 		if (!chapter) throw new Error(`Raw chapter ${job.rawIndex} is not in the database`);
 		const notes = store.getNotes(chapter.index);
-		if (!notes) throw new Error(`Raw chapter ${job.rawIndex} has no prepass notes`);
 		const base = {
 			rawIndex: chapter.index,
 			purpose,
@@ -203,38 +254,37 @@ export function translateStep(
 			requested: choice,
 			createdAt: new Date().toISOString(),
 		};
+		const results: EngineResult[] = [];
+		const totalsOf = (last: EngineResult | null) => ({
+			...base,
+			engine: last?.engine ?? choice.engine,
+			model: last?.model ?? choice.model,
+			attempts: results.length,
+			usage: sumUsage(results),
+			costUsd: results.reduce((sum, r) => sum + r.costUsd, 0),
+			costIsEstimate: results.some((r) => r.costIsEstimate),
+		});
+		const saveBlocked = (
+			reason: "minors-in-sexual-content" | "content-check-refused",
+			last: EngineResult | null,
+		) => {
+			const totals = totalsOf(last);
+			save({ ...totals, status: "blocked", reason }, results);
+			return { costUsd: totals.costUsd, mark: "blocked" as const };
+		};
 
 		// Never sent to any engine, primary or fallback (section 10).
-		const blockedReason = notes.contentFlags.minorsInSexualContent
-			? "minors-in-sexual-content"
-			: notes.contentFlags.checkRefused
-				? "content-check-refused"
-				: null;
-		if (blockedReason) {
-			save(
-				{
-					...base,
-					engine: choice.engine,
-					model: choice.model,
-					attempts: 0,
-					usage: ZERO_USAGE,
-					costUsd: 0,
-					costIsEstimate: false,
-					status: "blocked",
-					reason: blockedReason,
-				},
-				[],
-			);
-			return { costUsd: 0, mark: "blocked" };
-		}
+		const blockedReason = blockedReasonOf(notes, chapter.index);
+		if (blockedReason) return saveBlocked(blockedReason, null);
 
 		const previousRow = store.currentTranslation(chapter.index, purpose);
 		const retryFindings: QcFinding[] =
 			options.retryFlagged && previousRow?.status === "flagged" ? previousRow.findings : [];
-		// Built per call: a neighbour or an example's chapter blocked while the primary call
-		// ran (concurrent jobs) must not reach the fallback through the context or the prefix.
+		// Built per attempt from what is sendable then: a neighbour or an example's chapter
+		// blocked meanwhile (concurrent jobs) must not reach a retry or the fallback through
+		// the context or the prefix.
 		const promptNow = () => {
-			const { prefix, prefixHash } = prefixNow();
+			const { learned, prefix, prefixHash } = prefixNow();
 			return buildChapterPrompt({
 				prefix,
 				prefixHash,
@@ -245,25 +295,35 @@ export function translateStep(
 				retryFindings,
 			});
 		};
-		const partsOf = (p: ReturnType<typeof promptNow>) => ({
-			purpose,
-			prefix: p.prefix,
-			body: p.body,
-			json: null,
-			maxOutputTokens: config.maxOutputTokens,
-			cacheTtl: config.cacheTtl,
-		});
-		const prompt = promptNow();
-		// The prefix hash of the call whose result is saved.
-		let prefixHash = prompt.prefixHash;
-		const expectedChars = [...stripRuby(chapter.text).trim()].length * learned.lengthRatio;
+		const expectedChars = [...stripRuby(chapter.text).trim()].length * lengthRatio;
 
-		const results: EngineResult[] = [];
-		const call = async (engineChoice: ModelChoice, engine: Engine, parts = partsOf(prompt)) => {
+		// One call, retried on slow-down and transient errors (`retrying`; the factory's
+		// `withRetries` leaves translate and eval calls to this). Each attempt checks this
+		// chapter's notes and builds its prompt right before it is sent, so an attempt after
+		// a backoff never carries what was blocked during it. Null when the chapter itself
+		// is no longer clean: nothing more is sent. Otherwise the result with the prompt
+		// that produced it.
+		const call = async (engineChoice: ModelChoice, engine: Engine) => {
 			try {
-				const result = await engine.complete(requestFor(engineChoice, parts), signal);
-				results.push(result);
-				return result;
+				const sent = await retrying(
+					async () => {
+						if (!isClean(store.getNotes(chapter.index))) return null;
+						const prompt = promptNow();
+						const request = requestFor(engineChoice, {
+							purpose,
+							prefix: prompt.prefix,
+							body: prompt.body,
+							json: null,
+							maxOutputTokens: config.maxOutputTokens,
+							cacheTtl: config.cacheTtl,
+						});
+						return { result: await engine.complete(request, signal), prompt };
+					},
+					signal,
+					engine.id,
+				);
+				if (sent) results.push(sent.result);
+				return sent;
 			} catch (error) {
 				// Calls already answered were billed; keep them in the ledger even though nothing is saved.
 				if (results.length > 0) {
@@ -280,48 +340,50 @@ export function translateStep(
 			const refusal = refusalOf(r, expectedChars);
 			return refusal !== null && MINORS_REFUSAL.test(r.kind === "ok" ? r.text : refusal);
 		};
-		let result = await call(choice, readyEngine(engines, choice.engine));
+		const primary = await call(choice, readyEngine(engines, choice.engine));
+		// The answered call whose result is saved, with the prompt (and prefix hash) it used.
+		let final = primary;
 		const fallbackChoice = config.fallback;
-		// Set when a concurrent job flagged this chapter for minors while the primary call ran.
-		let flaggedMeanwhile = false;
 		if (
-			refusalOf(result, expectedChars) !== null &&
-			!minorsRefusal(result) &&
+			primary &&
+			refusalOf(primary.result, expectedChars) !== null &&
+			!minorsRefusal(primary.result) &&
 			fallbackChoice &&
-			fallbackChoice.engine !== choice.engine
+			fallbackChoice.engine !== choice.engine &&
+			// A chapter flagged by a concurrent job while the primary call ran gets no fallback.
+			isClean(store.getNotes(chapter.index))
 		) {
-			flaggedMeanwhile = store.getNotes(chapter.index)?.contentFlags.minorsInSexualContent === true;
 			const fallback = engines(fallbackChoice.engine);
-			if (fallback.kind === "ready" && !flaggedMeanwhile) {
-				const fallbackPrompt = promptNow();
-				prefixHash = fallbackPrompt.prefixHash;
-				result = await call(fallbackChoice, fallback.engine, partsOf(fallbackPrompt));
+			if (fallback.kind === "ready") {
+				final = (await call(fallbackChoice, fallback.engine)) ?? primary;
 			}
 		}
 
-		const totals = {
-			...base,
-			engine: result.engine,
-			model: result.model,
-			attempts: results.length,
-			usage: sumUsage(results),
-			costUsd: results.reduce((sum, r) => sum + r.costUsd, 0),
-			costIsEstimate: results.some((r) => r.costIsEstimate),
-		};
-
-		if (flaggedMeanwhile || results.some(minorsRefusal)) {
+		const last = final?.result ?? null;
+		if (results.some(minorsRefusal)) {
 			// Flag the notes like the prepass would, so every guard above and contextOf honour
 			// the block until the raw text changes (reimport deletes the notes). Notes flagged
-			// meanwhile are already saved and are not overwritten with this stale copy.
-			if (!flaggedMeanwhile) {
+			// meanwhile are already saved and are not overwritten.
+			const now = store.getNotes(chapter.index);
+			if (now && !now.contentFlags.minorsInSexualContent) {
 				store.saveNotes({
-					...notes,
-					contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+					...now,
+					contentFlags: { ...now.contentFlags, minorsInSexualContent: true },
 				});
 			}
-			save({ ...totals, status: "blocked", reason: "minors-in-sexual-content" }, results);
-			return { costUsd: totals.costUsd, mark: "blocked" };
+			return saveBlocked("minors-in-sexual-content", last);
 		}
+		// Blocked meanwhile by a concurrent job: before an attempt (nothing more was sent), or
+		// while a refused call ran (no fallback, or the fallback stopped before sending).
+		const notesNow = store.getNotes(chapter.index);
+		const blockedNow = notesNow ? blockedReasonOf(notesNow, chapter.index) : null;
+		if (blockedNow && (!final || refusalOf(final.result, expectedChars) !== null)) {
+			return saveBlocked(blockedNow, last);
+		}
+		if (!final) throw new Error(`Raw chapter ${chapter.index} was not sent`);
+
+		const { result, prompt } = final;
+		const totals = totalsOf(result);
 		const refusal = refusalOf(result, expectedChars);
 		if (result.kind === "refusal" || refusal !== null) {
 			save(
@@ -343,12 +405,12 @@ export function translateStep(
 			source: chapter.text,
 			output: text,
 			matched: prompt.matched,
-			lengthRatio: learned.lengthRatio,
+			lengthRatio,
 			truncated: result.kind === "truncated",
 			qc: config.qc,
 		});
 		const status = findings.some((f) => f.severity === "flag") ? "flagged" : "done";
-		save({ ...totals, status, text, findings, prefixHash }, results);
+		save({ ...totals, status, text, findings, prefixHash: prompt.prefixHash }, results);
 		// The saved row is the result. A failed file write must not rerun the paid call;
 		// export rewrites every chapter file from the saved text.
 		if (purpose === "translate") {

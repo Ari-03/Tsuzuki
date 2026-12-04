@@ -4,9 +4,11 @@ import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "no
 import { join } from "node:path";
 import type { Step } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
-import type { AlignmentGroup, ModelChoice, NovelConfig, SourceLang } from "../core/types.ts";
-import type { EngineRequest } from "../engines/engine.ts";
+import type { AlignmentGroup, ModelChoice, NovelConfig, SourceLang, Term } from "../core/types.ts";
+import { EngineError, type EngineProvider, type EngineRequest } from "../engines/engine.ts";
+import { withRetries } from "../engines/factory.ts";
 import { createFakeEngine, type FakeReply } from "../engines/fake.ts";
+import { isSendable, prepassStep } from "../knowledge/index.ts";
 import { createRunController } from "../run/controller.ts";
 import { HOLDOUT_META_KEY } from "./chapters.ts";
 import { type ChapterJob, translateStep, writeEvalReport } from "./index.ts";
@@ -20,6 +22,7 @@ import {
 } from "./test-book.ts";
 
 const signal = new AbortController().signal;
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const cleanups: (() => void)[] = [];
 afterEach(() => {
 	for (const cleanup of cleanups.splice(0)) cleanup();
@@ -428,8 +431,340 @@ test("an example whose chapter is blocked mid-run leaves the prefix of every lat
 	for (const call of later) expect(call.prefix).not.toContain("Example from chapter 4.");
 	// The saved row carries the hash of the prefix its call actually used.
 	const five = ws.store.currentTranslation(5, "translate");
-	const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 	expect(five).toMatchObject({ status: "done", prefixHash: sha(later[0]?.prefix ?? "") });
+});
+
+// Saves chapter `n`'s notes again with the minors flag set, as a concurrent minors refusal would.
+function flagForMinors(ws: Workspace, n: number) {
+	const notes = ws.store.getNotes(n);
+	if (!notes) throw new Error(`no notes for chapter ${n}`);
+	ws.store.saveNotes({
+		...notes,
+		contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+	});
+}
+
+test("an example whose raw range is reversed or leaves out its own chapter never passes", async () => {
+	const ws = book("zh", { raw: 6, human: 3 });
+	flagForMinors(ws, 5);
+	const source = rawChapter("zh", 5).text.split("\n\n")[0] ?? "";
+	// The examples file is loaded as untyped JSON, so any range can come back.
+	writeFileSync(
+		ws.paths.examples,
+		JSON.stringify([
+			{ rawIndex: 5, raw: { from: 5, to: 4 }, source, translation: "Reversed range." },
+			{ rawIndex: 5, raw: { from: 4, to: 4 }, source, translation: "Range without 5." },
+			{ rawIndex: 1, raw: { from: 0, to: 1 }, source, translation: "Range from 0." },
+		]),
+	);
+	expect(isSendable(ws.store, { from: 5, to: 4 })).toBe(false);
+	expect(isSendable(ws.store, { from: 0, to: 0 })).toBe(false);
+	const primary = primaryFake("zh");
+	const step = translateStep(ws, providerOf(primary), 1, translateOptions(ws));
+	for (const job of step.jobs) await step.worker(job, signal);
+	expect(primary.calls.length).toBeGreaterThan(0);
+	for (const call of primary.calls) {
+		expect(call.prefix).not.toContain("Reversed range.");
+		expect(call.prefix).not.toContain("Range without 5.");
+		expect(call.prefix).not.toContain("Range from 0.");
+		expect(call.prefix).not.toContain(source);
+	}
+});
+
+describe("prepass terms of a chapter refused later", () => {
+	const unique: Term = {
+		source: "玄冰剑",
+		rendering: "Frost Sword",
+		type: "item",
+		gender: "unknown",
+		aliases: [],
+	};
+	const shared: Term = { ...unique, source: "白鹤", rendering: "White Crane" };
+
+	// A 7-chapter book where chapter 5 names `unique` (only there) and `shared` (also in 6),
+	// merged into the glossary by a prepass while chapter 5 was clean.
+	async function bookWithTerms() {
+		const ws = book("zh", { raw: 7, human: 3 });
+		const termsOf = new Map([
+			[5, [unique, shared]],
+			[6, [shared]],
+		]);
+		for (const [n, terms] of termsOf) {
+			const notes = ws.store.getNotes(n);
+			if (!notes) throw new Error(`no notes for chapter ${n}`);
+			ws.store.saveNotes({ ...notes, terms });
+		}
+		await prepass(ws);
+		expect(glossaryOf(ws).map((e) => e.source)).toContain(unique.source);
+		return ws;
+	}
+	const prepass = (ws: Workspace) =>
+		prepassStep(ws, providerOf(createFakeEngine()), 1, null).finish?.(signal);
+	const glossaryOf = (ws: Workspace) => ws.loadLearned()?.glossary.entries ?? [];
+	const translate = translating("zh");
+	// Refuses chapter 5 for minors, translates every other chapter.
+	const refusingFive = () =>
+		createFakeEngine({
+			id: "claude-api",
+			respond: (request) =>
+				chapterInBody(request.body).title === rawChapter("zh", 5).title
+					? { kind: "refusal", category: "involves a minor" }
+					: translate(request),
+		});
+
+	test("a second prepass drops the term and recounts the shared one; chapter 7's prefix lacks it", async () => {
+		const ws = await bookWithTerms();
+		const primary = refusingFive();
+		const five = translateStep(ws, providerOf(primary), 1, {
+			...translateOptions(ws),
+			range: { from: 5, to: 5 },
+		});
+		for (const job of five.jobs) await five.worker(job, signal);
+		expect(ws.store.currentTranslation(5, "translate")?.status).toBe("blocked");
+
+		await prepass(ws);
+		const entries = glossaryOf(ws);
+		expect(entries.map((e) => e.source)).not.toContain(unique.source);
+		expect(entries.find((e) => e.source === shared.source)).toMatchObject({
+			chapterCount: 1,
+			firstSeen: 6,
+		});
+		// Human entries stay.
+		expect(entries.map((e) => e.source)).toEqual(expect.arrayContaining(TERMS.zh.map(([s]) => s)));
+
+		const seven = translateStep(ws, providerOf(primary), 2, {
+			...translateOptions(ws),
+			range: { from: 7, to: 7 },
+		});
+		for (const job of seven.jobs) await seven.worker(job, signal);
+		const last = primary.calls.at(-1);
+		expect(chapterInBody(last?.body ?? "").title).toBe(rawChapter("zh", 7).title);
+		expect(last?.prefix).toContain(shared.rendering);
+		expect(last?.prefix).not.toContain(unique.source);
+		expect(last?.prefix).not.toContain(unique.rendering);
+	});
+
+	test("a chapter refused mid-run drops its unique terms from every later call", async () => {
+		const ws = await bookWithTerms();
+		const primary = refusingFive();
+		const step = translateStep(ws, providerOf(primary), 1, translateOptions(ws));
+		for (const job of step.jobs) await step.worker(job, signal);
+		expect(ws.store.currentTranslation(5, "translate")?.status).toBe("blocked");
+		const [four, fiveCall, ...later] = primary.calls;
+		expect(four?.prefix).toContain(unique.rendering);
+		expect(fiveCall?.prefix).toContain(unique.rendering);
+		expect(later).toHaveLength(2);
+		for (const call of later) {
+			expect(call.prefix).toContain(shared.rendering);
+			expect(call.prefix).not.toContain(unique.source);
+			expect(call.prefix).not.toContain(unique.rendering);
+			expect(call.body).not.toContain(unique.source);
+		}
+		const sixRow = ws.store.currentTranslation(6, "translate");
+		expect(sixRow).toMatchObject({ status: "done", prefixHash: sha(later[0]?.prefix ?? "") });
+	});
+	// Replaces chapter `n`'s note terms.
+	function setTerms(ws: Workspace, n: number, terms: Term[]) {
+		const notes = ws.store.getNotes(n);
+		if (!notes) throw new Error(`no notes for chapter ${n}`);
+		ws.store.saveNotes({ ...notes, terms });
+	}
+	// Translates chapter 7 and returns its call.
+	async function seventhCall(ws: Workspace) {
+		const primary = primaryFake("zh");
+		const step = translateStep(ws, providerOf(primary), 2, {
+			...translateOptions(ws),
+			range: { from: 7, to: 7 },
+		});
+		for (const job of step.jobs) await step.worker(job, signal);
+		const call = primary.calls.at(-1);
+		expect(chapterInBody(call?.body ?? "").title).toBe(rawChapter("zh", 7).title);
+		return call;
+	}
+	const blackIce: Term = { ...unique, source: "玄冰", rendering: "Black Ice" };
+
+	test("a clean chapter naming only an alias keeps no entry the flagged chapter alone names", async () => {
+		const ws = book("zh", { raw: 7, human: 3 });
+		setTerms(ws, 5, [{ ...unique, aliases: [blackIce.source] }]);
+		setTerms(ws, 6, [blackIce]);
+		await prepass(ws);
+		expect(glossaryOf(ws).map((e) => e.source)).toContain(unique.source);
+		flagForMinors(ws, 5);
+		const call = await seventhCall(ws);
+		expect(call?.prefix).toContain(`${blackIce.source} → ${blackIce.rendering}`);
+		expect(call?.prefix).not.toContain(unique.source);
+		expect(call?.prefix).not.toContain(unique.rendering);
+	});
+
+	test("a second prepass routes no clean alias into the flagged chapter's entry", async () => {
+		const ws = book("zh", { raw: 7, human: 3 });
+		setTerms(ws, 5, [{ ...unique, aliases: [blackIce.source] }]);
+		await prepass(ws);
+		setTerms(ws, 6, [blackIce]);
+		flagForMinors(ws, 5);
+		await prepass(ws);
+		const entries = glossaryOf(ws);
+		expect(entries.map((e) => e.source)).not.toContain(unique.source);
+		expect(entries.find((e) => e.source === blackIce.source)).toMatchObject({
+			rendering: blackIce.rendering,
+			aliases: [],
+			chapterCount: 1,
+			firstSeen: 6,
+		});
+		expect((await seventhCall(ws))?.prefix).not.toContain(unique.source);
+	});
+
+	test("an entry a clean chapter still names carries only the clean rendering", async () => {
+		const ws = book("zh", { raw: 7, human: 3 });
+		setTerms(ws, 5, [unique]);
+		setTerms(ws, 6, [{ ...unique, rendering: "Ice Blade" }]);
+		await prepass(ws);
+		// A 1-1 tie goes to the earlier chapter.
+		expect(glossaryOf(ws).find((e) => e.source === unique.source)?.rendering).toBe("Frost Sword");
+		flagForMinors(ws, 5);
+		const call = await seventhCall(ws);
+		expect(call?.prefix).toContain(`${unique.source} → Ice Blade`);
+		expect(call?.prefix).not.toContain(unique.rendering);
+	});
+
+	test("a training chapter naming the term keeps no entry built from the flagged holdout chapter", async () => {
+		const ws = book("zh", { raw: 7, human: 3, holdoutFrom: 4 });
+		setTerms(ws, 2, [unique]);
+		setTerms(ws, 5, [unique]);
+		await prepass(ws);
+		expect(glossaryOf(ws).find((e) => e.source === unique.source)).toMatchObject({
+			chapterCount: 1,
+			firstSeen: 5,
+		});
+		flagForMinors(ws, 5);
+		const call = await seventhCall(ws);
+		expect(call?.prefix).not.toContain(unique.source);
+		expect(call?.prefix).not.toContain(unique.rendering);
+	});
+
+	test("a voice learned for the flagged chapter's character leaves the prefix", async () => {
+		const ws = await bookWithTerms();
+		const voices = ws.loadLearned()?.voices ?? [];
+		ws.saveLearned({
+			voices: [...voices, { source: unique.source, name: unique.rendering, voice: "Cold." }],
+		});
+		flagForMinors(ws, 5);
+		const call = await seventhCall(ws);
+		expect(call?.prefix).toContain("Terse and dry.");
+		expect(call?.prefix).not.toContain("Cold.");
+		expect(call?.prefix).not.toContain(unique.source);
+	});
+
+	test("the content check of a later prepass sends no term of the flagged chapter", async () => {
+		const ws = book("zh", { raw: 8, human: 3, withoutNotes: [8] });
+		setTerms(ws, 5, [unique]);
+		await prepass(ws);
+		expect(glossaryOf(ws).map((e) => e.source)).toContain(unique.source);
+		flagForMinors(ws, 5);
+		const notes = {
+			summary: "Notes.",
+			terms: [],
+			contentFlags: { sexualContent: "none", minorsInSexualContent: false },
+		};
+		const cheap = createFakeEngine({
+			id: ws.config.cheap.engine,
+			respond: () => ({ kind: "ok", text: JSON.stringify(notes) }),
+		});
+		const step = prepassStep(ws, providerOf(cheap), 2, null);
+		expect(step.jobs).toHaveLength(1);
+		for (const job of step.jobs) await step.worker(job, signal);
+		expect(cheap.calls).toHaveLength(1);
+		expect(cheap.calls[0]?.body).toContain(rawChapter("zh", 8).title);
+		expect(cheap.calls[0]?.prefix).not.toContain(unique.source);
+		expect(cheap.calls[0]?.prefix).not.toContain(unique.rendering);
+	});
+});
+
+describe("provider retries", () => {
+	const rateLimited = (): FakeReply => ({
+		kind: "error",
+		error: new EngineError("rate-limited", "slow down", {
+			engine: "claude-api",
+			retryAfterMs: 0,
+		}),
+	});
+	// The production wrapping: the real factory's retry layer over a fake.
+	const retried = (engine: ReturnType<typeof createFakeEngine>): EngineProvider => {
+		const wrapped = withRetries(engine, 0);
+		return (id) =>
+			id === engine.id
+				? { kind: "ready", engine: wrapped }
+				: { kind: "unavailable", id, reason: "no fake" };
+	};
+
+	test("a retry after a rate limit leaves out the example and summary of a chapter flagged during backoff", async () => {
+		const ws = book("zh", { raw: 6, human: 3 });
+		ws.saveLearned({
+			examples: [
+				{
+					rawIndex: 5,
+					raw: { from: 5, to: 5 },
+					source: rawChapter("zh", 5).text.split("\n\n")[0] ?? "",
+					translation: "Example from chapter 5.",
+				},
+			],
+		});
+		const translate = translating("zh");
+		// Chapter 6's first attempt is rate limited; chapter 5 is flagged before the retry.
+		const primary = createFakeEngine({
+			id: "claude-api",
+			respond: (request, call) => {
+				if (call > 0) return translate(request);
+				flagForMinors(ws, 5);
+				return rateLimited();
+			},
+		});
+		const step = translateStep(ws, retried(primary), 1, {
+			...translateOptions(ws),
+			range: { from: 6, to: 6 },
+		});
+		const [six] = step.jobs;
+		if (!six) throw new Error("no job for chapter 6");
+		await step.worker(six, signal);
+		const [first, retry] = primary.calls;
+		expect(primary.calls).toHaveLength(2);
+		expect(first?.prefix).toContain("Example from chapter 5.");
+		expect(first?.body).toContain("Summary of chapter 5.");
+		expect(retry?.prefix).not.toContain("Example from chapter 5.");
+		expect(retry?.body).not.toContain("Summary of chapter 5.");
+		expect(retry?.body).not.toContain("End of the previous chapter");
+		expect(retry?.body).toContain("Summary of chapter 4.");
+		expect(ws.store.currentTranslation(6, "translate")).toMatchObject({
+			status: "done",
+			attempts: 1,
+			prefixHash: sha(retry?.prefix ?? ""),
+		});
+	});
+
+	test("a chapter flagged during backoff is saved blocked with no further call", async () => {
+		const ws = book("zh", { raw: 6, human: 3 });
+		const primary = createFakeEngine({
+			id: "claude-api",
+			respond: () => {
+				flagForMinors(ws, 6);
+				return rateLimited();
+			},
+		});
+		const step = translateStep(ws, retried(primary), 1, {
+			...translateOptions(ws),
+			range: { from: 6, to: 6 },
+		});
+		const [six] = step.jobs;
+		if (!six) throw new Error("no job for chapter 6");
+		const result = await step.worker(six, signal);
+		expect(primary.calls).toHaveLength(1);
+		expect(result).toEqual({ costUsd: 0, mark: "blocked" });
+		expect(ws.store.currentTranslation(6, "translate")).toMatchObject({
+			status: "blocked",
+			reason: "minors-in-sexual-content",
+			attempts: 0,
+		});
+	});
 });
 
 describe("job lists", () => {
