@@ -1,6 +1,8 @@
 // The browser-test harness: the production build served in this process on a
 // free port, over a temp library, with scripted fake engines (a delay and a
 // cost per call, no key, no network), and a headless Chrome page on it.
+// Runs go through the bundle's own run manager, so they run the bundle's code
+// as `tsuzuki ui` does.
 // Browser tests (`*.e2e.ts`) need `bun run build:ui` and, once,
 // `bunx playwright-core install chromium-headless-shell`.
 
@@ -27,9 +29,9 @@ import {
 } from "../../src/knowledge/index.ts";
 import { openWorkspace } from "../../src/store/index.ts";
 import { BOOKS, HOLDOUT, HUMAN, reply } from "../../tests/e2e/helpers.ts";
-import { type RunningServer, serve } from "../server.ts";
+import { loadBuild, type RunningServer, serve } from "../server.ts";
 import { novelIds } from "../src/server/library.ts";
-import { manager, type RunManager } from "../src/server/runs.ts";
+import type { RunManager } from "../src/server/runs.ts";
 
 /** Raw chapters in a harness novel: the fan-translated ones plus twenty to translate. */
 export const HARNESS_RAW = HUMAN + 20;
@@ -54,9 +56,9 @@ export type App = {
 	library: string;
 	page: Page;
 	browser: Browser;
-	/** The engine the server runs on; its `calls` are every request it got. */
+	/** The engine the server runs on (unless `realEngines`); its `calls` are every request it got. */
 	fake: FakeEngine;
-	/** The server's run manager (the one on globalThis). */
+	/** The server's run manager: the bundle's, kept on globalThis. */
 	runs: RunManager;
 	/** Page errors and console errors seen so far. A clean test leaves this empty. */
 	errors: string[];
@@ -75,6 +77,11 @@ export type AppOptions = {
 	 * prices every call by estimate, so amounts show with `~`.
 	 */
 	engineId?: EngineId;
+	/**
+	 * Serve the bundle's own engines (`createEngine` on process.env) instead of
+	 * the fake, as `tsuzuki ui` does. A test points them at a mock provider.
+	 */
+	realEngines?: boolean;
 };
 
 // The zh test book with HARNESS_RAW raw chapters, as two fixture folders.
@@ -155,8 +162,12 @@ export async function startApp(options: AppOptions = {}): Promise<App> {
 		return () => ({ kind: "ready", engine });
 	})();
 
-	const server: RunningServer = await serve({ port: 0, novels: library, engines: () => engines });
-	const runs = manager();
+	const server: RunningServer = await serve({
+		port: 0,
+		novels: library,
+		...(!options.realEngines && { engines: () => engines }),
+	});
+	const runs = (await loadBuild()).manager();
 	const browser = await chromium.launch();
 	const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
 	const errors: string[] = [];

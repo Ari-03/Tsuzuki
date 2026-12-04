@@ -1,11 +1,13 @@
 // Rewrites out/chapters/*.md and builds the EPUB from released text only
 // (ADR 0002). The CLI's `export`, the web Build and translate's EPUB rebuilds
 // call it; `exportNovel` adds the remembered "fan-translated chapters first"
-// choice. Every caller holds the novel's lock, so no build can publish an EPUB
-// that `withdrawUnreleased` removed meanwhile. An EPUB is published with a
+// choice. Every caller holds the novel's lock, and every write and withdrawal
+// of a managed file runs inside `withManagedFiles`, so no build can publish an
+// EPUB that `withdrawUnreleased` removed meanwhile. An EPUB is published with a
 // manifest of what it holds, and `epubState` is the one read of whether it may
-// be served. Every file is recorded as Tsuzuki's before it is written, and
-// withdrawal deletes only recorded files (src/store/managed.ts).
+// be served. Every file Tsuzuki publishes is recorded with the hash of its
+// bytes, and withdrawal deletes only a recorded file that still matches
+// (src/store/managed.ts).
 
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -14,9 +16,21 @@ import { readInside } from "../core/fs.ts";
 import type { ManagedFile, Store, TranslationInfo, Workspace } from "../core/store.ts";
 import type { Chapter, ChapterNotes } from "../core/types.ts";
 import { chapterFileName, chapterTitle, type OutputChapter, writeEpub } from "../ingest/index.ts";
-import { novelPath, removeManaged, writeStaged } from "../store/index.ts";
+import {
+	novelPath,
+	ownerFileAt,
+	ownerFilesSentence,
+	removeManaged,
+	withManagedFiles,
+	writeStaged,
+} from "../store/index.ts";
 import { rangeOf } from "../translate/chapters.ts";
-import { translateStart, withdrawEvalRecord, writeChapterOutput } from "../translate/index.ts";
+import {
+	chapterOutput,
+	translateStart,
+	withdrawEvalRecord,
+	writeChapterOutput,
+} from "../translate/index.ts";
 
 /** Options of `exportBook`. `epubPath` null writes the workspace's default EPUB. */
 export type ExportOptions = { withHuman: boolean; epubPath: string | null };
@@ -276,13 +290,15 @@ function readBook(store: Store, withHuman: boolean): BookContents | null {
 /**
  * Writes a markdown file for every released `done` or `flagged` translation
  * (`writeChapterOutput`), runs `withdrawUnreleased`, and builds the EPUB from
- * `bookContents` through a recorded staging file (`writeStaged`): the file is
- * written, its manifest is saved, and then it is renamed into place. Any
+ * `bookContents` through a recorded staging file (`writeStaged`, inside
+ * `withManagedFiles`): the file is written, its manifest is saved, and then
+ * it is renamed into place and recorded with its hash. Any
  * interleaving of two builds, or a crash between the two steps, leaves a file
  * and a manifest whose hashes differ, which `epubState` reads as invalid.
  * Builds nothing when no translate row is released; the manifests of the
  * target and the default EPUB are cleared first, so withdrawal removes them
- * when Tsuzuki wrote them.
+ * when Tsuzuki wrote them. Refuses before writing anything when a file of
+ * the owner's is at one of its destinations (`refuseOwnerFiles`).
  */
 export async function exportBook(
 	workspace: Workspace,
@@ -292,6 +308,7 @@ export async function exportBook(
 	const { store, paths, config } = workspace;
 	const epubPath = options.epubPath ?? paths.epub;
 	const contents = bookContents(workspace, options.withHuman);
+	refuseOwnerFiles(workspace, contents, epubPath);
 	for (const chapter of contents?.chapters ?? []) {
 		if (chapter.item !== null && "raw" in chapter.item) {
 			await writeChapterOutput(workspace, chapter.index);
@@ -306,23 +323,51 @@ export async function exportBook(
 	await withdrawUnreleased(workspace);
 
 	const book = { title: config.book.title, author: config.book.author };
-	await writeStaged(
-		workspace,
-		epubPath,
-		{ kind: "epub", runId: null, rawIndex: null },
-		async (temp) => {
-			await writeEpub(temp, book, contents.chapters);
-			const manifest: EpubManifest = {
-				sha256: sha256(await readFile(temp)),
-				withHuman: options.withHuman,
-				counts: contents.counts,
-				items: contents.items,
-			};
-			store.setMeta(buildKey(epubPath), JSON.stringify(manifest));
-		},
-		hooks.rename,
+	await withManagedFiles(workspace, () =>
+		writeStaged(
+			workspace,
+			epubPath,
+			{ kind: "epub", runId: null, rawIndex: null },
+			async (temp) => {
+				await writeEpub(temp, book, contents.chapters);
+				const manifest: EpubManifest = {
+					sha256: sha256(await readFile(temp)),
+					withHuman: options.withHuman,
+					counts: contents.counts,
+					items: contents.items,
+				};
+				store.setMeta(buildKey(epubPath), JSON.stringify(manifest));
+			},
+			hooks.rename,
+		),
 	);
 	return { chapters: contents.chapters.length, epubPath, counts: contents.counts };
+}
+
+/**
+ * Throws `ownerFilesSentence` naming every destination of this build that
+ * holds a file of the owner's (`ownerFileAt`, U62): a chapter file whose
+ * bytes differ from the chapter's released text, or anything at the EPUB
+ * path that Tsuzuki did not publish. Checked up front so a refused build
+ * writes nothing; `writeStaged` checks each write again inside its turn.
+ */
+function refuseOwnerFiles(
+	workspace: Workspace,
+	contents: BookContents | null,
+	epubPath: string,
+): void {
+	if (contents === null) return;
+	const records = workspace.store.managedFiles();
+	const blocked: string[] = [];
+	for (const chapter of contents.chapters) {
+		if (chapter.item === null || !("raw" in chapter.item)) continue;
+		const output = chapterOutput(workspace, chapter.index);
+		if (output !== null && ownerFileAt(workspace, output.path, sha256(output.content), records)) {
+			blocked.push(output.path);
+		}
+	}
+	if (ownerFileAt(workspace, epubPath, null, records)) blocked.push(epubPath);
+	if (blocked.length > 0) throw new Error(ownerFilesSentence(workspace, blocked));
 }
 
 /**
@@ -360,10 +405,12 @@ export function epubState(workspace: Workspace, path = workspace.paths.epub): Ep
 /**
  * Removes every file Tsuzuki wrote that the owner can open directly and that
  * holds text no longer released (U38). It deletes only files recorded in
- * `managed_files` (`removeManaged`: one regular file at a time, inside the
- * novel, never through a link), so a file the owner put in the novel folder,
- * or one written before schema 6, is never touched, and an uploaded file is
- * kept. Removed: a chapter file
+ * `managed_files` that still hold the bytes Tsuzuki published there
+ * (`removeManaged`: one regular file at a time, never through a link), so a
+ * file the owner put in the novel folder or in place of one of Tsuzuki's, or
+ * one recorded before schema 7, is never touched, and an uploaded file is
+ * kept. It runs inside `withManagedFiles`, so no writer publishes while it
+ * decides (U64). Removed: a chapter file
  * without a released `done` or `flagged` row or under an old name, an EPUB
  * (at any path a build wrote, an old title's included) whose `epubState` is
  * not `valid`, the copies of an eval run (`report-<runId>.md` and its side
@@ -376,7 +423,12 @@ export function epubState(workspace: Workspace, path = workspace.paths.epub): Ep
  * it at the end of every run, `importSides` and `alignNovel` at their end,
  * `exportBook` in every build.
  */
-export async function withdrawUnreleased(workspace: Workspace): Promise<void> {
+export function withdrawUnreleased(workspace: Workspace): Promise<void> {
+	return withManagedFiles(workspace, () => withdrawNow(workspace));
+}
+
+// `withdrawUnreleased`'s walk, inside its turn.
+async function withdrawNow(workspace: Workspace): Promise<void> {
 	const { store, paths } = workspace;
 	const files = store.managedFiles();
 	const failures: string[] = [];

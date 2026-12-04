@@ -433,6 +433,27 @@ export function modelText(choice: { engine: string; model: string; effort: strin
 	return `${choice.model} on ${choice.engine}, ${choice.effort} effort`;
 }
 
+type Route = { route: { engine: string; model: string; effort: string }[]; chapters: number };
+
+// One route: its first model, then each one asked after a refusal.
+const routeText = ({ route }: Route) =>
+	route
+		.map((choice, i) => (i === 0 ? modelText(choice) : `${modelText(choice)} after a refusal`))
+		.join(", then ");
+
+/**
+ * Where a planned run sends its chapters (`TranslatePlan.routes`, built from
+ * the engines usable now), as the phrase after "Sends 3 chapters": "with
+ * <model>, then <fallback> after a refusal", or each route with its chapters
+ * when they differ. Empty when nothing is sent.
+ */
+export function routesText(routes: Route[]): string {
+	const [only] = routes;
+	if (!only) return "";
+	if (routes.length === 1) return `with ${routeText(only)}`;
+	return `with ${routes.map((r) => `${routeText(r)} for ${plural(r.chapters, "chapter")}`).join("; ")}`;
+}
+
 /** How much of the prompt came from the provider's cache, or a dash before the first answer. */
 export const cacheText = (share: number | null) =>
 	share === null ? "–" : `${Math.round(share * 100)}%`;

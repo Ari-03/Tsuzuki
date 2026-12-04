@@ -17,7 +17,7 @@ import {
 	TERMS_SCHEMA,
 	VOICES_SCHEMA,
 } from "../knowledge/index.ts";
-import { createRunController } from "../run/controller.ts";
+import { createRunController, RunHalted } from "../run/controller.ts";
 import { type ChapterJob, releasedEvalRun, translateStep, writeEvalReport } from "./index.ts";
 import {
 	chapterInBody,
@@ -307,7 +307,9 @@ describe("refusals", () => {
 		expect(primary.calls).toHaveLength(1);
 		expect(fallback.calls).toHaveLength(0);
 		expect(ws.store.spendByPurpose().map((r) => [r.engine, r.calls])).toEqual([["claude-api", 1]]);
-		expect(ws.store.latestTranslation(6, "translate")).toBeNull();
+		// The refusal was saved before the fallback asked (U68), so the primary is never paid again.
+		const saved = ws.store.latestTranslation(6, "translate");
+		expect(saved?.status === "refused" && saved.refusedBy).toEqual(["claude-api"]);
 	});
 	test("a refusal that names minors is saved blocked with its cost and no fallback", async () => {
 		const ws = book("ko", { raw: 4, human: 3 });
@@ -1398,5 +1400,166 @@ describe("restamp after a raise (U20)", () => {
 		const [call] = primary.calls;
 		if (!call) throw new Error("no call");
 		expect(saved?.status === "done" && saved.promptHash).toBe(refusalKey(call));
+	});
+});
+
+describe("round 6", () => {
+	// The gate with a hook that records each attempt, and stops the run at attempt `haltAt`.
+	function gated(
+		ws: Workspace,
+		engines: EngineProvider,
+		seen: (request: EngineRequest) => void,
+		haltAt = 0,
+	) {
+		let attempts = 0;
+		return clearanceGate(engines, ws.store, 0, async (request) => {
+			attempts += 1;
+			seen(request);
+			if (attempts === haltAt) throw new RunHalted();
+		});
+	}
+
+	test("U66: the primary's refusal is booked before the fallback asks, which is priced as itself", async () => {
+		// A cheap primary and a dearer fallback, as in the finding.
+		const ws = book("zh", {
+			raw: 4,
+			human: 3,
+			config: (c) => ({ ...c, translate: { ...c.translate, model: "claude-haiku-5-5" } }),
+		});
+		const primary = primaryFake("zh", () => ({ kind: "refusal" }));
+		const fallback = fallbackFake("zh");
+		const asked: { model: string; costUsd: number; spentUsd: number }[] = [];
+		const step = translateStep(
+			ws,
+			gated(ws, providerOf(primary, fallback), (request) =>
+				asked.push({
+					model: request.model,
+					costUsd: step.attemptCostUsd(request),
+					spentUsd: ws.store.totalSpendUsd(),
+				}),
+			),
+			1,
+			translateOptions(ws),
+		);
+		const [job] = step.jobs;
+		if (!job) throw new Error("no job");
+		// The chapter as a run on the fallback's model prices it.
+		const fallbackChoice = ws.config.fallback;
+		if (!fallbackChoice) throw new Error("no fallback");
+		const onFallback = translateStep(ws, providerOf(fallback), 1, {
+			...translateOptions(ws),
+			choice: fallbackChoice,
+		}).jobs[0]?.estimateUsd;
+		await step.worker(job, signal);
+		const [first, second] = asked;
+		expect(first).toMatchObject({ model: "claude-haiku-5-5", spentUsd: 0 });
+		expect(first?.costUsd).toBeCloseTo(job.estimateUsd, 12);
+		// The fallback asks with the primary's charge already in the ledger.
+		expect(second?.model).toBe("gpt-6.2-sol");
+		expect(second?.spentUsd).toBeGreaterThan(0);
+		expect(second?.costUsd).toBeCloseTo(onFallback ?? -1, 12);
+		expect(second?.costUsd).toBeGreaterThan(10 * job.estimateUsd);
+	});
+
+	test("U68: a stop while the fallback waits keeps the primary's refusal and its charge", async () => {
+		const ws = book("zh", { raw: 4, human: 3 });
+		const primary = primaryFake("zh", () => ({ kind: "refusal" }));
+		const fallback = fallbackFake("zh");
+		const step = translateStep(
+			ws,
+			gated(ws, providerOf(primary, fallback), () => {}, 2),
+			1,
+			translateOptions(ws),
+		);
+		await expect(runFirst(ws, step)).rejects.toBeInstanceOf(RunHalted);
+		const saved = ws.store.latestTranslation(4, "translate");
+		expect(saved?.status === "refused" && saved.refusedBy).toEqual(["claude-api"]);
+		expect(ws.store.spendByPurpose().map((r) => [r.engine, r.calls])).toEqual([["claude-api", 1]]);
+
+		// A plain rerun finishes what was confirmed: the chapter goes to the fallback alone, once.
+		const engines = providerOf(primary, fallback);
+		const plain = translateStep(ws, engines, 2, translateOptions(ws));
+		expect(plain.jobs.map((job) => job.route.map((c) => c.engine))).toEqual([["openai-api"]]);
+		const { saved: after } = await runFirst(ws, plain);
+		expect(after?.status).toBe("done");
+		expect(primary.calls).toHaveLength(1);
+		expect(fallback.calls).toHaveLength(1);
+		expect(ws.store.spendByPurpose().reduce((n, r) => n + r.calls, 0)).toBe(2);
+		expect(translateStep(ws, engines, 3, translateOptions(ws)).jobs).toEqual([]);
+	});
+
+	test("a stop while the fallback waits, then a fallback that refuses too: the chapter is refused by both", async () => {
+		const ws = book("zh", { raw: 4, human: 3 });
+		const primary = primaryFake("zh", () => ({ kind: "refusal" }));
+		const fallback = fallbackFake("zh", () => ({ kind: "refusal" }));
+		const engines = providerOf(primary, fallback);
+		const step = translateStep(
+			ws,
+			gated(ws, engines, () => {}, 2),
+			1,
+			translateOptions(ws),
+		);
+		await expect(runFirst(ws, step)).rejects.toBeInstanceOf(RunHalted);
+		const { saved } = await runFirst(ws, translateStep(ws, engines, 2, translateOptions(ws)));
+		expect(saved?.status === "refused" && saved.refusedBy).toEqual(["claude-api", "openai-api"]);
+		expect([primary.calls.length, fallback.calls.length]).toEqual([1, 1]);
+		// Nothing is left to ask, plainly or under --retry-refused.
+		expect(translateStep(ws, engines, 3, translateOptions(ws)).jobs).toEqual([]);
+		const retry = translateStep(ws, engines, 3, translateOptions(ws, { retryRefused: true }));
+		expect(retry.jobs).toEqual([]);
+	});
+
+	test("a chapter refused while its fallback was missing waits for --retry-refused", async () => {
+		const ws = book("zh", { raw: 4, human: 3 });
+		const primary = primaryFake("zh", () => ({ kind: "refusal" }));
+		const fallback = fallbackFake("zh");
+		const { saved } = await runFirst(
+			ws,
+			translateStep(ws, providerOf(primary), 1, translateOptions(ws)),
+		);
+		expect(saved?.status === "refused" && saved.refusedBy).toEqual(["claude-api"]);
+		// The fallback is set up now; a plain run does not send the chapter, a retry does.
+		const engines = providerOf(primary, fallback);
+		expect(translateStep(ws, engines, 2, translateOptions(ws)).jobs).toEqual([]);
+		const retry = translateStep(ws, engines, 2, translateOptions(ws, { retryRefused: true }));
+		expect(retry.jobs.map((job) => job.route.map((c) => c.engine))).toEqual([["openai-api"]]);
+	});
+
+	test("U68: a job run again after its fallback failed asks only the fallback", async () => {
+		const ws = book("zh", { raw: 4, human: 3 });
+		const primary = primaryFake("zh", () => ({ kind: "refusal" }));
+		let failing = true;
+		const fallback = createFakeEngine({
+			id: "openai-api",
+			respond: (request) => {
+				if (!failing) return translating("zh")(request);
+				failing = false;
+				return {
+					kind: "error",
+					error: new EngineError("credit-exhausted", "out of credit", { engine: "openai-api" }),
+				};
+			},
+		});
+		const step = translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws));
+		await expect(runFirst(ws, step)).rejects.toMatchObject({ kind: "credit-exhausted" });
+		// Resumed: the controller runs the same job again.
+		const { result, saved } = await runFirst(ws, step);
+		expect(result.mark).toBe("done");
+		expect(saved?.engine).toBe("openai-api");
+		expect(primary.calls).toHaveLength(1);
+		// The primary's refusal and the fallback's answer; the call refused for credit is not billed.
+		expect(ws.store.spendByPurpose().reduce((n, r) => n + r.calls, 0)).toBe(2);
+	});
+
+	test("U69: a job's route names only the engines that are usable", () => {
+		const ws = book("zh", { raw: 4, human: 3 });
+		const primary = primaryFake("zh");
+		const fallback = fallbackFake("zh");
+		const routeOf = (engines: EngineProvider) =>
+			translateStep(ws, engines, 1, translateOptions(ws)).jobs.map((j) =>
+				j.route.map((c) => c.model),
+			);
+		expect(routeOf(providerOf(primary, fallback))).toEqual([["claude-sonnet-5-5", "gpt-6.2-sol"]]);
+		expect(routeOf(providerOf(primary))).toEqual([["claude-sonnet-5-5"]]);
 	});
 });

@@ -106,7 +106,7 @@ test("U39: an open edit of a learned term closes, draft and all, once a raise hi
 	await dialog.getByLabel("In English", { exact: true }).fill(draft);
 
 	// A terminal command changes the holdout, which raises the generation: learned terms are hidden.
-	const workspace = openWorkspace(join(app.library, id));
+	const workspace = openWorkspace(join(app.library, id), { exclusive: "learn" });
 	try {
 		const from = Number(workspace.store.getMeta(HOLDOUT_META_KEY));
 		workspace.store.setHoldout(from - 1);
@@ -125,7 +125,7 @@ test("U39: an open edit of a learned term closes, draft and all, once a raise hi
 
 // What Learn does to 王明 when it rebuilds the bundle in another process: a new rendering, same stamp.
 function rebuildWang(dir: string) {
-	const workspace = openWorkspace(dir);
+	const workspace = openWorkspace(dir, { exclusive: "learn" });
 	try {
 		const learned = workspace.loadLearned();
 		if (!learned) throw new Error("nothing learned");

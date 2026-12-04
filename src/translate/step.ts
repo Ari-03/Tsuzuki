@@ -22,6 +22,7 @@ import {
 	type Engine,
 	EngineError,
 	type EngineProvider,
+	type EngineRequest,
 	type EngineResult,
 } from "../engines/engine.ts";
 import { recordMinorsRefusal } from "../engines/gate.ts";
@@ -30,6 +31,7 @@ import {
 	isClean,
 	MINORS_REFUSAL,
 	notesCurrent,
+	requestCostUsd,
 	staleLearned,
 } from "../knowledge/index.ts";
 import { looksLikeRefusal, runQc, stripRuby } from "../text/index.ts";
@@ -39,8 +41,9 @@ import { buildChapterPrompt, buildPrefix, type ChapterPromptInput } from "./prom
 
 /**
  * A translate or eval job: one raw chapter. `route` is where it goes, in
- * order (`routeOf`), resolved when the step is built, so the worker sends it
- * where the plan said; `estimateUsd` prices it on the route's first model. A
+ * order (`routeOf`), resolved when the step is built from the engines usable
+ * then, so the worker sends it where the plan said (U69); `estimateUsd`
+ * prices it on the route's first model. A
  * `local` job is a chapter whose notes block it: it is saved as blocked
  * without a call, so its route is empty, its `estimateUsd` is 0 and the
  * controller reserves nothing for it.
@@ -160,14 +163,17 @@ function readyEngine(engines: EngineProvider, id: EngineId): Engine {
  * `onlyFlagged`, only flagged rows do). For eval, a row requested with a
  * different choice (engine, model, effort or thinking) also counts as
  * pending, so a second eval with another configuration translates the
- * holdout again. With `retryRefused`, a refused row is pending when an engine
- * on its route (`routeOf`) is usable; a blocked row never is. Jobs are the
+ * holdout again. With `retryRefused`, a refused row is pending when its
+ * route (`routeOf`: the usable engines that have not refused it) is not
+ * empty; a blocked row never is. Jobs are the
  * pending chapters with current or blocking notes (a chapter whose notes
  * block it is a `local` job, saved as blocked without a call); pending
  * chapters whose notes are missing, or clean and stale, are left out and
  * listed in `needsPrepass`. `retranslated` lists the jobs that buy a stale row of a
  * clean chapter again. Every request and saved row carries the generation,
- * and the clearance gate stops the run once it moves.
+ * and the clearance gate stops the run once it moves. `attemptCostUsd` prices
+ * one of the worker's attempts as its job is priced, on the attempt's model,
+ * so the run controller reserves a fallback as itself (U66).
  */
 export function translateStep(
 	workspace: Workspace,
@@ -181,6 +187,7 @@ export function translateStep(
 	retranslated: number[];
 	/** The chapter as the run sees it after its restamps. The plan reads the same projection. */
 	project: (rawIndex: number) => ProjectedRow;
+	attemptCostUsd: (request: EngineRequest) => number;
 } {
 	const { store, config } = workspace;
 	const generation = store.clearance();
@@ -209,15 +216,27 @@ export function translateStep(
 			(!options.range || (i >= options.range.from && i <= options.range.to)),
 	);
 	// Where a chapter goes, in order: the primary, then the fallback when it runs on another
-	// engine. A refused row being retried leaves out every engine that refused it.
+	// engine, each only while its engine is usable, so the plan names what is called (U69). A
+	// refused row being retried leaves out every engine that refused it.
 	const fallbackChoice =
 		config.fallback && config.fallback.engine !== choice.engine ? config.fallback : null;
+	const usable = [choice, fallbackChoice].filter(
+		(c): c is ModelChoice => c !== null && engines(c.engine).kind === "ready",
+	);
+	// A refused row this run may send on: under `retryRefused` to any usable engine that has not
+	// refused it; otherwise only to the engines its own run confirmed and never asked, because a
+	// stop or a failure came while the next one waited.
 	const refusedBefore = (current: Translation | null) =>
-		options.retryRefused && current?.status === "refused" ? current : null;
+		current?.status === "refused" && (options.retryRefused || current.unasked.length > 0)
+			? current
+			: null;
 	const routeOf = (current: Translation | null) => {
-		const refusedBy = refusedBefore(current)?.refusedBy ?? [];
-		return [choice, fallbackChoice].filter(
-			(c): c is ModelChoice => c !== null && !refusedBy.includes(c.engine),
+		const refused = refusedBefore(current);
+		if (refused === null) return usable;
+		return usable.filter(
+			(c) =>
+				!refused.refusedBy.includes(c.engine) &&
+				(options.retryRefused || refused.unasked.includes(c.engine)),
 		);
 	};
 	const retryFlagged = options.retryFlagged || options.onlyFlagged === true;
@@ -270,8 +289,7 @@ export function translateStep(
 		return (
 			current === null ||
 			(retryFlagged && current.status === "flagged") ||
-			(refusedBefore(current) !== null &&
-				routeOf(current).some((c) => engines(c.engine).kind === "ready")) ||
+			(refusedBefore(current) !== null && routeOf(current).length > 0) ||
 			isStale(i) ||
 			(purpose === "eval" && !sameChoice(current.requested, choice))
 		);
@@ -294,14 +312,16 @@ export function translateStep(
 		return { id: `raw:${rawIndex}`, label: `ch ${rawIndex}`, estimateUsd, rawIndex, local, route };
 	});
 
-	const save = (translation: Translation, results: EngineResult[]) =>
-		store.saveTranslation(
-			translation,
-			results.map((r) => ledgerEntry(r, { runId, purpose, rawIndex: translation.rawIndex })),
-		);
+	// A chapter attempt as its job is priced, on the attempt's model; any other request as a request.
+	const attemptCostUsd = (request: EngineRequest) => {
+		const [subject] = request.subjects;
+		return request.purpose === purpose && subject
+			? priceOf(subject.from, request.model)
+			: requestCostUsd(request);
+	};
 
-	// Translates one chapter: blocked check, first call on its route, one retry on the next engine
-	// after a refusal, QC, save.
+	// Translates one chapter: blocked check, a call on each engine of its route in turn while
+	// they refuse, QC, save. Each refusal is saved before the next engine is asked.
 	const worker: Worker<ChapterJob> = async (job, signal) => {
 		const chapter = store.getChapter("raw", job.rawIndex);
 		if (!chapter) throw new Error(`Raw chapter ${job.rawIndex} is not in the database`);
@@ -314,6 +334,16 @@ export function translateStep(
 			generation,
 		};
 		const results: EngineResult[] = [];
+		// Results whose charge is in the ledger: each save books the ones after it.
+		let booked = 0;
+		const book = () => {
+			const entries = results
+				.slice(booked)
+				.map((r) => ledgerEntry(r, { runId, purpose, rawIndex: chapter.index }));
+			booked = results.length;
+			return entries;
+		};
+		const save = (translation: Translation) => store.saveTranslation(translation, book());
 		const totalsOf = (last: EngineResult | null) => ({
 			...base,
 			engine: last?.engine ?? choice.engine,
@@ -328,7 +358,7 @@ export function translateStep(
 			last: EngineResult | null,
 		) => {
 			const totals = totalsOf(last);
-			save({ ...totals, status: "blocked", reason }, results);
+			save({ ...totals, status: "blocked", reason });
 			return {
 				costUsd: totals.costUsd,
 				costIsEstimate: totals.costIsEstimate,
@@ -341,6 +371,11 @@ export function translateStep(
 		if (blockedReason) return saveBlocked(blockedReason, null);
 
 		const { row: current, released: currentReleased } = project(chapter.index);
+		// A refusal this run saved already (the job runs again after a pause or a failed
+		// fallback): the engines it names are not asked again (U68).
+		const latestRow = store.latestTranslation(chapter.index, purpose);
+		const savedRefusal =
+			latestRow?.status === "refused" && latestRow.runId === runId ? latestRow : null;
 		const { prompt, hash: promptHash } = promptFor(
 			chapter,
 			retryFindingsOf(current, retryFlagged, generation),
@@ -373,44 +408,49 @@ export function translateStep(
 				return result;
 			} catch (error) {
 				// Calls already answered were billed; keep them in the ledger even though nothing is saved.
-				if (results.length > 0) {
-					store.addLedger(
-						results.map((r) => ledgerEntry(r, { runId, purpose, rawIndex: chapter.index })),
-					);
-				}
+				const unbooked = book();
+				if (unbooked.length > 0) store.addLedger(unbooked);
 				throw error;
 			}
 		};
 
-		const [firstChoice, nextChoice] = job.route;
-		if (!firstChoice) throw new Error(`Raw chapter ${chapter.index} has no engine left to try`);
-		const first = await call(firstChoice, readyEngine(engines, firstChoice.engine));
-		let result = first;
-		if (refusalOf(first, expectedChars) !== null && !minorsRefusal(first) && nextChoice) {
-			const next = engines(nextChoice.engine);
-			if (next.kind === "ready") result = await call(nextChoice, next.engine);
+		// Who refused the chapter so far, and what they said. A retried chapter keeps the engines
+		// that refused it before, so none is asked twice. What they said may quote a chapter
+		// blocked since, so it is kept only from a released row or from this run.
+		const earlier = savedRefusal ?? refusedBefore(current);
+		const refusal = {
+			refusedBy: earlier?.refusedBy ?? [],
+			details: earlier && (savedRefusal !== null || currentReleased) ? [earlier.detail] : [],
+		};
+		const route = job.route.filter((c) => !refusal.refusedBy.includes(c.engine));
+		// Every engine refused it in this run already, and that is saved: nothing more to pay.
+		if (route.length === 0 && savedRefusal) {
+			return { costUsd: 0, costIsEstimate: false, mark: "refused" };
 		}
-
-		// `call` flagged the chapter, which raised the clearance generation, so nothing built
-		// before this reaches another request until learn and prepass rebuild.
-		if (results.some(minorsRefusal)) return saveBlocked("minors-in-sexual-content", result);
-
+		let result: EngineResult | null = null;
+		for (const [i, next] of route.entries()) {
+			result = await call(next, readyEngine(engines, next.engine));
+			// `call` flagged the chapter, which raised the clearance generation, so nothing built
+			// before this reaches another request until learn and prepass rebuild.
+			if (minorsRefusal(result)) return saveBlocked("minors-in-sexual-content", result);
+			const why = refusalOf(result, expectedChars);
+			if (why === null) break;
+			refusal.refusedBy = [...new Set([...refusal.refusedBy, result.engine])];
+			refusal.details = [...refusal.details, `${result.engine} ${result.model}: ${why}`];
+			// Saved, with its charge, before the next engine is asked, so a stop or a pause while
+			// that attempt waits keeps the refusal and the run never pays for it again (U68).
+			// Its `unasked` are the engines still to ask, so a plain rerun finishes the route.
+			save({
+				...totalsOf(result),
+				status: "refused",
+				refusedBy: refusal.refusedBy,
+				unasked: route.slice(i + 1).map((c) => c.engine),
+				detail: refusal.details.join("; "),
+			});
+		}
+		if (!result) throw new Error(`Raw chapter ${chapter.index} has no engine left to try`);
 		const totals = totalsOf(result);
 		if (result.kind === "refusal" || refusalOf(result, expectedChars) !== null) {
-			// A retried chapter keeps the engines that refused it before, so none is asked twice. What
-			// they said may quote a chapter blocked since, so it is kept only from a released row.
-			const earlier = refusedBefore(current);
-			const details = results.map((r) => `${r.engine} ${r.model}: ${refusalOf(r, expectedChars)}`);
-			const earlierDetail = earlier && currentReleased ? [earlier.detail] : [];
-			save(
-				{
-					...totals,
-					status: "refused",
-					refusedBy: [...new Set([...(earlier?.refusedBy ?? []), ...results.map((r) => r.engine)])],
-					detail: [...earlierDetail, ...details].join("; "),
-				},
-				results,
-			);
 			return { costUsd: totals.costUsd, costIsEstimate: totals.costIsEstimate, mark: "refused" };
 		}
 
@@ -424,7 +464,7 @@ export function translateStep(
 			qc: config.qc,
 		});
 		const status = findings.some((f) => f.severity === "flag") ? "flagged" : "done";
-		save({ ...totals, status, text, findings, prefixHash, promptHash }, results);
+		save({ ...totals, status, text, findings, prefixHash, promptHash });
 		// The saved row is the result. A failed file write must not rerun the paid call;
 		// export rewrites every chapter file from the saved text. A row saved after the
 		// generation moved is not released, so its file is removed, not written.
@@ -443,6 +483,7 @@ export function translateStep(
 		restamped,
 		retranslated,
 		project,
+		attemptCostUsd,
 	};
 }
 

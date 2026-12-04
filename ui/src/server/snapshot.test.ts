@@ -165,7 +165,7 @@ test("U45: a reimport between the table's reads never pairs a blocked text's tit
 	// Another connection, as a terminal `tsuzuki import` would be: raw 2 now holds raw 4's text,
 	// which is blocked, so raw 2 gets raw 4's flagged notes back in the same write.
 	const reimport = () => {
-		const other = openWorkspace(dir);
+		const other = openWorkspace(dir, { exclusive: "import" });
 		try {
 			other.store.replaceChapters("raw", [
 				chapter("raw", 1),
@@ -217,7 +217,7 @@ test("U49: the library card counts only released translations", () => {
 // glossary.json, here with a term the page must not show as current.
 const REBUILT_TERM = "新学的词";
 function startRebuild(dir: string) {
-	const other = openWorkspace(dir);
+	const other = openWorkspace(dir, { exclusive: "learn" });
 	try {
 		other.store.setMeta("learned_generation", "none");
 		const entry = {

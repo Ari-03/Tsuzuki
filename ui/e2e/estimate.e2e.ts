@@ -21,7 +21,7 @@ describe("estimated prices", () => {
 	test("the job feed, the eval budget line and the eval cost facts show ~", async () => {
 		const id = await app.makeNovel("prepassed", "estimates", "Estimates");
 		// A budget, so the eval dialog's budget line names the spend.
-		const workspace = openWorkspace(join(app.library, id));
+		const workspace = openWorkspace(join(app.library, id), { exclusive: "test" });
 		try {
 			workspace.saveConfig({ ...workspace.config, budgetUsd: 50 });
 		} finally {

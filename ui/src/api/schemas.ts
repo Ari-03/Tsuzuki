@@ -6,6 +6,7 @@
 import { z } from "zod";
 import type {
 	AlignOverride,
+	AlignRequest,
 	RunOverrides,
 	RunRequest,
 	TranslateRequest,
@@ -51,21 +52,24 @@ export const translateRequest = z.discriminatedUnion("command", [
 	evalRun,
 ]) satisfies z.ZodType<TranslateRequest>;
 
+/** The paid check of weak pairs, as `planAlignRun` plans it; the alignment page sends no fixes. */
+export const alignRequest = z.object({
+	command: z.literal("align"),
+	overrides: z.array(alignOverride).max(1000),
+	reset: z.boolean(),
+}) satisfies z.ZodType<AlignRequest>;
+
 // The plan's `revision` the start dialog showed. `prepareRun` plans again under
 // the novel's lock and refuses the start (`PlanChanged`) when it differs (U28).
 const confirmed = { confirmed: z.string().min(1) };
 
 /**
  * Any run the manager can start: the pair check, learn, prepass, translate or
- * eval. A paid translate or eval start carries the revision the owner confirmed.
+ * eval. A paid pair check, translate or eval start carries the revision the
+ * owner confirmed.
  */
 export const runRequest = z.discriminatedUnion("command", [
-	// The paid check of weak pairs; the alignment page starts it with no fixes.
-	z.object({
-		command: z.literal("align"),
-		overrides: z.array(alignOverride).max(1000),
-		reset: z.boolean(),
-	}),
+	alignRequest.extend(confirmed),
 	z.object({ command: z.literal("learn"), holdout: z.number().int().min(0).nullable() }),
 	z.object({ command: z.literal("prepass"), range: range.nullable() }),
 	translate.extend(confirmed),

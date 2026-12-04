@@ -94,6 +94,7 @@ bun test ./ui/e2e/flow.e2e.ts       # a browser test under bun's test runner
 8. **Biome lints build output.** `biome.json` must exclude `ui/dist`, `**/.tanstack` and `**/routeTree.gen.ts`.
 9. **`routeTree.gen.ts` is generated** by dev and build, and `tsc -p ui` needs it. Git-ignore it (parallel packages would otherwise conflict in a generated file) and run the UI build before `tsc` in `check`.
 10. **A custom `src/start.ts` turns off the automatic CSRF middleware.** Add `createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })` next to our own guard.
+11. **One copy of each module per process.** `ui/server.ts` once imported `configureRuntime` from source and then loaded the bundle, so the process held two copies of the engines. The engines it configured threw the source copy's `EngineError`, and every `instanceof EngineError` in the bundle's run code missed it: a credit, spend-limit or sign-in error never paused a run in `tsuzuki ui`, and rate limits were not retried (ACCEPTANCE criterion 21, round 6). The bundle's entry `ui/src/server.ts` now exports what `ui/server.ts` and the browser-test harness call (`configureRuntime`, `checkRequest`, `denyFraming`, the run `manager`), and `ui/server.ts` takes them from the loaded bundle; it may import only types from source, which `ui/src/server/server-imports.test.ts` checks.
 11. **Invalid server-function input answers 500**, not 400. Harmless here; do not build on the status code.
 12. **`bun test` ignores `*.e2e.ts` by default** and runs it when the path is given. That is how the browser test stays out of the unit run.
 13. **Dev writes `ui/.tanstack/`** (and warned about a failed `chown` in the sandbox). Git-ignore it.
@@ -112,8 +113,9 @@ src/
 ui/
   package.json          @tsuzuki/ui, exact versions
   vite.config.ts        tailwindcss(), tanstackStart(), viteReact(); host 127.0.0.1, strictPort
-  server.ts             Production entry: Bun.serve, static files, the Start handler
+  server.ts             Production entry: Bun.serve, static files, the Start handler; runs only the bundle's code
   src/
+    server.ts           The server bundle's entry: the Start handler, and the exports ui/server.ts and the harness use
     start.ts            Request middleware: the guard, then CSRF
     router.tsx
     routes/             Pages and the two server routes (section 9)
@@ -126,7 +128,7 @@ ui/
 
 Rules for builders:
 
-- `ui/src/server/**` is imported only from `ui/src/api/**`, from server route handlers and from `ui/server.ts`. Client components import `ui/src/api/**` and `ui/src/shared/**`. The acceptance check greps `dist/client` for server code.
+- `ui/src/server/**` is imported only from `ui/src/api/**`, from server route handlers and from `ui/src/server.ts`; `ui/server.ts` and the browser tests reach it through the built bundle's exports (trap 11). Client components import `ui/src/api/**` and `ui/src/shared/**`. The acceptance check greps `dist/client` for server code.
 - `ui/` may import from `src/app`, `src/core` (types, pricing), `src/store` and `src/engines/factory.ts`, `src/engines/engine.ts`. It does not import from `src/cli`.
 - Relative imports with the `.ts` extension, as the rest of the repo. No path aliases.
 - No `any`, no non-null assertions (Biome enforces both). Server-function inputs are zod schemas; handler and client types are inferred from them. Types that cross the wire come from `src/core` or `ui/src/shared`.
@@ -214,7 +216,9 @@ export type RunRequest =
 	    onlyFlagged?: boolean; // only flagged chapters, none untranslated (the UI's Redo); the CLI never sets it
 	    confirmed?: string;    // the plan revision the dialog showed; the UI always sends it
 	    run: RunOverrides }
-	| { command: "eval"; judge: boolean; confirmed?: string; run: RunOverrides };
+	| { command: "eval"; judge: boolean; confirmed?: string; run: RunOverrides }
+	| { command: "align"; overrides: AlignOverride[]; reset: boolean;
+	    confirmed?: string }; // the `planAlign` revision; the CLI's `align --verify` sends none
 
 export type RunHooks = Pick<DriveOptions<Job>, "endOnPause" | "attach" | "onJob" | "warn">;
 export type RunReport = { outcome: StepOutcome; lines: string[] };
@@ -544,7 +548,7 @@ Alignment          409 pairs · translation starts at raw chapter 412
   Fix:  raw [112]–[112]  =  fan translation [118]–[119]    [ Save ]
 ```
 
-"Check weak pairs" is `align --verify` and costs money, so it confirms first. It starts an `align` run: the run panel shows its spend live with Pause and Stop, and once the run ends the page says how many pairs it newly marked as checked. Saving a fix or a reset can raise the generation; the pipeline then shows Learn as out of date.
+"Check weak pairs" is `align --verify` and costs money, so it confirms first: the dialog shows `planAlign`'s model, pair count, estimate and budget, and the start carries its revision, so a settings change after the dialog opened refuses the start rather than running another model or budget. It starts an `align` run: the run panel shows its spend live with Pause and Stop, and once the run ends the page says how many pairs it newly marked as checked. Saving a fix or a reset can raise the generation; the pipeline then shows Learn as out of date.
 
 ### Chapters
 
@@ -699,7 +703,7 @@ No test uses a real key or the network. The seam is the same one the CLI tests u
 | SSE | `bun test` | `sseResponse` framing, heartbeat, unsubscribe on abort; `hello` first with the full state; snapshot throttling keeps state changes. |
 | Guard | `bun test` | The table of Host, Origin, method and `Sec-Fetch-Site` cases. |
 | Library, uploads, views, words, glossary edit | `bun test` | Folder-name validation (including `..`, `/`, a leading dot); upload names reduced to base names, bad extensions dropped, duplicates refused; `pipelineView` for each stage of a fixture novel; `chapterRows` states; every sentence in `words.ts`; a glossary edit sets `origin: "manual"` and leaves the stamp alone. |
-| Browser | `playwright-core` 1.65.2 inside `bun test` (`ui/e2e/*.e2e.ts`) | Against the production build, started in the test process by `serve({ port: 0, novels: <temp>, engines: <fake> })`. Flows in `ACCEPTANCE.md`: create, upload, align, learn, prepass, eval, translate with pause, resume and stop, the flagged and blocked views, the clearance card, export and download, a rejected cross-origin POST. |
+| Browser | `playwright-core` 1.65.2 inside `bun test` (`ui/e2e/*.e2e.ts`) | Against the production build, started in the test process by `serve({ port: 0, novels: <temp>, engines: <fake> })`; the harness drives runs through the bundle's own `manager`, so the tests run the code `tsuzuki ui` runs. `engine-errors.e2e.ts` points the real Claude adapter at a loopback mock: a credit-balance 400 pauses the run after one request with the provider's message and Resume, and two 529 overloaded answers are retried in the gate and the chapter is saved. Flows in `ACCEPTANCE.md`: create, upload, align, learn, prepass, eval, translate with pause, resume and stop, the flagged and blocked views, the clearance card, export and download, a rejected cross-origin POST. |
 
 Playwright's own runner is not used: `playwright-core` driven from `bun test` was the combination the spike ran, and it keeps one test runner in the repo. The browser is Chrome Headless Shell, installed once with `bunx playwright-core install chromium-headless-shell`.
 

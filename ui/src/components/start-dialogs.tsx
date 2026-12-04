@@ -16,7 +16,7 @@ import type { RunOverrides } from "../../../src/app/index.ts";
 import type { Effort, ModelChoice } from "../../../src/core/types.ts";
 import type { getSettings } from "../api/novel.ts";
 import { planLearnRun, planRun, startRun } from "../api/runs.ts";
-import { modelText, parseBudget } from "../shared/words.ts";
+import { modelText, parseBudget, routesText } from "../shared/words.ts";
 import { judgePlanText } from "../shared/words-eval.ts";
 import {
 	ABOUT_EVAL,
@@ -616,6 +616,7 @@ function PlanSummary({ plan }: { plan: Plan }) {
 	return (
 		<>
 			<p className="tabular font-medium text-ink">{planText(plan)}</p>
+			{plan.jobs > 0 && <p className="text-ink-soft">Sent {routesText(plan.routes)}.</p>}
 			{restampLines(plan).map((line) => (
 				<p key={line} className="tabular text-ink-soft">
 					{line}

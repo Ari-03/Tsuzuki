@@ -10,8 +10,8 @@ import {
 	count,
 	type Explanation,
 	languageName,
-	modelText,
 	plural,
+	routesText,
 	usd,
 } from "./words.ts";
 
@@ -215,20 +215,21 @@ export function sendToWords(index: number, engine: string): StartWords {
 
 /**
  * The plan line of a start dialog: how many chapters are sent, the estimate
- * and the model, and how many are recorded as blocked at no cost.
+ * and the models they go to (`routesText`), and how many are recorded as
+ * blocked at no cost.
  */
 export function planText(plan: {
 	jobs: number;
 	blocked: number;
 	estimateUsd: number;
-	choice: { engine: string; model: string; effort: string };
+	routes: Parameters<typeof routesText>[0];
 }): string {
 	const blocked = blockedPlanText(plan.blocked);
 	if (plan.jobs === 0 && plan.blocked === 0) {
 		return "There is nothing to send: this may have changed since the page loaded. Close this and look again.";
 	}
 	if (plan.jobs === 0) return `Nothing is sent. ${blocked}`;
-	const sent = `Sends ${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd, false)}, with ${modelText(plan.choice)}.`;
+	const sent = `Sends ${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd, false)}, ${routesText(plan.routes)}.`;
 	return blocked === "" ? sent : `${sent} ${blocked}`;
 }
 

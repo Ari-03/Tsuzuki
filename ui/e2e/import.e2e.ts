@@ -92,7 +92,7 @@ describe("import", () => {
 		await result.getByText(`Imported ${RAW} raw chapters, from “第1章” to “第${RAW}章”.`).waitFor();
 
 		// A terminal command's content check blocks the last chapter while the receipt is open.
-		const workspace = openWorkspace(join(app.library, id));
+		const workspace = openWorkspace(join(app.library, id), { exclusive: "prepass" });
 		try {
 			workspace.store.saveNotes({
 				rawIndex: RAW,

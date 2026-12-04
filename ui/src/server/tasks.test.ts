@@ -456,7 +456,7 @@ describe.skipIf(!built)("upload and download routes", () => {
 		expect(unstamped.status).toBe(409);
 		expect(await unstamped.text()).toContain("Build it again to download it.");
 		// A real build (one placeholder, for a chapter a provider declined) stamps it.
-		const workspace = openWorkspace(novel);
+		const workspace = openWorkspace(novel, { exclusive: "export" });
 		try {
 			const { store } = workspace;
 			store.saveTranslation(
@@ -475,10 +475,16 @@ describe.skipIf(!built)("upload and download routes", () => {
 					generation: store.clearance(),
 					status: "refused",
 					refusedBy: ["claude-api"],
+					unasked: [],
 					detail: "declined",
 				},
 				[],
 			);
+			// That file is not one Tsuzuki wrote, so a build refuses to write over it.
+			await expect(exportBook(workspace, { withHuman: false, epubPath: null })).rejects.toThrow(
+				"so it will not write over it",
+			);
+			rmSync(epub);
 			await exportBook(workspace, { withHuman: false, epubPath: null });
 		} finally {
 			workspace.close();

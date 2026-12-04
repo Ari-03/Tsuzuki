@@ -79,8 +79,9 @@ export function recordMinorsRefusal(
  * Awaited by the gate before each physical attempt, retries and fallbacks
  * included, with the attempt's request and signal. The run controller
  * supplies it (`driveStep`): it holds the attempt while the run is paused
- * and lets it go on resume, rejects once the run is stopped, and holds an
- * attempt the live budget cannot cover.
+ * (a pause pressed while the hook runs included) and lets it go on resume,
+ * rejects once the run is stopped, and holds an attempt the live budget
+ * cannot cover, priced on the attempt's own model.
  */
 export type BeforeAttempt = (request: EngineRequest, signal: AbortSignal) => Promise<void>;
 

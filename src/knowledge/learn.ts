@@ -73,9 +73,10 @@ export type ModelCalls = { calls: number; estimateUsd: number };
  * generation, which stamps every request and the saved bundle. `calls` is
  * what the run would pay for on each model: on the cheap one, a content check
  * per unchecked raw chapter and a terms call per job that asks for terms; on
- * the translate one, the style call unless its reply is cached, and the
- * voices call, priced at its largest prompt, since its prompt depends on the
- * terms the run learns.
+ * the translate one, the style call unless its reply is cached for groups
+ * whose chapters are all checked already (a check still to run may drop a
+ * group, and so change the prompt), and the voices call, priced at its
+ * largest prompt, since its prompt depends on the terms the run learns.
  * Jobs are the training groups with a raw chapter without notes or whose
  * terms prompt has no cached reply, so a rerun resumes; a group a stored note
  * already blocks is a job only for its unchecked chapters, and its estimate
@@ -201,13 +202,16 @@ export function learnStep(
 		};
 	});
 	// The style prompt as `finish` builds it, from the training groups no stored note blocks.
-	const style = stylePrompt(
-		store,
-		config,
-		training.filter((g) => store.listNotes(g.raw).every((notes) => isClean(notes))),
+	const styleGroups = training.filter((g) =>
+		store.listNotes(g.raw).every((notes) => isClean(notes)),
 	);
+	const style = stylePrompt(store, config, styleGroups);
 	const voiceChars = VOICE_CHARACTERS * (VOICE_LINES * (VOICE_LINE_CHARS + 3) + 80);
-	const styleCached = cachedReply(store, { ...style, choice: config.translate }) !== null;
+	// A cached reply is free only when no content check still to run can drop one of its groups,
+	// which would change the prompt; otherwise the call counts, so `calls` stays an upper bound (U71).
+	const styleCached =
+		styleGroups.every((g) => unchecked(g).length === 0) &&
+		cachedReply(store, { ...style, choice: config.translate }) !== null;
 	const finishCost = (prefixChars: number, bodyChars: number) =>
 		promptCostUsd(config.translate.model, prefixChars + bodyChars, config.maxOutputTokens);
 	const calls = {

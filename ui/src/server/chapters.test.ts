@@ -93,7 +93,7 @@ function translation(
 				promptHash: null,
 			};
 		case "refused":
-			return { ...base, status, refusedBy: ["claude-api"], detail: "declined" };
+			return { ...base, status, refusedBy: ["claude-api"], unasked: [], detail: "declined" };
 		case "blocked":
 			return { ...base, status, reason: "minors-in-sexual-content" };
 	}

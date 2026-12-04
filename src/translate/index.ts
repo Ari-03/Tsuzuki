@@ -23,7 +23,7 @@ export {
 	savedEvalChapter,
 	withdrawEvalRecord,
 } from "./eval-stamp.ts";
-export { writeChapterOutput } from "./output.ts";
+export { chapterOutput, writeChapterOutput } from "./output.ts";
 export {
 	buildChapterPrompt,
 	buildPrefix,

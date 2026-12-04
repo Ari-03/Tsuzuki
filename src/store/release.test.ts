@@ -163,6 +163,7 @@ describe("restampTranslation", () => {
 			...row(1, 3, null),
 			status: "refused",
 			refusedBy: ["claude-api"],
+			unasked: [],
 			detail: "declined",
 		};
 		store.saveTranslation(refused, []);
@@ -270,7 +271,7 @@ test("schema 4 to 5: rows keep their generation, prompt_hash is NULL, the counte
 
 		const upgraded = openStore(path);
 		try {
-			expect(upgraded.getMeta("schema_version")).toBe("6");
+			expect(upgraded.getMeta("schema_version")).toBe("7");
 			expect(upgraded.clearance()).toBe(generation);
 			expect(upgraded.latestTranslation(1, "translate")).toMatchObject({
 				generation,

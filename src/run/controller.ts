@@ -36,8 +36,10 @@ const REAL_CLOCK: RunClock = {
 };
 
 /**
- * Each job, in flight or next, reserves this multiple of its expected cost. A
- * job expected to cost nothing (saved without a call) reserves nothing.
+ * Each job, in flight or next, reserves this multiple of its expected cost;
+ * once it dispatches an attempt, this multiple of that attempt's estimate
+ * instead. A job expected to cost nothing (saved without a call) reserves
+ * nothing.
  */
 const RESERVE_FACTOR = 1.5;
 /** Cooldown after a slow-down error that carried no retry-after. */
@@ -62,14 +64,17 @@ export type Finisher = (signal: AbortSignal) => Promise<PauseReason | null>;
 /**
  * Awaited before each provider attempt of a job or of the finisher, retries
  * and fallbacks included (the clearance gate's `beforeAttempt`). `signal` is
- * the job's or the finisher's; `costUsd` is what the attempt is expected to
- * cost, which only a finisher's attempt reserves, since each job's reserve
- * is already held. It resolves at once while the run is running and the live
- * budget covers what is spent and reserved, publishing a snapshot so spend
- * made so far shows. When the budget does not, the run drains for budget.
- * While the run drains or is paused, the attempt is held until resume (when
- * it checks again) or stop (when it rejects with `RunHalted`), so a pause
- * stops spending at once and a held job keeps what it paid for.
+ * the job's or the finisher's; `costUsd` is what this attempt is expected to
+ * cost. The attempt reserves its own estimate, in place of what its job held
+ * until then, so a fallback on a dearer model is priced as itself (U66); the
+ * caller books each settled attempt's charge before the next one asks. The
+ * hook publishes a snapshot, so spend made so far shows, and then resolves
+ * only while the run is still running and the live budget covers what is
+ * spent and reserved: a listener that pauses on that snapshot holds this
+ * attempt too (U67). When the budget does not cover it, the run drains for
+ * budget. While the run drains or is paused, the attempt is held until
+ * resume (when it checks again) or stop (when it rejects with `RunHalted`),
+ * so a pause stops spending at once and a held job keeps what it paid for.
  */
 export type Dispatch = (signal: AbortSignal, costUsd: number) => Promise<void>;
 
@@ -98,7 +103,8 @@ export function createRunController<J extends Job>(
 	clock: RunClock = REAL_CLOCK,
 ): RunController & { dispatch: Dispatch } {
 	type Entry = { job: J; attempts: number; requeues: number };
-	type Flight = { entry: Entry; abort: AbortController };
+	// `attemptUsd`: the reserve of the attempt the job last dispatched; null before its first.
+	type Flight = { entry: Entry; abort: AbortController; attemptUsd: number | null };
 
 	const queue: Entry[] = options.jobs.map((job) => ({ job, attempts: 0, requeues: 0 }));
 	const flights = new Set<Flight>();
@@ -137,6 +143,9 @@ export function createRunController<J extends Job>(
 	const expectedFor = (job: J) =>
 		job.estimateUsd === 0 ? 0 : Math.max(job.estimateUsd, avgCostUsd() ?? 0);
 	const reserveFor = (job: J) => RESERVE_FACTOR * expectedFor(job);
+	// What a job in flight holds: its attempt's reserve once it dispatched one, else its own.
+	const heldBy = (flight: Flight) => flight.attemptUsd ?? reserveFor(flight.entry.job);
+	const reservedUsd = () => [...flights].reduce((sum, f) => sum + heldBy(f), 0);
 
 	const snapshot = (): RunSnapshot => {
 		const avg = avgCostUsd();
@@ -193,11 +202,7 @@ export function createRunController<J extends Job>(
 			if (flights.size >= (primed ? effective : 1)) return;
 			// A job expected to cost nothing makes no call, so spend over the budget never holds it (U60).
 			if (budgetUsd !== null && expectedFor(next.job) > 0) {
-				const reserved = [...flights].reduce(
-					(sum, f) => sum + reserveFor(f.entry.job),
-					reserveFor(next.job),
-				);
-				if (spentUsd() + reserved > budgetUsd) {
+				if (spentUsd() + reservedUsd() + reserveFor(next.job) > budgetUsd) {
 					if (flights.size === 0) {
 						state = { kind: "paused", reason: { kind: "budget", spentUsd: spentUsd(), budgetUsd } };
 					}
@@ -225,7 +230,7 @@ export function createRunController<J extends Job>(
 	};
 
 	const launch = (entry: Entry) => {
-		const flight: Flight = { entry, abort: new AbortController() };
+		const flight: Flight = { entry, abort: new AbortController(), attemptUsd: null };
 		flights.add(flight);
 		const run = async (): Promise<Settled> => {
 			try {
@@ -245,16 +250,24 @@ export function createRunController<J extends Job>(
 		// A launch runs its worker up to here inside `pump`; yield first, so this never re-enters
 		// it, and attempts start in the order their jobs were launched.
 		await Promise.resolve();
+		const attemptUsd = RESERVE_FACTOR * costUsd;
+		const flight = [...flights].find((f) => f.abort.signal === signal);
+		// A job's attempt replaces its job's reserve; the finisher runs alone, so it adds its own.
+		if (flight) flight.attemptUsd = attemptUsd;
+		const covered = () =>
+			budgetUsd === null || spentUsd() + reservedUsd() + (flight ? 0 : attemptUsd) <= budgetUsd;
 		for (;;) {
 			const stopped = state.kind === "stopping" || state.kind === "stopped";
 			if (signal.aborted || stopped || state.kind === "finished") throw new RunHalted();
 			if (state.kind === "running") {
-				const reserved = [...flights].reduce(
-					(sum, f) => sum + reserveFor(f.entry.job),
-					signal === finishing?.signal ? RESERVE_FACTOR * costUsd : 0,
-				);
-				if (budgetUsd === null || spentUsd() + reserved <= budgetUsd) return update();
-				state = { kind: "draining", reason: { kind: "budget", spentUsd: spentUsd(), budgetUsd } };
+				if (budgetUsd !== null && !covered()) {
+					state = { kind: "draining", reason: { kind: "budget", spentUsd: spentUsd(), budgetUsd } };
+				} else {
+					update();
+					// A listener may have paused, stopped or lowered the budget on that snapshot.
+					if (state.kind === "running" && !signal.aborted && covered()) return;
+					continue;
+				}
 			}
 			// Draining or paused: hold this attempt until resume or stop, then look again.
 			held += 1;

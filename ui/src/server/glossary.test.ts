@@ -428,7 +428,7 @@ test("U56: a save of an entry Learn rebuilt since the dialog opened is refused, 
 	if (!opened) throw new Error("the fixture has no 王明");
 
 	// Learn rebuilds 王明 while the dialog is open.
-	const workspace = openWorkspace(novel);
+	const workspace = openWorkspace(novel, { exclusive: "learn" });
 	try {
 		const learned = workspace.loadLearned();
 		if (!learned) throw new Error("nothing learned");

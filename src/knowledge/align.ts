@@ -58,6 +58,13 @@ export type AlignSummary = {
  * a later pair check carries nothing learned through the old pairing.
  */
 export function align(workspace: Workspace, options: AlignOptions): AlignSummary {
+	const groups = alignGroups(workspace, options);
+	workspace.store.saveAlignment(groups);
+	return summarize(groups, new Set());
+}
+
+/** The groups `align` saves for `options`, computed without a write; `planAlign` hashes them. */
+export function alignGroups(workspace: Workspace, options: AlignOptions): AlignmentGroup[] {
 	const { store } = workspace;
 	const counts = { raw: store.chapterCount("raw"), human: store.chapterCount("human") };
 	// A reimport clears the saved alignment, so saved groups always fit the current chapters.
@@ -80,13 +87,11 @@ export function align(workspace: Workspace, options: AlignOptions): AlignSummary
 	let groups = alignChapters(store.listChapters("raw"), store.listChapters("human"));
 	for (const override of winners) groups = applyOverride(groups, override);
 	const verifiedBefore = saved.filter((g) => g.method === "verified");
-	groups = groups.map((g) =>
+	return groups.map((g) =>
 		g.method === "auto"
 			? (verifiedBefore.find((v) => sameRange(v.raw, g.raw) && sameRange(v.human, g.human)) ?? g)
 			: g,
 	);
-	store.saveAlignment(groups);
-	return summarize(groups, new Set());
 }
 
 // The summary of `groups`, where `rejected` holds the first raw chapter of each group the check said no to.
@@ -114,18 +119,19 @@ function summarize(groups: AlignmentGroup[], rejected: Set<number>): AlignSummar
  * reply that is not a clean `{ same }` counts as a no. Every request carries
  * the generation read when the step is built, so the gate stops the run once
  * a refusal naming minors flags a chapter. Throws when the cheap engine is
- * unavailable.
+ * unavailable. `groups` is the pairing to check, the saved one by default;
+ * `planAlign` passes the one `align` would save.
  */
 export function verifyStep(
 	workspace: Workspace,
 	engines: EngineProvider,
 	runId: number,
+	groups: AlignmentGroup[] = workspace.store.getAlignment(),
 ): Step<Job> & { skipped: number; summary: () => AlignSummary } {
 	const { store, config } = workspace;
 	const engine = engineFor(engines, config.cheap);
 	const generation = store.clearance();
 	const check = contentCheck(workspace, engine, runId, generation);
-	const groups = store.getAlignment();
 	// Known not sendable from notes already stored; unchecked groups stay candidates.
 	const knownBlocked = (range: ChapterRange) =>
 		store.listNotes(range).some((notes) => !isClean(notes));

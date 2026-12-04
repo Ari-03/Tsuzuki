@@ -23,6 +23,7 @@ import type { JobOutcome } from "./drive.ts";
 import {
 	InvalidOverride,
 	PlanChanged,
+	planAlign,
 	planLearn,
 	planTranslate,
 	prepareRun,
@@ -633,6 +634,49 @@ describe("round 5", () => {
 		expect(fallbacks()).toBe(1);
 	});
 
+	test("a stop while the fallback is held, then a plain rerun: only the fallback is called, once", async () => {
+		const held: { controller: RunController | null } = { controller: null };
+		const first = HUMAN + 1;
+		const { engines, fake } = fakeEngines("zh", (request) => {
+			const n = Number(/## Chapter to translate\n\n\D*(\d+)/.exec(request.body)?.[1] ?? 0);
+			if (request.purpose !== "translate" || n !== first) return reply("zh", request);
+			if (request.model.startsWith("gpt-")) return reply("zh", request);
+			// The primary refuses as Stop is pressed, so the fallback is held and dropped.
+			held.controller?.stop();
+			return { kind: "refusal" };
+		});
+		const calls = (gpt: boolean) =>
+			fake.calls.filter(
+				(c) =>
+					c.purpose === "translate" &&
+					c.model.startsWith("gpt-") === gpt &&
+					c.body.includes(`## Chapter to translate\n\n第${first}章`),
+			).length;
+		const workspace = open(await learnedNovel());
+		const request = { ...translateRequest(), limit: 1 };
+		const stopped = await prepareRun(workspace, engines, request).run({
+			...quietHooks(),
+			attach: (controller) => {
+				held.controller = controller;
+				return () => {};
+			},
+		});
+		expect(stopped.outcome.kind).toBe("stopped");
+		expect([calls(false), calls(true)]).toEqual([1, 0]);
+
+		// The plan the owner confirms for the rerun names the fallback alone for that chapter.
+		held.controller = null;
+		const { fallback } = workspace.config;
+		if (!fallback) throw new Error("no fallback");
+		expect(planTranslate(workspace, engines, request).routes).toEqual([
+			{ route: [fallback], chapters: 1 },
+		]);
+		const { outcome } = await prepareRun(workspace, engines, request).run(quietHooks());
+		expect(outcome.kind).toBe("finished");
+		expect([calls(false), calls(true)]).toEqual([1, 1]);
+		expect(workspace.store.latestTranslation(first, "translate")?.status).toBe("done");
+	});
+
 	test("U57: a judge retry after a transient error does not start once pause is pressed", async () => {
 		const held: { controller: RunController | null } = { controller: null };
 		const { engines, fake } = fakeEngines("zh", (request) => {
@@ -669,7 +713,7 @@ describe("round 5", () => {
 		if (!saved) throw new Error(`chapter ${RAW} was not translated`);
 		const { id: _, ...row } = saved;
 		workspace.store.saveTranslation(
-			{ ...row, status: "refused", refusedBy: ["claude-api"], detail: "no" },
+			{ ...row, status: "refused", refusedBy: ["claude-api"], unasked: [], detail: "no" },
 			[],
 		);
 		const retry = { ...translateRequest(), retryRefused: true };
@@ -805,3 +849,173 @@ async function rebuildWith(workspace: Workspace, engines: EngineProvider, holdou
 	await prepareRun(workspace, engines, { command: "learn", holdout }).run(quietHooks());
 	await prepareRun(workspace, engines, { command: "prepass", range: null }).run(quietHooks());
 }
+
+describe("round 6", () => {
+	// Flushes until `done` holds, failing after many rounds.
+	async function until(done: () => boolean) {
+		for (let i = 0; i < 500; i++) {
+			if (done()) return;
+			await new Promise((resolve) => setTimeout(resolve, 1));
+		}
+		throw new Error("condition not reached");
+	}
+
+	const withoutOpenAi =
+		(engines: EngineProvider): EngineProvider =>
+		(id) =>
+			id === "openai-api" ? unavailable(id) : engines(id);
+
+	// Saves chapter RAW as refused by the primary, so a retry may go to the fallback alone.
+	async function refusedByPrimary(workspace: Workspace, engines: EngineProvider) {
+		await prepareRun(workspace, engines, translateRequest()).run(quietHooks());
+		const saved = workspace.store.latestTranslation(RAW, "translate");
+		if (!saved) throw new Error(`chapter ${RAW} was not translated`);
+		const { id: _, ...row } = saved;
+		workspace.store.saveTranslation(
+			{ ...row, status: "refused", refusedBy: ["claude-api"], unasked: [], detail: "no" },
+			[],
+		);
+	}
+
+	test("U69: the plan routes each chapter through the usable engines, and the revision follows them", async () => {
+		const workspace = open(await learnedNovel());
+		const { engines } = fakeEngines("zh");
+		const { translate, fallback } = workspace.config;
+		if (!fallback) throw new Error("no fallback");
+		const both = planTranslate(workspace, engines, translateRequest());
+		expect(both.routes).toEqual([{ route: [translate, fallback], chapters: RAW - HUMAN }]);
+		const alone = planTranslate(workspace, withoutOpenAi(engines), translateRequest());
+		expect(alone.routes).toEqual([{ route: [translate], chapters: RAW - HUMAN }]);
+		// A configured fallback becoming usable changes what runs, so a start confirmed before is refused.
+		expect(both.revision).not.toBe(alone.revision);
+		expect(() =>
+			prepareRun(workspace, engines, { ...translateRequest(), confirmed: alone.revision }),
+		).toThrow(PlanChanged);
+	});
+
+	test("U69: a fallback-only dry run names the fallback's model, the one it calls", async () => {
+		const novel = await learnedNovel();
+		const workspace = open(novel);
+		const { engines } = fakeEngines("zh");
+		await refusedByPrimary(workspace, engines);
+		const plan = planTranslate(workspace, engines, { ...translateRequest(), retryRefused: true });
+		const { fallback } = workspace.config;
+		if (!fallback) throw new Error("no fallback");
+		expect(plan.routes).toEqual([{ route: [fallback], chapters: 1 }]);
+
+		const dry = await tsuzuki(
+			["translate", "-C", novel, "--dry-run", "--retry-refused", "--from", `${RAW}`],
+			engines,
+		);
+		expect(dry.code).toBe(0);
+		const [summary] = dry.stdout.split("\n");
+		expect(summary).toContain("gpt-6.2-sol");
+		expect(summary).not.toContain(workspace.config.translate.model);
+	});
+
+	test("U55: a translate or learn plan reads the learned files before its snapshot", async () => {
+		const workspace = open(await learnedNovel());
+		let inside = false;
+		const reads: boolean[] = [];
+		const watched: Workspace = {
+			...workspace,
+			store: {
+				...workspace.store,
+				snapshot: (read) => {
+					inside = true;
+					try {
+						return workspace.store.snapshot(read);
+					} finally {
+						inside = false;
+					}
+				},
+			},
+			loadLearned: () => {
+				reads.push(inside);
+				return workspace.loadLearned();
+			},
+		};
+		planTranslate(watched, fakeEngines("zh").engines, translateRequest());
+		planLearn(watched, null);
+		expect(reads.length).toBeGreaterThan(0);
+		expect(reads.filter((read) => read)).toEqual([]);
+	});
+
+	const pairCheck = { command: "align" as const, overrides: [], reset: false };
+
+	test("U70: a pair check confirmed before a settings change is refused, and the plan as it is now runs", async () => {
+		const { engines, fake } = fakeEngines("zh");
+		const workspace = open(await importedNovel());
+		const plan = planAlign(workspace, pairCheck);
+		expect(plan).toMatchObject({ choice: workspace.config.cheap, budgetUsd: null, checks: 1 });
+		expect(plan.estimateUsd).toBeGreaterThan(0);
+
+		const { cheap } = workspace.config;
+		workspace.saveConfig({ ...workspace.config, cheap: { ...cheap, model: "claude-opus-5-5" } });
+		expect(() =>
+			prepareRun(workspace, engines, { ...pairCheck, confirmed: plan.revision }),
+		).toThrow(PlanChanged);
+		workspace.saveConfig({ ...workspace.config, cheap, budgetUsd: 5 });
+		expect(() =>
+			prepareRun(workspace, engines, { ...pairCheck, confirmed: plan.revision }),
+		).toThrow(PlanChanged);
+		workspace.saveConfig({ ...workspace.config, budgetUsd: null });
+		// A pairing fixed by hand since the plan changes the pairs it checks.
+		const override = { raw: { from: 2, to: 3 }, human: { from: 2, to: 2 } };
+		expect(planAlign(workspace, { ...pairCheck, overrides: [override] }).revision).not.toBe(
+			plan.revision,
+		);
+		expect(fake.calls).toHaveLength(0);
+
+		const { outcome } = await prepareRun(workspace, engines, {
+			...pairCheck,
+			confirmed: plan.revision,
+		}).run(quietHooks());
+		expect(outcome.kind).toBe("finished");
+		expect(fake.calls.filter((c) => c.json === SAME_SCHEMA)).toHaveLength(1);
+	});
+
+	test("an invalid --set throws before any run is recorded, with or without a confirmation", async () => {
+		const { engines, fake } = fakeEngines("zh");
+		const workspace = open(await importedNovel());
+		const runs = workspace.store.listRuns().length;
+		const bad = {
+			...pairCheck,
+			overrides: [{ raw: { from: 999, to: 999 }, human: { from: 1, to: 1 } }],
+		};
+		const outside = "Override raw:999-999 is outside the";
+		expect(() => planAlign(workspace, bad)).toThrow(outside);
+		expect(() => prepareRun(workspace, engines, { ...bad, confirmed: "x" })).toThrow(outside);
+		await expect(prepareRun(workspace, engines, bad).run(quietHooks())).rejects.toThrow(outside);
+		expect(workspace.store.listRuns()).toHaveLength(runs);
+		expect(fake.calls).toHaveLength(0);
+	});
+
+	test("U65: a pair check paused for budget has already withdrawn what the new pairing set aside", async () => {
+		const { engines } = fakeEngines("zh");
+		const workspace = open(await learnedNovel());
+		await prepareRun(workspace, engines, translateRequest()).run(quietHooks());
+		const file = join(workspace.paths.chaptersDir, `${String(HUMAN + 1).padStart(4, "0")}.md`);
+		expect(existsSync(file)).toBe(true);
+
+		workspace.saveConfig({ ...workspace.config, budgetUsd: 0 });
+		const held: { controller: RunController | null } = { controller: null };
+		const override = { raw: { from: 2, to: 3 }, human: { from: 2, to: 2 } };
+		const running = prepareRun(workspace, engines, {
+			...pairCheck,
+			overrides: [override],
+		}).run({
+			endOnPause: () => false,
+			warn: () => {},
+			attach: (controller) => {
+				held.controller = controller;
+				return () => {};
+			},
+		});
+		await until(() => held.controller?.snapshot().state.kind === "paused");
+		// The new pairing raised the generation: the chapter's file is gone while the check waits.
+		expect(existsSync(file)).toBe(false);
+		held.controller?.stop();
+		expect((await running).outcome.kind).toBe("stopped");
+	});
+});

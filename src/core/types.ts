@@ -280,7 +280,17 @@ export type Translation = TranslationBase &
 				 */
 				promptHash: string | null;
 		  }
-		| { status: "refused"; refusedBy: EngineId[]; detail: string }
+		| {
+				status: "refused";
+				refusedBy: EngineId[];
+				/**
+				 * The engines on the route its run confirmed that were never asked: a
+				 * stop or a failure came while the next one waited. A plain rerun sends
+				 * the chapter to these alone; an empty list leaves it to `--retry-refused`.
+				 */
+				unasked: EngineId[];
+				detail: string;
+		  }
 		| { status: "blocked"; reason: "minors-in-sexual-content" | "content-check-refused" }
 	);
 

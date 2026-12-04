@@ -118,15 +118,33 @@ describe("words for the start dialogs", () => {
 	});
 
 	test("the plan and the budget", () => {
-		const choice = { engine: "claude-api", model: "claude-sonnet-5-5", effort: "medium" };
-		expect(planText({ jobs: 3, blocked: 0, estimateUsd: 0.108, choice })).toBe(
+		const sonnet = { engine: "claude-api", model: "claude-sonnet-5-5", effort: "medium" };
+		const sol = { engine: "openai-api", model: "gpt-6.2-sol", effort: "high" };
+		const routes = [{ route: [sonnet], chapters: 3 }];
+		expect(planText({ jobs: 3, blocked: 0, estimateUsd: 0.108, routes })).toBe(
 			"Sends 3 chapters, estimated $0.108, with claude-sonnet-5-5 on claude-api, medium effort.",
 		);
-		expect(planText({ jobs: 0, blocked: 0, estimateUsd: 0, choice })).toContain("nothing to send");
-		expect(planText({ jobs: 2, blocked: 1, estimateUsd: 0.072, choice })).toBe(
+		// U69: the fallback is named as what a refusal sends it to, and a refused chapter goes there alone.
+		expect(
+			planText({
+				jobs: 3,
+				blocked: 0,
+				estimateUsd: 0.108,
+				routes: [
+					{ route: [sonnet, sol], chapters: 2 },
+					{ route: [sol], chapters: 1 },
+				],
+			}),
+		).toBe(
+			"Sends 3 chapters, estimated $0.108, with claude-sonnet-5-5 on claude-api, medium effort, then gpt-6.2-sol on openai-api, high effort after a refusal for 2 chapters; gpt-6.2-sol on openai-api, high effort for 1 chapter.",
+		);
+		expect(planText({ jobs: 0, blocked: 0, estimateUsd: 0, routes: [] })).toContain(
+			"nothing to send",
+		);
+		expect(planText({ jobs: 2, blocked: 1, estimateUsd: 0.072, routes })).toBe(
 			"Sends 2 chapters, estimated $0.072, with claude-sonnet-5-5 on claude-api, medium effort. 1 chapter is recorded as blocked at no cost: the content check blocks it, so nothing is sent.",
 		);
-		expect(planText({ jobs: 0, blocked: 2, estimateUsd: 0, choice })).toBe(
+		expect(planText({ jobs: 0, blocked: 2, estimateUsd: 0, routes: [] })).toBe(
 			"Nothing is sent. 2 chapters are recorded as blocked at no cost: the content check blocks them, so nothing is sent.",
 		);
 		expect(budgetLine({ totalUsd: 14.82, hasEstimate: false, budgetUsd: null })).toBe(

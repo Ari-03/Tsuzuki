@@ -5,6 +5,7 @@
 
 import { lstatSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { withLearnedRead } from "../../../src/app/index.ts";
 import { staysInside } from "../../../src/core/fs.ts";
 import type { Workspace } from "../../../src/core/store.ts";
 import { openWorkspace } from "../../../src/store/index.ts";
@@ -82,29 +83,6 @@ export function novelIds(root = runtime().libraryRoot): string[] {
 		(name) => isNovelId(name) && holdsConfig(join(library, name)),
 	);
 	return names.sort((a, b) => a.localeCompare(b));
-}
-
-/**
- * `workspace` with its learned bundle read now, which every later
- * `loadLearned` hands back. `readLearned` checks the bundle's stamp in the
- * database before and after reading the files. Inside `store.snapshot` both
- * checks see the frozen stamp while the files are live, so a learn save in
- * progress would pass as current (U55). Call this outside any snapshot, then
- * read the rest inside one. A read that throws (a link out, broken JSON)
- * throws again from `loadLearned`, so only a view that uses the bundle fails.
- * `paths` and `config` are copied as they are now; a view never changes them.
- */
-export function withLearnedRead(workspace: Workspace): Workspace {
-	let load: Workspace["loadLearned"];
-	try {
-		const bundle = workspace.loadLearned();
-		load = () => bundle;
-	} catch (error) {
-		load = () => {
-			throw error;
-		};
-	}
-	return { ...workspace, loadLearned: load };
 }
 
 /**

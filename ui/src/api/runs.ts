@@ -1,19 +1,19 @@
 // Server functions for runs: start one, press a run-panel button, or plan a
-// translate, eval or learn run. Starting and steering go through the run
-// manager; planning only reads.
+// translate, eval, pair check or learn run. Starting and steering go through
+// the run manager; planning only reads.
 
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { planLearn, planTranslate } from "../../../src/app/index.ts";
+import { planAlign, planLearn, planTranslate } from "../../../src/app/index.ts";
 import { openWorkspace } from "../../../src/store/index.ts";
-import { novelDir, withLearnedRead } from "../server/library.ts";
+import { novelDir } from "../server/library.ts";
 import { type ControlTarget, manager } from "../server/runs.ts";
 import { runtime } from "../server/runtime.ts";
-import { control, novelName, runRequest, translateRequest } from "./schemas.ts";
+import { alignRequest, control, novelName, runRequest, translateRequest } from "./schemas.ts";
 
 /**
- * Starts a run. A translate or eval start carries `confirmed`, the plan
- * revision the dialog showed; the run manager's `prepareRun` plans again under
+ * Starts a run. A pair check, translate or eval start carries `confirmed`, the
+ * plan revision the dialog showed; the run manager's `prepareRun` plans again under
  * the novel's lock and rejects with `PlanChanged`'s sentence when what the run
  * would send or cost has changed since. Resolves with the live activity, or
  * rejects with the sentence that says why not.
@@ -45,15 +45,31 @@ export const controlRun = createServerFn({ method: "POST" })
 
 /**
  * What a translate or eval run would send and cost, the CLI's `--dry-run`.
- * Takes no lock, writes nothing and calls no engine.
+ * Takes no lock, writes nothing and calls no engine. The plan reads the
+ * learned files before its store snapshot itself (U55).
  */
 export const planRun = createServerFn({ method: "GET" })
 	.validator(z.object({ novel: novelName, request: translateRequest }))
 	.handler(({ data }) => {
 		const workspace = openWorkspace(novelDir(data.novel));
 		try {
-			// The plan reads inside a store snapshot; the learned files are read before it (U55).
-			return planTranslate(withLearnedRead(workspace), runtime().engines(), data.request);
+			return planTranslate(workspace, runtime().engines(), data.request);
+		} finally {
+			workspace.close();
+		}
+	});
+
+/**
+ * What the pair check would cost, on which model, under which budget
+ * (`planAlign`). The alignment page starts it with this plan's revision.
+ * Takes no lock, writes nothing and calls no engine.
+ */
+export const planAlignRun = createServerFn({ method: "GET" })
+	.validator(z.object({ novel: novelName, request: alignRequest }))
+	.handler(({ data }) => {
+		const workspace = openWorkspace(novelDir(data.novel));
+		try {
+			return planAlign(workspace, data.request);
 		} finally {
 			workspace.close();
 		}
@@ -69,7 +85,7 @@ export const planLearnRun = createServerFn({ method: "GET" })
 	.handler(({ data }) => {
 		const workspace = openWorkspace(novelDir(data.novel));
 		try {
-			return planLearn(withLearnedRead(workspace), data.holdout);
+			return planLearn(workspace, data.holdout);
 		} finally {
 			workspace.close();
 		}

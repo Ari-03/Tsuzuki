@@ -15,7 +15,12 @@ import type {
 	Worker,
 } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
-import { EngineError, type EngineProvider, pausesRun } from "../engines/engine.ts";
+import {
+	EngineError,
+	type EngineProvider,
+	type EngineRequest,
+	pausesRun,
+} from "../engines/engine.ts";
 import { requestCostUsd } from "../knowledge/index.ts";
 import { createRunController, type Dispatch, type Finisher } from "../run/controller.ts";
 import { workspaceEngines } from "./engines.ts";
@@ -40,6 +45,15 @@ export type RunMeter = { cacheShare: number | null; hasEstimate: boolean };
 
 /** One job's result as `onJob` reports it. `costIsEstimate` is true when part of `costUsd` was priced by estimate. */
 export type JobOutcome = ({ kind: "saved" } & JobResult) | { kind: "failed"; message: string };
+
+/**
+ * A step as `driveStep` drives it. `attemptCostUsd` prices one attempt for
+ * the controller's reserve (the translate step prices a chapter on the
+ * attempt's model); without it an attempt is priced by `requestCostUsd`.
+ */
+export type DrivenStep<J extends Job> = Step<J> & {
+	attemptCostUsd?: (request: EngineRequest) => number;
+};
 
 /** Everything `driveStep` needs besides the step builder. */
 export type DriveOptions<J extends Job> = {
@@ -94,7 +108,8 @@ const savedOf = (s: RunSnapshot) => s.done + s.flagged + s.refused + s.blocked;
  * provider that meters cache use), and drives it with the controller. Budget
  * is the novel's total: spend before this run counts. Every attempt of every
  * call, a job's or `finish`'s, retries and fallbacks included, first awaits
- * the controller's `dispatch` in the clearance gate: once pause is pressed
+ * the controller's `dispatch` in the clearance gate, priced by the step's
+ * `attemptCostUsd` (else `requestCostUsd`): once pause is pressed
  * (or the budget cannot cover it) no further attempt starts, the calls in
  * flight settle, and resume lets the held ones go; stop ends them with
  * nothing sent. `step.finish` runs inside the controller once every job is
@@ -115,16 +130,17 @@ const savedOf = (s: RunSnapshot) => s.done + s.flagged + s.refused + s.blocked;
  * `withdrawUnreleased` runs last, so its files hold released text only.
  */
 export async function driveStep<J extends Job>(
-	build: (runId: number, engines: EngineProvider) => Step<J>,
+	build: (runId: number, engines: EngineProvider) => DrivenStep<J>,
 	options: DriveOptions<J>,
 ): Promise<StepOutcome> {
 	const { workspace, command } = options;
 	const { store } = workspace;
-	// The controller's hook, set once it exists; nothing is sent before it starts.
+	// The controller's hook and the step's pricing, set once they exist; nothing is sent before.
 	let dispatch: Dispatch = async () => {};
+	let attemptCostUsd = requestCostUsd;
 	// First, so a fake-engine folder refuses a real engine before anything is recorded.
 	const source = workspaceEngines(options.engines, workspace, (request, signal) =>
-		dispatch(signal, requestCostUsd(request)),
+		dispatch(signal, attemptCostUsd(request)),
 	);
 	const runId = store.startRun(command);
 	let outcome: StepOutcome | null = null;
@@ -150,6 +166,7 @@ export async function driveStep<J extends Job>(
 			};
 		};
 		const step = build(runId, engines);
+		attemptCostUsd = step.attemptCostUsd ?? requestCostUsd;
 		// The generation the step was built at: `build` is synchronous, so nothing moved it since.
 		const generation = store.clearance();
 

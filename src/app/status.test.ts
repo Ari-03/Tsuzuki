@@ -47,7 +47,7 @@ test("an unavailable engine is reported with its reason", () => {
 });
 
 test("translated rows that are no longer released are set aside, and pending again", async () => {
-	const workspace = openWorkspace(novel);
+	const workspace = openWorkspace(novel, { exclusive: "test" });
 	try {
 		const before = statusReport(workspace, engines).chapters.translate;
 		expect(before).toMatchObject({ done: 2, setAside: 0 });
@@ -59,20 +59,18 @@ test("translated rows that are no longer released are set aside, and pending aga
 			setAside: 2,
 			pending: before.pending + 2,
 		});
-		const sentence = "2 translated chapters are set aside until translate runs again.";
-		expect((await tsuzuki(["status", "-C", novel], engines)).stdout).toContain(sentence);
-		const exported = await tsuzuki(["export", "-C", novel], engines);
-		expect(exported.code).toBe(1);
-		expect(exported.stderr).toContain(
-			"2 translated chapters are set aside until translate runs again.",
-		);
 	} finally {
 		workspace.close();
 	}
+	const sentence = "2 translated chapters are set aside until translate runs again.";
+	expect((await tsuzuki(["status", "-C", novel], engines)).stdout).toContain(sentence);
+	const exported = await tsuzuki(["export", "-C", novel], engines);
+	expect(exported.code).toBe(1);
+	expect(exported.stderr).toContain(sentence);
 });
 
 test("U48: a stale row outside the translate range, such as one fan text covers now, is not set aside", () => {
-	const workspace = openWorkspace(novel);
+	const workspace = openWorkspace(novel, { exclusive: "test" });
 	try {
 		const before = setAsideChapters(workspace.store);
 		const saved = workspace.store.latestTranslation(11, "translate");
@@ -89,7 +87,7 @@ test("U48: a stale row outside the translate range, such as one fan text covers 
 });
 
 test("U61: a stale row before the translate range is not counted as done", () => {
-	const workspace = openWorkspace(novel);
+	const workspace = openWorkspace(novel, { exclusive: "test" });
 	try {
 		const before = statusReport(workspace, engines).chapters.translate;
 		const saved = workspace.store.latestTranslation(11, "translate");
@@ -106,7 +104,7 @@ test("U61: a stale row before the translate range is not counted as done", () =>
 });
 
 test("Fable 5: needsAttention counts the flagged and refused chapters in the translate range", () => {
-	const workspace = openWorkspace(novel);
+	const workspace = openWorkspace(novel, { exclusive: "test" });
 	try {
 		const { store } = workspace;
 		const saved = store.latestTranslation(11, "translate");
@@ -119,6 +117,7 @@ test("Fable 5: needsAttention counts the flagged and refused chapters in the tra
 			...row,
 			status: "refused" as const,
 			refusedBy: ["claude-api" as const],
+			unasked: [],
 			detail: "no",
 			generation: store.clearance(),
 		};

@@ -1,16 +1,19 @@
 // `/n/$novel/align`: the alignment page (DESIGN section 9). The pairs of raw
 // and fan-translated chapters, low-confidence ones first; a fix by hand with a
 // four-number form; a reset after a confirmation; and the paid check of weak
-// pairs with the cheap model, confirmed first with the budget shown. Every
-// free change goes through `saveAlignment`, a task holding the novel's lock;
-// the paid check is an `align` run, so the run panel shows its cost live,
-// with Pause and Stop, like every other run.
+// pairs with the cheap model, confirmed first from its plan (`planAlignRun`:
+// the model, the budget and the pairs). Every free change goes through
+// `saveAlignment`, a task holding the novel's lock; the paid check is an
+// `align` run started with the plan's revision, so a check whose model,
+// budget or pairs changed since is refused (U70), and the run panel shows its
+// cost live, with Pause and Stop, like every other run.
 
 import { createFileRoute, getRouteApi, Link, useRouter } from "@tanstack/react-router";
 import { type FormEvent, useState } from "react";
+import type { AlignRequest } from "../../../../../src/app/index.ts";
 import type { AlignmentGroup, ChapterRange } from "../../../../../src/core/types.ts";
 import { getAlignment, getSettings } from "../../../api/novel.ts";
-import { startRun } from "../../../api/runs.ts";
+import { planAlignRun, startRun } from "../../../api/runs.ts";
 import { saveAlignment } from "../../../api/tasks.ts";
 import { Badge, type BadgeTone } from "../../../components/badge.tsx";
 import { Button } from "../../../components/button.tsx";
@@ -74,6 +77,14 @@ export const Route = createFileRoute("/n/$novel/align")({
 type Alignment = Awaited<ReturnType<typeof getAlignment>>;
 type Group = Alignment["groups"][number];
 type Fix = { raw: ChapterRange; human: ChapterRange };
+type AlignPlan = Awaited<ReturnType<typeof planAlignRun>>;
+type PlanState =
+	| { kind: "loading" }
+	| { kind: "ready"; plan: AlignPlan }
+	| { kind: "error"; message: string };
+
+// The pair check as the page starts it: no fixes, the saved pairing.
+const PAIR_CHECK: AlignRequest = { command: "align", overrides: [], reset: false };
 
 const METHOD_TONES: Record<AlignmentGroup["method"], BadgeTone> = {
 	auto: "neutral",
@@ -131,6 +142,8 @@ function AlignPage() {
 	const [notice, setNotice] = useState<string | null>(null);
 	const [editing, setEditing] = useState<number | null>(null);
 	const [confirm, setConfirm] = useState<"verify" | "reset" | null>(null);
+	// The plan the check dialog shows and the start confirms.
+	const [plan, setPlan] = useState<PlanState>({ kind: "loading" });
 
 	const blocked = alignBlockedText({
 		busy: activity !== null && pending === null,
@@ -151,12 +164,23 @@ function AlignPage() {
 	}
 
 	const verified = alignment.groups.filter((g) => g.method === "verified").length;
-	async function verify() {
+	async function askVerify() {
+		setConfirm("verify");
+		setPlan({ kind: "loading" });
+		try {
+			setPlan({
+				kind: "ready",
+				plan: await planAlignRun({ data: { novel, request: PAIR_CHECK } }),
+			});
+		} catch (failure) {
+			setPlan({ kind: "error", message: startProblemText(failure) });
+		}
+	}
+	async function verify(confirmed: AlignPlan) {
 		setConfirm(null);
 		setNotice(null);
-		const started = await act("verify", () =>
-			startRun({ data: { novel, request: { command: "align", overrides: [], reset: false } } }),
-		);
+		const request = { ...PAIR_CHECK, confirmed: confirmed.revision };
+		const started = await act("verify", () => startRun({ data: { novel, request } }));
 		if (started?.kind === "run") setCheck({ runId: started.runId, before: verified });
 	}
 	// Once that run has ended, how it went; the page's data is reloaded on the end.
@@ -207,7 +231,14 @@ function AlignPage() {
 
 	const spend =
 		summary.error === null ? summary.spend : { totalUsd: 0, hasEstimate: false, budgetUsd: null };
-	const confirmText = verifyConfirmText({ weak: alignment.weak.length, model: cheap.model, spend });
+	const confirmText =
+		plan.kind === "ready"
+			? verifyConfirmText({
+					weak: alignment.weak.length,
+					model: plan.plan.choice.model,
+					spend: { ...spend, budgetUsd: plan.plan.budgetUsd },
+				})
+			: null;
 
 	return (
 		<div className="space-y-6">
@@ -246,7 +277,7 @@ function AlignPage() {
 						})}
 					</nav>
 					<div className="flex flex-wrap gap-2">
-						<Button disabled={locked} onClick={() => setConfirm("verify")}>
+						<Button disabled={locked} onClick={() => void askVerify()}>
 							{pending === "verify" ? "Starting…" : "Check weak pairs…"}
 						</Button>
 						<Button variant="quiet" disabled={locked} onClick={() => setConfirm("reset")}>
@@ -335,14 +366,24 @@ function AlignPage() {
 				actions={
 					<>
 						<Button onClick={() => setConfirm(null)}>Cancel</Button>
-						<Button variant="primary" disabled={!cheap.available} onClick={() => void verify()}>
+						<Button
+							variant="primary"
+							disabled={!cheap.available || plan.kind !== "ready"}
+							onClick={() => plan.kind === "ready" && void verify(plan.plan)}
+						>
 							Check the pairs
 						</Button>
 					</>
 				}
 			>
-				<p>{confirmText.what}</p>
-				<p className="font-medium">{confirmText.money}</p>
+				{plan.kind === "loading" && <p className="text-muted">Working out what the check sends…</p>}
+				{plan.kind === "error" && <p className="text-brick">{plan.message}</p>}
+				{confirmText && (
+					<>
+						<p>{confirmText.what}</p>
+						<p className="font-medium">{confirmText.money}</p>
+					</>
+				)}
 				{!cheap.available && (
 					<p className="text-brick">{verifyUnavailableText(cheap.engine, cheap.reason)}</p>
 				)}

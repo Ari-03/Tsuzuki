@@ -1,6 +1,8 @@
 // The UI server's per-process settings: library folder, port, engines.
-// Kept on globalThis because `ui/server.ts` and the built server bundle each
-// load their own copy of this module, and dev reloads re-run it (DESIGN trap 5).
+// Kept on globalThis because dev reloads re-run this module (DESIGN trap 5) and
+// browser tests set it from the source copy while the bundle reads its own.
+// In production only the bundle's copy runs: ui/server.ts calls the bundle's
+// `configureRuntime`, so the default engines are the bundle's (round 6).
 
 import { resolve } from "node:path";
 import type { EngineProvider } from "../../../src/engines/engine.ts";
@@ -44,8 +46,9 @@ export function runtime(): Runtime {
 }
 
 /**
- * Overrides parts of the runtime. `server.ts` calls it before the app loads and
- * again with the real port once listening; tests call it to point at a temp library.
+ * Overrides parts of the runtime. `server.ts` calls the bundle's copy before the
+ * first request and again with the real port once listening; tests call it to
+ * point at a temp library or swap the engines.
  */
 export function configureRuntime(options: RuntimeOptions): Runtime {
 	const next: Runtime = { ...runtime(), ...options };

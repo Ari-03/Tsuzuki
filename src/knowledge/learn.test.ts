@@ -895,3 +895,28 @@ describe("learn under the clearance generation", () => {
 		expect(currentLearned(workspace, generation + 1)).not.toBeNull();
 	});
 });
+
+test("U71: the plan counts the style call when a content check still to run can change its pairs", async () => {
+	const workspace = book("zh");
+	const { engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
+	await learn(workspace, engines);
+	// Raw chapter 1 comes back from a reimport under a new title: same text, no notes. The style
+	// reply cached for the same pairs would answer, unless chapter 1's check now blocks it.
+	const groups = workspace.store.getAlignment();
+	const lang = LANGUAGES.zh;
+	workspace.store.replaceChapters(
+		"raw",
+		Array.from({ length: CHAPTERS }, (_, i) =>
+			chapter("raw", i + 1, i === 0 ? "新しい題" : `第${i + 1}章`, lang.raw(i + 1)),
+		),
+	);
+	workspace.store.saveAlignment(groups);
+	expect(workspace.store.getNotes(1)).toBeNull();
+
+	const planned = learnStep(workspace, engines, 0, { holdout: HOLDOUT, planOnly: true }).calls;
+	const blocking = fakeProvider({ respond: responder("zh", verbatimExamples("zh"), [1]) });
+	await learn(workspace, blocking.engines);
+	// The check blocked chapter 1, so the style call went out, priced in the plan.
+	expect(blocking.fake.calls.filter((c) => c.json === STYLE_SCHEMA)).toHaveLength(1);
+	expect(planned.translate.calls).toBe(2);
+});

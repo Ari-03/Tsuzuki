@@ -157,6 +157,30 @@ describe("saveUpload", () => {
 		expect(uploads(workspace)).toEqual([]);
 	});
 
+	test("U62: an EPUB the owner put in place of an uploaded one survives the next upload", async () => {
+		const workspace = novel();
+		const raw = importsDir(workspace.paths.root, "raw");
+		await saveUpload(workspace, "raw", [file("book.epub", "zip")]);
+		writeFileSync(join(raw, "book.epub"), "the owner's book");
+		await saveUpload(workspace, "raw", [file("1.txt")]);
+		expect(readFileSync(join(raw, "book.epub"), "utf8")).toBe("the owner's book");
+		expect(uploads(workspace)).toEqual([join("imports", "raw", "1.txt")]);
+	});
+
+	test("U62: a manuscript the owner put in place of an uploaded chapter is never written over", async () => {
+		const workspace = novel();
+		const raw = importsDir(workspace.paths.root, "raw");
+		await saveUpload(workspace, "raw", [file("1.txt"), file("2.txt")]);
+		writeFileSync(join(raw, "1.txt"), "the owner's manuscript");
+		for (const name of ["1.txt", "3.txt"]) {
+			await expect(saveUpload(workspace, "raw", [file(name)])).rejects.toThrow(
+				/Tsuzuki did not save there \(1\.txt\)/,
+			);
+		}
+		expect(readdirSync(raw).sort()).toEqual(["1.txt", "2.txt"]);
+		expect(readFileSync(join(raw, "1.txt"), "utf8")).toBe("the owner's manuscript");
+	});
+
 	test("withdrawal keeps uploads: they are the owner's imported source", async () => {
 		const workspace = novel();
 		const { path } = await saveUpload(workspace, "raw", [file("1.txt")]);

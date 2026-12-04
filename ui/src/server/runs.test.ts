@@ -398,7 +398,7 @@ describe("run manager", () => {
 
 	test("a folder used with the fake engine refuses a real provider", async () => {
 		const { dir, runs } = await setup();
-		const workspace = openWorkspace(dir);
+		const workspace = openWorkspace(dir, { exclusive: "test" });
 		workspace.store.setMeta(FAKE_ENGINE_META_KEY, new Date().toISOString());
 		workspace.close();
 		const saved = process.env.TSUZUKI_ENGINE;

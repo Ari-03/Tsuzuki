@@ -3,14 +3,21 @@
 // file types are kept, and the server writes only under
 // <novel>/imports/<side>/, which the existing importer then reads. Each file
 // is recorded as a managed `upload` (src/store/managed.ts), so a new upload
-// deletes only the files an earlier one saved, never one the owner put there.
+// deletes or writes over only files an earlier one saved and that still hold
+// what it saved, never one the owner put there or in their place.
 
 import { type Dirent, readdirSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import { staysInside } from "../../../src/core/fs.ts";
 import type { Workspace } from "../../../src/core/store.ts";
 import type { ImportResult, Side } from "../../../src/core/types.ts";
-import { novelPath, removeManaged, writeStaged } from "../../../src/store/index.ts";
+import {
+	isManaged,
+	novelPath,
+	removeManaged,
+	withManagedFiles,
+	writeStaged,
+} from "../../../src/store/index.ts";
 
 /** The most files one side may have in one upload. */
 export const MAX_UPLOAD_FILES = 20_000;
@@ -111,13 +118,15 @@ function entriesOf(folder: string): Dirent[] {
  * were left out. Each file is written atomically and recorded as a managed
  * `upload`; then the files an earlier upload of this side recorded and this
  * one does not replace are deleted (`removeManaged`), and nothing else. A
- * file the owner put in the folder is never written over or deleted: the
- * upload is refused, with the names, when such a file has the name of an
+ * file the owner put in the folder, or in place of an uploaded one (it no
+ * longer matches its record, `isManaged`), is never written over or deleted:
+ * the upload is refused, with the names, when such a file has the name of an
  * uploaded one, or when the upload is chapter files and the owner's file is
  * one the importer would read with them. A write that fails partway leaves
  * the files written so far beside the earlier upload's; the import does not
- * run, and the next upload replaces both. The caller holds the novel's lock.
- * Refuses when imports/ or imports/<side> is a link that leads out of the novel.
+ * run, and the next upload replaces both. The caller holds the novel's lock;
+ * the files are written inside `withManagedFiles`. Refuses when imports/ or
+ * imports/<side> is a link that leads out of the novel.
  */
 export async function saveUpload(
 	workspace: Workspace,
@@ -133,44 +142,51 @@ export async function saveUpload(
 			`The imports folder for ${sideName(side)} leads outside the novel folder. Replace the link with a real folder.`,
 		);
 	}
-	const earlier = store
-		.managedFiles()
-		.filter((file) => file.kind === "upload" && dirname(file.path) === folder);
-	const ours = new Set(earlier.map((file) => sameFileKey(basename(file.path))));
-	const names = new Map(sorted.files.map(({ name }) => [sameFileKey(name), name]));
-	const readWithUpload = (entry: Dirent) =>
-		sorted.kind === "folder" &&
-		entry.isFile() &&
-		CHAPTER_EXTENSIONS.has(extname(entry.name).toLowerCase());
-	const owners = entriesOf(final)
-		.filter((entry) => !ours.has(sameFileKey(entry.name)))
-		.filter((entry) => names.has(sameFileKey(entry.name)) || readWithUpload(entry))
-		.map((entry) => entry.name)
-		.sort();
-	if (owners.length > 0) {
-		const listed = owners.slice(0, 5).join(", ");
-		const more = owners.length > 5 ? ` and ${owners.length - 5} more` : "";
-		throw new Error(
-			`The imports/${side} folder in the novel folder holds files Tsuzuki did not save there (${listed}${more}). Move them out of that folder, then upload again.`,
+	await withManagedFiles(workspace, async () => {
+		const earlier = store
+			.managedFiles()
+			.filter((file) => file.kind === "upload" && dirname(file.path) === folder);
+		// An earlier upload's name whose file the owner has replaced since is the owner's.
+		const ours = new Set(
+			earlier
+				.filter((file) => isManaged(workspace, file))
+				.map((file) => sameFileKey(basename(file.path))),
 		);
-	}
-	for (const { name, file } of sorted.files) {
-		await writeStaged(
-			workspace,
-			join(final, name),
-			{ kind: "upload", runId: null, rawIndex: null },
-			async (temp) => {
-				await Bun.write(temp, file);
-			},
-		);
-	}
-	for (const file of earlier) {
-		const name = basename(file.path);
-		const replacedBy = names.get(sameFileKey(name));
-		// The same file under a new spelling of its name keeps its bytes; only the old record goes.
-		if (replacedBy === undefined) await removeManaged(workspace, file);
-		else if (replacedBy !== name) store.forgetFile(file.path);
-	}
+		const names = new Map(sorted.files.map(({ name }) => [sameFileKey(name), name]));
+		const readWithUpload = (entry: Dirent) =>
+			sorted.kind === "folder" &&
+			entry.isFile() &&
+			CHAPTER_EXTENSIONS.has(extname(entry.name).toLowerCase());
+		const owners = entriesOf(final)
+			.filter((entry) => !ours.has(sameFileKey(entry.name)))
+			.filter((entry) => names.has(sameFileKey(entry.name)) || readWithUpload(entry))
+			.map((entry) => entry.name)
+			.sort();
+		if (owners.length > 0) {
+			const listed = owners.slice(0, 5).join(", ");
+			const more = owners.length > 5 ? ` and ${owners.length - 5} more` : "";
+			throw new Error(
+				`The imports/${side} folder in the novel folder holds files Tsuzuki did not save there (${listed}${more}). Move them out of that folder, then upload again.`,
+			);
+		}
+		for (const { name, file } of sorted.files) {
+			await writeStaged(
+				workspace,
+				join(final, name),
+				{ kind: "upload", runId: null, rawIndex: null },
+				async (temp) => {
+					await Bun.write(temp, file);
+				},
+			);
+		}
+		for (const file of earlier) {
+			const name = basename(file.path);
+			const replacedBy = names.get(sameFileKey(name));
+			// The same file under a new spelling of its name keeps its bytes; only the old record goes.
+			if (replacedBy === undefined) await removeManaged(workspace, file);
+			else if (replacedBy !== name) store.forgetFile(file.path);
+		}
+	});
 	return {
 		path: sorted.kind === "epub" ? join(final, "book.epub") : final,
 		dropped: sorted.dropped,

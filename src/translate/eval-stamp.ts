@@ -7,13 +7,13 @@
 // `releasedEvalRun`. A record older than the counter may quote a chapter
 // blocked since, so only its numbers are released, and `withdrawEvalRecord`
 // rewrites it on disk down to those numbers. Every file here is recorded as
-// Tsuzuki's before it is written (src/store/managed.ts).
+// Tsuzuki's with the hash of what it published (src/store/managed.ts).
 
 import { join, resolve } from "node:path";
 import { readInside } from "../core/fs.ts";
 import type { ManagedFile, SavedTranslation, Workspace } from "../core/store.ts";
 import type { EngineId, TranslationStatus } from "../core/types.ts";
-import { novelPath, removeManaged, writeManaged } from "../store/index.ts";
+import { novelPath, removeManaged, withManagedFiles, writeManaged } from "../store/index.ts";
 import { describeFinding } from "./prompt.ts";
 
 /** One held-out chapter's released eval translation in a published run. `text` is null for a row without text. */
@@ -82,46 +82,49 @@ export function savedEvalChapter(translation: SavedTranslation): SavedEvalChapte
  * under `eval/<runId>/` (each named by its group's first raw chapter) with
  * their content. A report rewritten in place deletes the side files it wrote
  * before and no longer writes (groups blocked since); anything else in the
- * folder is the owner's and stays. Returns the markdown copy's path.
+ * folder is the owner's and stays. Runs inside `withManagedFiles`. Returns
+ * the markdown copy's path.
  */
-export async function publishEval(
+export function publishEval(
 	workspace: Workspace,
 	runId: number,
 	report: PublishedEval,
 	sideFiles: { name: string; content: string }[],
 ): Promise<string> {
-	const { root, evalDir } = workspace.paths;
-	await writeManaged(
-		workspace,
-		evalStampPath(evalDir, runId),
-		{ kind: "eval-record", runId, rawIndex: null },
-		`${JSON.stringify(report)}\n`,
-	);
-	const sideDir = join(evalDir, String(runId));
-	const written = new Set(sideFiles.map(({ name }) => novelPath(root, join(sideDir, name))));
-	for (const file of workspace.store.managedFiles()) {
-		if (file.kind === "eval-side" && file.runId === runId && !written.has(file.path)) {
-			await removeManaged(workspace, file);
-		}
-	}
-	for (const { name, content } of sideFiles) {
-		const rawFrom = Number.parseInt(name, 10);
-		const rawIndex = Number.isNaN(rawFrom) ? null : rawFrom;
+	return withManagedFiles(workspace, async () => {
+		const { root, evalDir } = workspace.paths;
 		await writeManaged(
 			workspace,
-			join(sideDir, name),
-			{ kind: "eval-side", runId, rawIndex },
-			content,
+			evalStampPath(evalDir, runId),
+			{ kind: "eval-record", runId, rawIndex: null },
+			`${JSON.stringify(report)}\n`,
 		);
-	}
-	const markdownPath = join(evalDir, `report-${runId}.md`);
-	await writeManaged(
-		workspace,
-		markdownPath,
-		{ kind: "eval-report", runId, rawIndex: null },
-		report.markdown,
-	);
-	return markdownPath;
+		const sideDir = join(evalDir, String(runId));
+		const written = new Set(sideFiles.map(({ name }) => novelPath(root, join(sideDir, name))));
+		for (const file of workspace.store.managedFiles()) {
+			if (file.kind === "eval-side" && file.runId === runId && !written.has(file.path)) {
+				await removeManaged(workspace, file);
+			}
+		}
+		for (const { name, content } of sideFiles) {
+			const rawFrom = Number.parseInt(name, 10);
+			const rawIndex = Number.isNaN(rawFrom) ? null : rawFrom;
+			await writeManaged(
+				workspace,
+				join(sideDir, name),
+				{ kind: "eval-side", runId, rawIndex },
+				content,
+			);
+		}
+		const markdownPath = join(evalDir, `report-${runId}.md`);
+		await writeManaged(
+			workspace,
+			markdownPath,
+			{ kind: "eval-report", runId, rawIndex: null },
+			report.markdown,
+		);
+		return markdownPath;
+	});
 }
 
 const ENGINES: readonly EngineId[] = ["claude-api", "openai-api", "claude-plan"];
@@ -274,8 +277,9 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
  * its chapters' numbers, so no markdown, chapter text or finding of it stays
  * on disk. When that rewrite fails the record is deleted instead (U54): it is
  * Tsuzuki's own derived file, and its numbers are lost only then. A record
- * that cannot be read is deleted too, unless it is a link (`removeManaged`).
- * True when the record is current, so its copies may stay. Throws when the
+ * that cannot be read is deleted too, while it is still the file Tsuzuki
+ * wrote (`removeManaged`). Call it inside `withManagedFiles` (withdrawal's
+ * turn). True when the record is current, so its copies may stay. Throws when the
  * full text stays on disk because the delete failed as well.
  */
 export async function withdrawEvalRecord(

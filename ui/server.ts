@@ -2,24 +2,44 @@
 // dist/client, everything else to the TanStack Start handler in dist/server.
 // `tsuzuki ui` builds first and runs this file, which reports its address
 // over IPC once it listens (`ServerSignal`); tests import `serve`.
+//
+// Everything this file runs comes from the bundle's exports (ui/src/server.ts),
+// never from source: a source import would load a second copy of the engines
+// and their EngineError, which the bundle's `instanceof` checks do not match
+// (round 6). Only type imports may name src/ or ui/src/; server-imports.test.ts
+// holds that.
 
 import { statSync } from "node:fs";
 import { join, normalize } from "node:path";
 import type { EngineProvider } from "../src/engines/engine.ts";
-import { checkRequest, denyFraming } from "./src/server/guard.ts";
-import { configureRuntime } from "./src/server/runtime.ts";
+import type * as Entry from "./src/server.ts";
 
 const DIST = join(import.meta.dir, "dist");
 const CLIENT = join(DIST, "client");
 const MAX_BODY_BYTES = 500 * 1024 * 1024;
 
-type StartHandler = { fetch: (request: Request) => Response | Promise<Response> };
+/** The built server bundle's exports: the request handler and the server API. */
+export type Build = typeof Entry;
 
-const isStartHandler = (value: unknown): value is StartHandler =>
-	typeof value === "object" &&
-	value !== null &&
-	"fetch" in value &&
-	typeof value.fetch === "function";
+const EXPORTS = ["default", "configureRuntime", "checkRequest", "denyFraming", "manager"] as const;
+
+// True when every export this file and the test harness use is there; a build
+// from before an export was added lacks it.
+const isBuild = (built: Partial<Build>): built is Build =>
+	EXPORTS.every((name) => built[name] !== undefined);
+
+/**
+ * Loads dist/server/server.js, once per process (the module cache keeps it).
+ * Throws when `ui/dist` is missing or stale.
+ */
+export async function loadBuild(): Promise<Build> {
+	// A computed path, so tsc does not look for types of the build output (DESIGN trap 7).
+	const built: Partial<Build> = await import(join(DIST, "server", "server.js"));
+	if (!isBuild(built)) {
+		throw new Error("The web UI is not built or is out of date. Run `bun run build:ui` first.");
+	}
+	return built;
+}
 
 /** What `serve` needs: the port (0 picks a free one), the library folder, and optionally the engines. */
 export type ServeOptions = { port: number; novels: string; engines?: () => EngineProvider };
@@ -42,22 +62,17 @@ function clientFile(pathname: string): string | null {
 }
 
 /**
- * Starts the UI server on 127.0.0.1. Configures the runtime before the app
- * loads, then again with the real port so the guard checks Host against it.
- * Throws when `ui/dist` is missing or stale.
+ * Starts the UI server on 127.0.0.1. Loads the bundle and configures its
+ * runtime before the first request, then again with the real port so the
+ * guard checks Host against it. Throws when `ui/dist` is missing or stale.
  */
 export async function serve(options: ServeOptions): Promise<RunningServer> {
+	const { default: handler, configureRuntime, checkRequest, denyFraming } = await loadBuild();
 	configureRuntime({
 		libraryRoot: options.novels,
 		port: options.port,
 		...(options.engines && { engines: options.engines }),
 	});
-	// A computed path, so tsc does not look for types of the build output (DESIGN trap 7).
-	const built: { default?: unknown } = await import(join(DIST, "server", "server.js"));
-	const handler = built.default;
-	if (!isStartHandler(handler)) {
-		throw new Error("The web UI is not built. Run `bun run build:ui` first.");
-	}
 	// A built file when the path names one, else the app.
 	const answer = (request: Request) => {
 		const file = clientFile(new URL(request.url).pathname);

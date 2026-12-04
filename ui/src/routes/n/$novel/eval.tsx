@@ -18,7 +18,7 @@ import { Markdown } from "../../../components/markdown.tsx";
 import { useNovelEvents } from "../../../components/novel-events.tsx";
 import { confirmedRequest, usePlan, useStart } from "../../../components/start-dialogs.tsx";
 import { reportBody } from "../../../shared/eval-report.ts";
-import { lockText, modelText } from "../../../shared/words.ts";
+import { lockText, modelText, routesText } from "../../../shared/words.ts";
 import {
 	BUSY_TEXT,
 	budgetLine,
@@ -293,7 +293,9 @@ function StartDialog({
 							{line}
 						</p>
 					))}
-					<p className="text-muted">{modelText(plan.choice)}</p>
+					<p className="text-muted">
+						{plan.jobs > 0 ? `Sent ${routesText(plan.routes)}.` : modelText(plan.choice)}
+					</p>
 					{plan.judge && (
 						<p className="text-ink">
 							{judgePlanText(plan.judge)}{" "}

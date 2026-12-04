@@ -51,7 +51,13 @@ function row(
 		generation: workspace.store.clearance(),
 	} as const;
 	if (status === "refused") {
-		return { ...base, status, refusedBy: ["claude-api"], detail: "The request was declined." };
+		return {
+			...base,
+			status,
+			refusedBy: ["claude-api"],
+			unasked: [],
+			detail: "The request was declined.",
+		};
 	}
 	return {
 		...base,
@@ -78,7 +84,7 @@ function minorsNotes(workspace: Workspace, rawIndex: number): ChapterNotes {
 
 /** Changes the novel's store directly, as a run would have. */
 function edit(id: string, change: (workspace: Workspace, runId: number) => void): void {
-	const workspace = openWorkspace(join(app.library, id));
+	const workspace = openWorkspace(join(app.library, id), { exclusive: "translate" });
 	try {
 		const runId = workspace.store.startRun("translate");
 		change(workspace, runId);

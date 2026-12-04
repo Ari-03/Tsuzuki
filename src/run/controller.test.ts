@@ -574,3 +574,96 @@ test("U60: local jobs that cost nothing finish when earlier spend is over the bu
 	await until(controller, (s) => s.state.kind === "paused" || s.state.kind === "finished");
 	expect(controller.snapshot()).toMatchObject({ state: { kind: "finished" }, blocked: 2 });
 });
+
+test("U66: a job's fallback attempt reserves its own estimate, so the cap holds it", async () => {
+	// The primary is priced at $0.001 and refuses; its charge is booked before the fallback asks.
+	let ledgerUsd = 0;
+	const sent: string[] = [];
+	const controller = createRunController({
+		...options({
+			jobs: jobs(1, 0.001),
+			budgetUsd: 0.01,
+			worker: async (_job, signal) => {
+				await controller.dispatch(signal, 0.001);
+				sent.push("primary");
+				ledgerUsd += 0.001;
+				// The fallback is priced at $0.01: 1.5 × $0.01 on top of $0.001 spent is over $0.01.
+				await controller.dispatch(signal, 0.01);
+				sent.push("fallback");
+				ledgerUsd += 0.01;
+				return ok(0.011);
+			},
+		}),
+		recordedSpendUsd: () => ledgerUsd,
+	});
+	const running = controller.start();
+	await until(controller, (s) => s.state.kind === "paused" || s.state.kind === "finished");
+	expect(controller.snapshot().state).toMatchObject({ kind: "paused", reason: { kind: "budget" } });
+	expect(sent).toEqual(["primary"]);
+	controller.stop();
+	expect((await running).state.kind).toBe("stopped");
+	expect(sent).toEqual(["primary"]);
+});
+
+test("U66: an attempt's reserve counts against the other jobs while it is in flight", async () => {
+	const sent: string[] = [];
+	const { worker: gated, gates } = gatedWorker();
+	const controller = createRunController(
+		options({
+			jobs: jobs(2, 0.001),
+			concurrency: 2,
+			budgetUsd: 0.02,
+			worker: async (job, signal) => {
+				// Job 1's attempt is priced at $0.01 (reserve $0.015); job 2's then cannot fit.
+				await controller.dispatch(signal, job.id === "job:1" ? 0.01 : 0.004);
+				sent.push(job.id);
+				return gated(job, signal);
+			},
+		}),
+	);
+	const running = controller.start();
+	// Job 1 is still in flight, so the run drains for budget with job 2's attempt held.
+	await until(controller, (s) => s.state.kind === "draining" || sent.length === 2);
+	expect(controller.snapshot().state).toMatchObject({
+		kind: "draining",
+		reason: { kind: "budget" },
+	});
+	expect(sent).toEqual(["job:1"]);
+	gates[0]?.resolve(ok(0.001));
+	await until(controller, (s) => s.state.kind === "paused");
+	controller.stop();
+	await running;
+	expect(sent).toEqual(["job:1"]);
+});
+
+test("U67: a pause from a listener during dispatch holds that attempt", async () => {
+	const sent: string[] = [];
+	let armed = false;
+	const controller = createRunController(
+		options({
+			jobs: jobs(1),
+			worker: async (_job, signal) => {
+				// After the launch's own snapshot, so only the dispatch's snapshot sees it.
+				await Promise.resolve();
+				armed = true;
+				await controller.dispatch(signal, 0);
+				sent.push("call");
+				return ok();
+			},
+		}),
+	);
+	// The owner presses Pause as the dispatch publishes its snapshot.
+	controller.subscribe(() => {
+		if (armed) {
+			armed = false;
+			controller.pause();
+		}
+	});
+	const running = controller.start();
+	await until(controller, (s) => s.state.kind === "paused" || s.state.kind === "finished");
+	expect(controller.snapshot().state.kind).toBe("paused");
+	expect(sent).toEqual([]);
+	controller.stop();
+	expect((await running).state.kind).toBe("stopped");
+	expect(sent).toEqual([]);
+});

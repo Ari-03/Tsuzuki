@@ -1,7 +1,7 @@
 // Align's pair check, learn, prepass, translate and eval as one typed entry
 // point: `prepareRun` checks a command's preconditions and returns a run to
-// drive, and `planTranslate` and `planLearn` give the numbers a run would
-// start with.
+// drive, and `planTranslate`, `planAlign` and `planLearn` give the numbers a
+// run would start with.
 // The CLI and the web UI both call these; the run itself goes through
 // `driveStep`, so the safety rules apply whoever started it.
 
@@ -15,6 +15,7 @@ import {
 	type AlignOverride,
 	type AlignSummary,
 	align,
+	alignGroups,
 	currentLearned,
 	isClean,
 	learnStep,
@@ -39,7 +40,7 @@ import {
 } from "../translate/index.ts";
 import { type DriveOptions, driveStep, type StepOutcome } from "./drive.ts";
 import { requireEngine } from "./engines.ts";
-import { exportBook } from "./export.ts";
+import { exportBook, withdrawUnreleased } from "./export.ts";
 import { requireBothSides } from "./novel.ts";
 
 /** One-run changes to the novel's settings. `budgetUsd` is the exception: it is saved, since the budget belongs to the novel. */
@@ -57,7 +58,13 @@ export type RunOverrides = {
  * pairs (`align --verify`).
  */
 export type RunRequest =
-	| { command: "align"; overrides: AlignOverride[]; reset: boolean }
+	| {
+			command: "align";
+			overrides: AlignOverride[];
+			reset: boolean;
+			/** The `revision` of the `planAlign` the owner confirmed, checked as translate's is. */
+			confirmed?: string;
+	  }
 	| { command: "learn"; holdout: number | null }
 	| { command: "prepass"; range: ChapterRange | null }
 	| {
@@ -76,6 +83,9 @@ export type RunRequest =
 
 /** A translate or eval request: the ones `planTranslate` can plan. */
 export type TranslateRequest = Extract<RunRequest, { command: "translate" | "eval" }>;
+
+/** The pair check's request: the one `planAlign` plans. */
+export type AlignRequest = Extract<RunRequest, { command: "align" }>;
 
 /** How the caller watches and steers a run: the parts of `driveStep`'s options that are not the run's own. */
 export type RunHooks = Pick<DriveOptions<Job>, "endOnPause" | "attach" | "onJob" | "warn">;
@@ -105,6 +115,13 @@ export type TranslatePlan = {
 	/** Pending chapters left out until a prepass checks them. */
 	needsPrepass: number[];
 	choice: ModelChoice;
+	/**
+	 * Where the chapters sent go: each distinct route (the models a chapter is
+	 * asked, in order, the next one only after a refusal, built from the
+	 * engines usable now) and how many chapters take it. It names what is
+	 * called: a chapter the primary refused before goes to the fallback alone.
+	 */
+	routes: { route: ModelChoice[]; chapters: number }[];
 	/** The judge calls of an eval with `judge`, apart from the chapters; null when nothing is judged. */
 	judge: JudgePlan | null;
 	/** The first prompt the run would send, or null when it sends none. */
@@ -119,6 +136,23 @@ export type TranslatePlan = {
 	 * clearance generation. A start request carries it as `confirmed`, so a
 	 * run whose jobs, models, cost, budget or prompt moved since the owner
 	 * looked is refused.
+	 */
+	revision: string;
+};
+
+/** What the pair check (an `align` run) would do, computed without a store write or an engine call. */
+export type AlignPlan = {
+	/** The cheap model that checks the pairs. */
+	choice: ModelChoice;
+	/** The novel's budget the run starts under. Null: no cap. */
+	budgetUsd: number | null;
+	/** Pairs it asks about, each after the content check of its unchecked raw chapters. */
+	checks: number;
+	estimateUsd: number;
+	/**
+	 * sha256 of everything above plus the pairing the run saves first (the
+	 * request's fixes applied), its jobs and the clearance generation. A start
+	 * carries it as `confirmed`, as a translate start does.
 	 */
 	revision: string;
 };
@@ -171,6 +205,42 @@ export class InvalidOverride extends Error {
 }
 
 /**
+ * The revision of a plan: the sha256 of `value` as JSON. A start that carries
+ * a `confirmed` revision plans again under the lock and must match it.
+ */
+const revisionOf = (value: unknown) =>
+	createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+/** Throws `PlanChanged` when a start's `confirmed` revision is not the plan's as it is now. */
+function requireConfirmed(confirmed: string | undefined, revision: () => string): void {
+	if (confirmed !== undefined && revision() !== confirmed) throw new PlanChanged();
+}
+
+/**
+ * `workspace` with its learned bundle read now, which every later
+ * `loadLearned` hands back. `readLearned` checks the bundle's stamp in the
+ * database before and after reading the files. Inside `store.snapshot` both
+ * checks see the frozen stamp while the files are live, so a learn save in
+ * progress would pass as current (U55). Call this outside any snapshot, then
+ * read the rest inside one: the plans here and the web UI's views do. A read
+ * that throws (a link out, broken JSON) throws again from `loadLearned`, so
+ * only a reader that uses the bundle fails. `paths` and `config` are copied
+ * as they are now.
+ */
+export function withLearnedRead(workspace: Workspace): Workspace {
+	let load: Workspace["loadLearned"];
+	try {
+		const bundle = workspace.loadLearned();
+		load = () => bundle;
+	} catch (error) {
+		load = () => {
+			throw error;
+		};
+	}
+	return { ...workspace, loadLearned: load };
+}
+
+/**
  * Checks the command's preconditions, throwing the same plain sentences as the
  * CLI always has, and saves a new budget once they hold. Nothing is sent and
  * no run is recorded until `run` is called.
@@ -199,19 +269,29 @@ export function prepareRun(
  * availability, and for an eval with `judge` the judge calls it would add.
  * Counts the stale rows the run would restamp and those it buys again, and
  * hashes it all with the budget the run would start under into `revision`.
- * Every read is in one store snapshot, and everything after the restamps
- * (judge calls, first prompt) comes from the step's projection of them.
- * Saves nothing, not even the budget or a restamp.
+ * The learned files are read first (`withLearnedRead`), every other read in
+ * one store snapshot, and everything after the restamps (judge calls, first
+ * prompt) comes from the step's projection of them. Each job's route names
+ * the engines `engines` has usable now. Saves nothing, not even the budget or
+ * a restamp.
  */
 export function planTranslate(
-	workspace: Workspace,
+	unread: Workspace,
 	engines: EngineProvider,
 	request: TranslateRequest,
 ): TranslatePlan {
+	const workspace = withLearnedRead(unread);
 	return workspace.store.snapshot(() => {
 		const { choice, options } = translateSetup(workspace, request);
 		const step = translateStep(workspace, engines, 0, { ...options, planOnly: true });
 		const sent = step.jobs.filter((job) => !job.local);
+		const routes = new Map<string, { route: ModelChoice[]; chapters: number }>();
+		for (const { route } of sent) {
+			const key = JSON.stringify(route);
+			const seen = routes.get(key);
+			if (seen) seen.chapters += 1;
+			else routes.set(key, { route, chapters: 1 });
+		}
 		const plan = {
 			jobs: sent.length,
 			blocked: step.jobs.length - sent.length,
@@ -222,6 +302,7 @@ export function planTranslate(
 				.map((job) => job.rawIndex),
 			needsPrepass: step.needsPrepass,
 			choice,
+			routes: [...routes.values()],
 			judge:
 				request.command === "eval" && request.judge
 					? planJudge(workspace, {
@@ -234,12 +315,34 @@ export function planTranslate(
 			restamped: step.restamped.length,
 			retranslated: step.retranslated.length,
 		};
-		// Each job's route too: a new fallback model sends a refused chapter elsewhere (U59).
+		// Each job's route too: a new fallback model sends a refused chapter elsewhere (U59), and
+		// a fallback that became usable is asked after a refusal (U69).
 		const jobs = step.jobs.map((job) => [job.id, job.estimateUsd, job.route]);
-		const revision = createHash("sha256")
-			.update(JSON.stringify({ generation: step.generation, jobs, plan }))
-			.digest("hex");
-		return { ...plan, revision };
+		return { ...plan, revision: revisionOf({ generation: step.generation, jobs, plan }) };
+	});
+}
+
+/**
+ * What the pair check would send and cost: the pairing `align` would save
+ * for `request` (computed, not saved), the pairs it then checks on the cheap
+ * model, and the budget it starts under, hashed into `revision`. The learned
+ * files are read first, the rest in one store snapshot. Saves nothing.
+ */
+export function planAlign(unread: Workspace, request: AlignRequest): AlignPlan {
+	const workspace = withLearnedRead(unread);
+	return workspace.store.snapshot(() => {
+		const { config, store } = workspace;
+		requireBothSides(workspace);
+		const groups = alignGroups(workspace, request);
+		const step = verifyStep(workspace, PLANNING, 0, groups);
+		const plan = {
+			choice: config.cheap,
+			budgetUsd: config.budgetUsd,
+			checks: step.jobs.length,
+			estimateUsd: step.jobs.reduce((sum, job) => sum + job.estimateUsd, 0),
+		};
+		const jobs = step.jobs.map((job) => [job.id, job.estimateUsd]);
+		return { ...plan, revision: revisionOf({ generation: store.clearance(), groups, jobs, plan }) };
 	});
 }
 
@@ -253,9 +356,11 @@ const PLANNING: EngineProvider = (id) => ({
  * The calls a learn run with `holdout` (null: the novel's) would make on each
  * model, and what a changed holdout sets aside, after the preconditions
  * `prepareRun` checks except the engines' availability. Every read is in one
- * store snapshot. Saves nothing, not even the holdout.
+ * store snapshot, after the learned files (`withLearnedRead`). Saves
+ * nothing, not even the holdout.
  */
-export function planLearn(workspace: Workspace, holdout: number | null): LearnPlan {
+export function planLearn(unread: Workspace, holdout: number | null): LearnPlan {
+	const workspace = withLearnedRead(unread);
 	return workspace.store.snapshot(() => {
 		const { config, store } = workspace;
 		requireAlignment(workspace);
@@ -400,28 +505,38 @@ function choiceWith(config: NovelConfig, run: RunOverrides): ModelChoice {
 
 /**
  * Pairs the chapters, then checks the weak pairs with the cheap model as a
- * run, so its jobs and cost show and pause, stop and the budget apply. The
- * pairing is saved even when the check pauses or stops; running it again
- * checks only the pairs not verified yet. The run's lines say how the
- * alignment stands (`alignLines`).
+ * run, so its jobs and cost show and pause, stop and the budget apply. With
+ * `confirmed`, plans again first (`planAlign`) and throws `PlanChanged`
+ * unless the revision is the same. The pairing is saved, and the files of
+ * what it sets aside withdrawn, before the check starts, so they are gone
+ * even while the check is paused; running it again checks only the pairs
+ * not verified yet. The run's lines say how the alignment stands
+ * (`alignLines`).
  */
 function prepareAlign(
 	workspace: Workspace,
 	engines: EngineProvider,
-	request: Extract<RunRequest, { command: "align" }>,
+	request: AlignRequest,
 ): PreparedRun {
 	const { config } = workspace;
 	requireBothSides(workspace);
 	requireEngine(engines, config.cheap, "cheap");
+	requireConfirmed(request.confirmed, () => planAlign(workspace, request).revision);
 	return {
 		command: "align",
 		choice: config.cheap,
 		concurrency: config.concurrency,
 		async run(hooks) {
+			align(workspace, { overrides: request.overrides, reset: request.reset });
+			// A changed pairing raises the generation; a check paused for budget may wait long, so
+			// what it set aside leaves the owner's files now, not when the run ends (U65).
+			await withdrawUnreleased(workspace).catch((error: unknown) => {
+				const reason = error instanceof Error ? error.message : String(error);
+				hooks.warn(`Could not remove the files of chapters set aside: ${reason}`);
+			});
 			const built: { step: ReturnType<typeof verifyStep> | null } = { step: null };
 			const outcome = await driveStep(
 				(runId, metered) => {
-					align(workspace, { overrides: request.overrides, reset: request.reset });
 					built.step = verifyStep(workspace, metered, runId);
 					return built.step;
 				},
@@ -582,12 +697,7 @@ function prepareTranslate(
 	const { choice, options } = translateSetup(workspace, request);
 	const concurrency = request.run.concurrency ?? workspace.config.concurrency;
 	requireEngine(engines, choice, "translate");
-	if (
-		request.confirmed !== undefined &&
-		planTranslate(workspace, engines, request).revision !== request.confirmed
-	) {
-		throw new PlanChanged();
-	}
+	requireConfirmed(request.confirmed, () => planTranslate(workspace, engines, request).revision);
 	const { budgetUsd } = request.run;
 	if (budgetUsd !== undefined) workspace.saveConfig({ ...workspace.config, budgetUsd });
 	const { command } = request;

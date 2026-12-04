@@ -67,7 +67,7 @@ What the architect checks when the build is finished. Each item is something the
 37. While a CLI command runs on a novel, the UI shows that a terminal command is using it, stays readable, and refuses to start anything with the CLI's own "Another tsuzuki command ..." sentence. The chapter table catches up within a few seconds as the CLI saves chapters, and so does any page after a command that started and ended between two looks.
 38. While the UI runs or holds a paused run on a novel, a CLI command on that novel is refused with a sentence naming the web UI. A different novel is unaffected.
 39. A novel worked on in the UI can be continued with the CLI and the other way round: `tsuzuki status` and the UI agree on every count after either, apart from the early Blocked state item 24 describes.
-40. Every CLI command behaves as before: the existing unit and end-to-end tests pass with no changed assertion.
+40. Every CLI command behaves as before: the existing unit and end-to-end tests pass, and any assertion changed on purpose is listed with its reason in round3.md, round4.md, round5.md or round6.md.
 
 ## Security
 

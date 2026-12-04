@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -456,4 +457,50 @@ test("Fable F7: an open without the lock never upgrades an older database; a loc
 	locked.close();
 	expect(version()).not.toEqual({ value: "5" });
 	openWorkspace(dir).close();
+});
+
+test("U72: an open without the lock leaves a delete-journal database's bytes as they were", () => {
+	initWorkspace(dir, book).close();
+	const path = join(dir, "tsuzuki.db");
+	const db = new Database(path);
+	db.run("PRAGMA journal_mode = DELETE");
+	db.close();
+	const bytes = () => createHash("sha256").update(readFileSync(path)).digest("hex");
+	const mode = () => {
+		const read = new Database(path, { readonly: true });
+		try {
+			return read.query("PRAGMA journal_mode").get();
+		} finally {
+			read.close();
+		}
+	};
+	const before = bytes();
+	openWorkspace(dir).close();
+	expect(bytes()).toBe(before);
+	expect(mode()).toEqual({ journal_mode: "delete" });
+	// The locked, writing open turns WAL on.
+	openWorkspace(dir, { exclusive: "test" }).close();
+	expect(mode()).toEqual({ journal_mode: "wal" });
+});
+
+test("an open without the lock refuses a write, and a locked open makes it", () => {
+	initWorkspace(dir, book).close();
+	const read = openWorkspace(dir);
+	try {
+		expect(() => read.store.setMeta("learn:reply:x", "1")).toThrow(/readonly/);
+	} finally {
+		read.close();
+	}
+	const locked = openWorkspace(dir, { exclusive: "test" });
+	try {
+		locked.store.setMeta("learn:reply:x", "1");
+	} finally {
+		locked.close();
+	}
+	const again = openWorkspace(dir);
+	try {
+		expect(again.store.getMeta("learn:reply:x")).toBe("1");
+	} finally {
+		again.close();
+	}
 });

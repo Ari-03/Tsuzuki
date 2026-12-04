@@ -4,9 +4,13 @@
 export { parseConfig } from "./config.ts";
 export { NEEDS_UPGRADE, openStore } from "./db.ts";
 export {
+	isManaged,
 	type ManagedOwner,
 	novelPath,
+	ownerFileAt,
+	ownerFilesSentence,
 	removeManaged,
+	withManagedFiles,
 	writeManaged,
 	writeStaged,
 } from "./managed.ts";

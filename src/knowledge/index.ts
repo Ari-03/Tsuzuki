@@ -6,6 +6,7 @@ export {
 	type AlignOverride,
 	type AlignSummary,
 	align,
+	alignGroups,
 	verifyStep,
 	WEAK_CONFIDENCE,
 } from "./align.ts";

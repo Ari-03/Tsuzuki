@@ -9,6 +9,7 @@ import {
 	type TranslatePlan,
 	type TranslateRequest,
 } from "../../app/index.ts";
+import type { ModelChoice } from "../../core/types.ts";
 import {
 	type CliContext,
 	type Command,
@@ -67,19 +68,35 @@ export function asUsage<T>(fn: () => T): T {
 	}
 }
 
+const modelOf = (choice: ModelChoice) => `${choice.engine} · ${choice.model} · ${choice.effort}`;
+
+// One route of the plan: its first model, then each one asked after a refusal.
+const routeText = (route: ModelChoice[]) =>
+	route
+		.map((choice, i) => (i === 0 ? modelOf(choice) : `on a refusal ${modelOf(choice)}`))
+		.join(", then ");
+
 /**
  * Prints what a run would do without calling any engine: the chapters it
- * sends, those it records as blocked without a call, the estimate, and the
+ * sends and the models each is sent to (`plan.routes`, the engines usable
+ * now), those it records as blocked without a call, the estimate, and the
  * budget it runs under.
  */
 function printDryRun(cli: CliContext, plan: TranslatePlan): number {
 	const warning = needsPrepassWarning(plan.needsPrepass);
 	if (warning !== null) warn(cli, warning);
-	const { choice } = plan;
+	const [only] = plan.routes;
 	print(
 		cli,
-		`Dry run: ${plan.jobs} chapters to translate, sent to ${choice.engine} · ${choice.model} · ${choice.effort}.`,
+		plan.routes.length === 1 && only
+			? `Dry run: ${plan.jobs} chapters to translate, sent to ${routeText(only.route)}.`
+			: `Dry run: ${plan.jobs} chapters to translate.`,
 	);
+	if (plan.routes.length > 1) {
+		for (const { route, chapters } of plan.routes) {
+			print(cli, `  ${chapters} sent to ${routeText(route)}.`);
+		}
+	}
 	if (plan.blocked > 0) {
 		const one = plan.blocked === 1;
 		print(
@@ -127,7 +144,8 @@ export const translateCommand: Command = {
 Translates every pending raw chapter after the human translation. Each chapter is saved the
 moment it finishes, to the database and out/chapters/NNNN.md; the EPUB is rebuilt every 25
 chapters and when the run pauses, stops or finishes, with the human chapters first when the
-last export asked for --with-human. Run it again to resume.
+last export asked for --with-human. Run it again to resume: a chapter whose run stopped after
+the translate engine refused it and before the fallback answered goes to the fallback alone.
 
   --from <n>          First raw chapter
   --to <n>            Last raw chapter

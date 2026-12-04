@@ -27,6 +27,7 @@ import {
 	statusReport,
 	translateStart,
 	WEAK_CONFIDENCE,
+	withLearnedRead,
 } from "../../../src/app/index.ts";
 import { staysInside } from "../../../src/core/fs.ts";
 import { isModelId, PRICES, PRICES_AS_OF } from "../../../src/core/pricing.ts";
@@ -42,7 +43,7 @@ import type { EngineProvider } from "../../../src/engines/engine.ts";
 import { NEEDS_UPGRADE, openWorkspace } from "../../../src/store/index.ts";
 import { epubInvalidText } from "../shared/words-export.ts";
 import { entryVersion } from "./glossary.ts";
-import { novelDir, withLearnedRead } from "./library.ts";
+import { novelDir } from "./library.ts";
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 

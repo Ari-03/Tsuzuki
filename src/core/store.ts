@@ -80,16 +80,20 @@ export type ManagedKind =
 	| "staging";
 
 /**
- * A file Tsuzuki recorded before writing it (`managed_files`). `path` is
- * relative to the novel folder. `runId` is the eval run an eval file belongs
- * to; `rawIndex` is a chapter file's raw chapter, or the first raw chapter of
- * a side file's group. Cleanup deletes only these.
+ * A file Tsuzuki wrote (`managed_files`). `path` is relative to the novel
+ * folder. `sha256` is the hash of the bytes Tsuzuki published there, recorded
+ * after the rename; it is null for a staging file (recorded by its random
+ * name before the write) and for a record from before schema 7, which proves
+ * nothing. `runId` is the eval run an eval file belongs to; `rawIndex` is a
+ * chapter file's raw chapter, or the first raw chapter of a side file's group.
+ * Cleanup deletes only these, and only while the file still matches.
  */
 export type ManagedFile = {
 	path: string;
 	kind: ManagedKind;
 	runId: number | null;
 	rawIndex: number | null;
+	sha256: string | null;
 };
 
 /**
@@ -202,7 +206,7 @@ export interface Store {
 	/** Records the first holdout raw chapter. Raises the generation when it replaces a different saved value. */
 	setHoldout(rawFrom: number): void;
 
-	/** Records a file before it is written; replaces the record of the same path. */
+	/** Records a file Tsuzuki writes (`ManagedFile`); replaces the record of the same path. */
 	recordFile(file: ManagedFile): void;
 	/** Every recorded file, by path. */
 	managedFiles(): ManagedFile[];

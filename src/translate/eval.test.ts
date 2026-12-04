@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Workspace } from "../core/store.ts";
@@ -6,6 +7,7 @@ import type { AlignmentGroup } from "../core/types.ts";
 import { EngineError } from "../engines/engine.ts";
 import { createFakeEngine } from "../engines/fake.ts";
 import { clearanceGate } from "../engines/gate.ts";
+import { withManagedFiles } from "../store/index.ts";
 import {
 	evalStampPath,
 	planJudge,
@@ -421,15 +423,16 @@ test("U38: a round-2 stamp is withdrawn down to its chapters' numbers and still 
 	const stamp = { ...numbers, text: "Old text.", problems: ["Old problem."], warnings: [] };
 	writeFileSync(path, JSON.stringify({ generation: 0, chapters: [stamp] }));
 
-	// A round-2 stamp is withdrawn once Tsuzuki has recorded it as its own (schema 6).
+	// A round-2 stamp is withdrawn once Tsuzuki has recorded it as its own, with its hash.
 	const file = {
 		path: "eval/report-3.json",
 		kind: "eval-record",
 		runId: 3,
 		rawIndex: null,
+		sha256: createHash("sha256").update(readFileSync(path)).digest("hex"),
 	} as const;
 	ws.store.recordFile(file);
-	expect(await withdrawEvalRecord(ws, file)).toBe(false);
+	expect(await withManagedFiles(ws, () => withdrawEvalRecord(ws, file))).toBe(false);
 	const record = readFileSync(path, "utf8");
 	expect(record).not.toContain("Old text.");
 	expect(record).not.toContain("Old problem.");

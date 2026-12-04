@@ -75,6 +75,8 @@ export {
 } from "./novel.ts";
 export { type ReleasedLearned, releasedLearned } from "./release.ts";
 export {
+	type AlignPlan,
+	type AlignRequest,
 	alignLines,
 	describeGroup,
 	InvalidOverride,
@@ -83,6 +85,7 @@ export {
 	needsPrepassWarning,
 	PlanChanged,
 	type PreparedRun,
+	planAlign,
 	planLearn,
 	planTranslate,
 	prepareRun,
@@ -92,5 +95,6 @@ export {
 	type RunRequest,
 	type TranslatePlan,
 	type TranslateRequest,
+	withLearnedRead,
 } from "./runs.ts";
 export { type StatusReport, setAsideChapters, statusReport } from "./status.ts";

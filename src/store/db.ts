@@ -34,9 +34,10 @@ import {
  * older one is upgraded on open. 3 replaced the notes' basis with clearance
  * stamps (ADR 0001). 4 added the refused prompts and records blocked texts
  * when a flag lands. 5 added `translations.prompt_hash` for restamps (ADR 0002).
- * 6 added `managed_files`, the files cleanup may delete (ADR 0002).
+ * 6 added `managed_files`, the files cleanup may delete (ADR 0002), and 7 the hash
+ * of what Tsuzuki published at each path, `managed_files.sha256`.
  */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 /** Meta keys only the store writes; `setMeta` refuses them. */
 const RESERVED_META = new Set([
@@ -97,9 +98,9 @@ CREATE TABLE IF NOT EXISTS ledger (
   output INTEGER NOT NULL, reasoning INTEGER NOT NULL,
   cost_usd REAL NOT NULL, cost_is_estimate INTEGER NOT NULL, outcome TEXT NOT NULL);
 
--- Files Tsuzuki wrote, recorded before each write; cleanup deletes nothing else (ADR 0002).
+-- Files Tsuzuki wrote and the hash of what it published there; cleanup deletes nothing else (ADR 0002).
 CREATE TABLE IF NOT EXISTS managed_files (
-  path TEXT PRIMARY KEY, kind TEXT NOT NULL, run_id INTEGER, raw_idx INTEGER);
+  path TEXT PRIMARY KEY, kind TEXT NOT NULL, run_id INTEGER, raw_idx INTEGER, sha256 TEXT);
 `;
 
 type Bindings = Record<string, string | number | null>;
@@ -183,6 +184,7 @@ type ManagedRow = {
 	kind: ManagedFile["kind"];
 	run_id: number | null;
 	raw_idx: number | null;
+	sha256: string | null;
 };
 
 type RunRow = {
@@ -196,7 +198,8 @@ type RunRow = {
 // Status-specific fields of each Translation variant, as stored in detail_json.
 // Rows from schema 2 may also hold a `basis`; it is ignored on read.
 type DoneDetail = { findings: QcFinding[]; prefixHash: string };
-type RefusedDetail = { refusedBy: EngineId[]; detail: string };
+// `unasked` is absent on rows saved before round 6, read as none.
+type RefusedDetail = { refusedBy: EngineId[]; unasked?: EngineId[]; detail: string };
 type BlockedDetail = { reason: Extract<Translation, { status: "blocked" }>["reason"] };
 
 /**
@@ -212,7 +215,8 @@ export const NEEDS_UPGRADE =
  * the schema on first open, upgrades an older one, turns on WAL, foreign keys
  * and a 5 s busy timeout, and throws if the file was written by a newer schema
  * version. With `upgrade: false` (an open without the novel's lock) it writes
- * nothing: a missing or older database throws `NEEDS_UPGRADE` instead.
+ * nothing, its journal mode included (U72), and is `query_only`, so a write
+ * through it throws: a missing or older database throws `NEEDS_UPGRADE` instead.
  */
 export function openStore(path: string, options: { upgrade?: boolean } = {}): Store {
 	const upgrade = options.upgrade ?? true;
@@ -226,10 +230,14 @@ export function openStore(path: string, options: { upgrade?: boolean } = {}): St
 	try {
 		// Wait up to 5 s for another process's write instead of failing with "database is locked".
 		db.run("PRAGMA busy_timeout = 5000");
-		db.run("PRAGMA journal_mode = WAL");
 		db.run("PRAGMA foreign_keys = ON");
 		if (upgrade) {
+			// Switching the journal mode rewrites the file's header, so only the writing open does it.
+			db.run("PRAGMA journal_mode = WAL");
 			db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+		} else {
+			// An open without the lock is a read: SQLite refuses any write through it.
+			db.run("PRAGMA query_only = ON");
 		}
 		const found = schemaVersion(db);
 		if (found && Number(found.value) > SCHEMA_VERSION) {
@@ -249,6 +257,7 @@ export function openStore(path: string, options: { upgrade?: boolean } = {}): St
 				db.run(SCHEMA);
 				if (from !== null && from < 3) upgradeTo3(db);
 				if (from !== null && from < 5) upgradeTo5(db);
+				if (from !== null && from < 7) upgradeTo7(db);
 				// Schema 3 keeps its generation, raised when the upgrade flagged a clean chapter.
 				const flagged = from !== null && upgradeTo4(db);
 				if (from === null || from < 3) {
@@ -326,6 +335,19 @@ function upgradeTo5(db: Database): void {
 		.map((c) => c.name);
 	if (!columns.includes("prompt_hash"))
 		db.run("ALTER TABLE translations ADD COLUMN prompt_hash TEXT");
+}
+
+/**
+ * Schema 6 → 7: `managed_files` gains `sha256`, NULL on every existing row.
+ * Such a record proves nothing about the file now at its path, so cleanup
+ * forgets it and leaves the file; the next write of the path records it again.
+ */
+function upgradeTo7(db: Database): void {
+	const columns = db
+		.query<{ name: string }, Bindings>("PRAGMA table_info(managed_files)")
+		.all({})
+		.map((c) => c.name);
+	if (!columns.includes("sha256")) db.run("ALTER TABLE managed_files ADD COLUMN sha256 TEXT");
 }
 
 // SQL true when a notes row (alias n) is not clean.
@@ -876,9 +898,15 @@ function createStore(db: Database): Store {
 
 		recordFile: (file) =>
 			exec(
-				`INSERT OR REPLACE INTO managed_files (path, kind, run_id, raw_idx)
-				 VALUES ($path, $kind, $runId, $rawIdx)`,
-				{ path: file.path, kind: file.kind, runId: file.runId, rawIdx: file.rawIndex },
+				`INSERT OR REPLACE INTO managed_files (path, kind, run_id, raw_idx, sha256)
+				 VALUES ($path, $kind, $runId, $rawIdx, $sha256)`,
+				{
+					path: file.path,
+					kind: file.kind,
+					runId: file.runId,
+					rawIdx: file.rawIndex,
+					sha256: file.sha256,
+				},
 			),
 
 		managedFiles: () =>
@@ -891,6 +919,7 @@ function createStore(db: Database): Store {
 						kind: row.kind,
 						runId: row.run_id,
 						rawIndex: row.raw_idx,
+						sha256: row.sha256,
 					}),
 				),
 
@@ -974,7 +1003,11 @@ function splitTranslation(t: Translation) {
 		case "refused":
 			return {
 				text: null,
-				detail: { refusedBy: t.refusedBy, detail: t.detail } satisfies RefusedDetail,
+				detail: {
+					refusedBy: t.refusedBy,
+					unasked: t.unasked,
+					detail: t.detail,
+				} satisfies RefusedDetail,
 			};
 		case "blocked":
 			return { text: null, detail: { reason: t.reason } satisfies BlockedDetail };
@@ -1014,8 +1047,8 @@ function toTranslation(row: TranslationRow): SavedTranslation {
 			};
 		}
 		case "refused": {
-			const detail: RefusedDetail = JSON.parse(row.detail_json);
-			return { ...base, status: row.status, ...detail };
+			const { refusedBy, unasked, detail }: RefusedDetail = JSON.parse(row.detail_json);
+			return { ...base, status: row.status, refusedBy, unasked: unasked ?? [], detail };
 		}
 		case "blocked": {
 			const detail: BlockedDetail = JSON.parse(row.detail_json);

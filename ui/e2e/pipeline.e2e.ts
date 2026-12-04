@@ -479,7 +479,14 @@ test("Fable 5: with nothing pending, flagged and refused chapters are named, wit
 					promptHash: null,
 				}),
 			),
-			{ ...base, rawIndex: 13, status: "refused", refusedBy: ["claude-api"], detail: "Declined." },
+			{
+				...base,
+				rawIndex: 13,
+				status: "refused",
+				refusedBy: ["claude-api"],
+				unasked: [],
+				detail: "Declined.",
+			},
 		];
 		for (const translation of rows) store.saveTranslation(translation, []);
 		store.endRun(runId, "finished");

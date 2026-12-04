@@ -10,13 +10,14 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
 import {
 	BOOKS,
@@ -71,8 +72,9 @@ describe("exportBook after a translated chapter is blocked (the pipeline)", () =
 	});
 	afterAll(() => cleanup());
 
+	// A build writes, so it holds the novel's lock like every command that does.
 	async function withWorkspace<T>(fn: (workspace: Workspace) => Promise<T> | T): Promise<T> {
-		const workspace = openWorkspace(novel);
+		const workspace = openWorkspace(novel, { exclusive: "test" });
 		try {
 			return await fn(workspace);
 		} finally {
@@ -350,33 +352,32 @@ describe("epubState", () => {
 		expect((await spineTexts(workspace.paths.epub)).join("\n")).not.toContain("Fan text");
 	});
 
-	test("U27: two builds interleaved so one's manifest and the other's file remain are invalid", async () => {
-		let release = () => {};
-		const held = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		let entered = () => {};
-		const waiting = new Promise<void>((resolve) => {
-			entered = resolve;
-		});
-		// The first build writes its manifest, then waits to rename until the second is done.
+	test("U27, U64: a second build in one process waits for the first, so file and manifest are one build's", async () => {
+		const held = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		// The first build writes its manifest, then waits to rename.
 		const first = exportBook(
 			workspace,
 			{ withHuman: true, epubPath: null },
 			{
 				rename: async (from, to) => {
-					entered();
-					await held;
+					entered.resolve();
+					await held.promise;
 					await rename(from, to);
 				},
 			},
 		);
-		await waiting;
-		await exportBook(workspace, { withHuman: false, epubPath: null });
-		expect(epubState(workspace)).toMatchObject({ kind: "valid" });
-		release();
+		await entered.promise;
+		let secondDone = false;
+		const second = exportBook(workspace, { withHuman: false, epubPath: null }).then(() => {
+			secondDone = true;
+		});
+		await Bun.sleep(50);
+		expect(secondDone).toBe(false);
+		held.resolve();
 		await first;
-		expect(epubState(workspace).kind).toBe("invalid");
+		await second;
+		expect(epubState(workspace)).toMatchObject({ kind: "valid", manifest: { withHuman: false } });
 	});
 
 	test("U27: a crash between the manifest and the rename leaves the file invalid", async () => {
@@ -695,7 +696,7 @@ describe("epubState", () => {
 				script,
 				`import { openWorkspace } from ${JSON.stringify(imports.store)};
 import { exportBook } from ${JSON.stringify(imports.export)};
-const workspace = openWorkspace(process.argv[2] ?? "");
+const workspace = openWorkspace(process.argv[2] ?? "", { exclusive: "crash" });
 await exportBook(workspace, { withHuman: true, epubPath: null }, { rename: async () => process.exit(3) });
 `,
 			);
@@ -745,6 +746,159 @@ await exportBook(workspace, { withHuman: true, epubPath: null }, { rename: async
 				chmodSync(paths.evalDir, 0o755);
 			}
 			expect(readFileSync(evalStampPath(paths.evalDir, runId), "utf8")).toContain("Eval text 9.");
+		});
+	});
+
+	describe("round 6: a recorded path is deleted only while it holds what Tsuzuki published", () => {
+		const mine = (path: string) => existsSync(path) && readFileSync(path, "utf8") === "Mine.";
+		const chapterFile = (i: number) => join(workspace.paths.chaptersDir, chapterFileName(i, RAW));
+		// Build hooks that hold the EPUB at its final rename until `gate` opens.
+		const heldBuild = () => {
+			const reached = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const building = exportBook(
+				workspace,
+				{ withHuman: false, epubPath: null },
+				{
+					rename: async (from, to) => {
+						reached.resolve();
+						await gate.promise;
+						await rename(from, to);
+					},
+				},
+			);
+			return { reached: reached.promise, open: () => gate.resolve(), building };
+		};
+
+		test("U62: a build that fails at its rename records nothing", async () => {
+			const { store, paths } = workspace;
+			const failing = {
+				rename: async () => {
+					throw new Error("The disk is full.");
+				},
+			};
+			await expect(
+				exportBook(workspace, { withHuman: false, epubPath: null }, failing),
+			).rejects.toThrow("The disk is full.");
+			expect(existsSync(paths.epub)).toBe(false);
+			expect(store.managedFiles().filter((file) => file.kind !== "chapter")).toEqual([]);
+		});
+
+		test("a rebuild refuses to write over an EPUB the owner put at its path, and writes nothing", async () => {
+			const { paths } = workspace;
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			writeFileSync(paths.epub, "Mine.");
+			rmSync(chapterFile(13));
+			await expect(exportBook(workspace, { withHuman: false, epubPath: null })).rejects.toThrow(
+				'Tsuzuki did not write "out/book.epub" in the novel folder, so it will not write over it. Move that file out of the way, or choose another EPUB path with `tsuzuki export --epub <path>`, then try again.',
+			);
+			expect(mine(paths.epub)).toBe(true);
+			// Refused before anything was written.
+			expect(existsSync(chapterFile(13))).toBe(false);
+			// The build writes once the owner moves the file.
+			renameSync(paths.epub, join(root, "mine.epub"));
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			expect(epubState(workspace).kind).toBe("valid");
+			expect(readFileSync(join(root, "mine.epub"), "utf8")).toBe("Mine.");
+		});
+
+		test("a rebuild refuses to write over a chapter file the owner put at its path", async () => {
+			const { paths } = workspace;
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			writeFileSync(chapterFile(12), "Mine.");
+			const before = readFileSync(paths.epub);
+			await expect(exportBook(workspace, { withHuman: false, epubPath: null })).rejects.toThrow(
+				`Tsuzuki did not write "${relative(paths.root, chapterFile(12))}" in the novel folder, so it will not write over it. Move that file out of the way, then try again.`,
+			);
+			expect(mine(chapterFile(12))).toBe(true);
+			expect(readFileSync(paths.epub)).toEqual(before);
+			// The translate worker's own write of that chapter refuses the same way.
+			await expect(writeChapterOutput(workspace, 12)).rejects.toThrow("will not write over it");
+			expect(mine(chapterFile(12))).toBe(true);
+		});
+
+		test("a file at an output path with the bytes Tsuzuki would write is taken as Tsuzuki's", async () => {
+			const { store, paths } = workspace;
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			// As an older Tsuzuki left it: the same bytes, no record.
+			const path = relative(paths.root, chapterFile(12));
+			store.forgetFile(path);
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			expect(store.managedFiles().map((file) => file.path)).toContain(path);
+			store.saveNotes(notes(12, true));
+			await withdrawUnreleased(workspace);
+			expect(existsSync(chapterFile(12))).toBe(false);
+		});
+
+		test("an --epub path outside the novel is the owner's choice, written over as before", async () => {
+			const outside = join(root, "elsewhere.epub");
+			writeFileSync(outside, "An earlier copy.");
+			await exportBook(workspace, { withHuman: false, epubPath: outside });
+			// A ZIP now: the build wrote over it.
+			expect(readFileSync(outside).subarray(0, 2).toString()).toBe("PK");
+		});
+
+		test("U62: an EPUB the owner put in place of a build stays through an unchanged reimport", async () => {
+			const { store, paths } = workspace;
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			writeFileSync(paths.epub, "Mine.");
+			// An unchanged reimport ends with a withdrawal, which reads the file as invalid.
+			await withdrawUnreleased(workspace);
+			expect(mine(paths.epub)).toBe(true);
+			expect(store.managedFiles().filter((file) => file.kind === "epub")).toEqual([]);
+		});
+
+		test("U62: a record without an identity proves nothing, so withdrawal forgets it and keeps the file", async () => {
+			const { store, paths } = workspace;
+			mkdirSync(paths.chaptersDir, { recursive: true });
+			writeFileSync(chapterFile(12), "Mine.");
+			// What a schema 6 record looks like after the upgrade to 7.
+			const path = relative(paths.root, chapterFile(12));
+			store.recordFile({ path, kind: "chapter", runId: null, rawIndex: 12, sha256: null });
+			store.saveNotes(notes(12, true));
+			await withdrawUnreleased(workspace);
+			expect(mine(chapterFile(12))).toBe(true);
+			expect(store.managedFiles()).toEqual([]);
+		});
+
+		test("U63: cleanup never deletes through a folder inside the novel that is a link", async () => {
+			const { store, paths } = workspace;
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			// The owner moves the chapter files to a folder of their own and links the old name to it.
+			const kept = join(paths.root, "mine");
+			renameSync(paths.chaptersDir, kept);
+			symlinkSync(kept, paths.chaptersDir);
+			const copies = readdirSync(kept);
+			expect(copies).toHaveLength(3);
+			store.saveNotes(notes(4, true));
+			await withdrawUnreleased(workspace);
+			expect(readdirSync(kept)).toEqual(copies);
+		});
+
+		test("U64: a withdrawal waits for a build held at its rename, then withdraws what it published", async () => {
+			const { store, paths } = workspace;
+			const build = heldBuild();
+			await build.reached;
+			store.saveNotes(notes(12, true));
+			const withdrawing = withdrawUnreleased(workspace);
+			await Promise.race([withdrawing, Bun.sleep(50)]);
+			build.open();
+			await build.building;
+			await withdrawing;
+			expect(existsSync(paths.epub)).toBe(false);
+			expect(store.managedFiles()).toEqual([]);
+		});
+
+		test("U64: a chapter writer held behind a build checks its row when it publishes", async () => {
+			const { store } = workspace;
+			const build = heldBuild();
+			await build.reached;
+			const writing = writeChapterOutput(workspace, 12);
+			store.saveNotes(notes(12, true));
+			build.open();
+			await build.building;
+			await writing;
+			expect(existsSync(chapterFile(12))).toBe(false);
 		});
 	});
 });
