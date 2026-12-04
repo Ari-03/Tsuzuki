@@ -165,9 +165,12 @@ export function markFakeUse(
 /**
  * The provider every step that sends gets: `cli.engines` behind the clearance
  * gate (ADR 0001), marked under TSUZUKI_ENGINE=fake. Injected fakes pass the
- * same gate. Nothing else may hand a provider to a step that sends.
+ * same gate. Nothing else may hand a provider to a step that sends. Throws
+ * without the fake engine in a folder the fake engine was used in, so commands
+ * that send nothing (export, import, align without --verify) still work there.
  */
 export function workspaceEngines(cli: CliContext, workspace: Workspace): EngineProvider {
+	guardFakeMarker(workspace);
 	return markFakeUse(workspace, clearanceGate(cli.engines, workspace.store));
 }
 
@@ -183,7 +186,6 @@ export async function withWorkspace<T>(
 ): Promise<T> {
 	const workspace = openWorkspace(values.dir ?? ".", exclusive === null ? {} : { exclusive });
 	try {
-		if (exclusive !== null) guardFakeMarker(workspace);
 		return await fn(workspace);
 	} finally {
 		workspace.close();

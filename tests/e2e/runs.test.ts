@@ -48,6 +48,8 @@ describe("fake engine marker", () => {
 			expect(real.code).toBe(1);
 			expect(real.stderr).toContain("TSUZUKI_ENGINE=fake");
 			expect(fake.calls).toHaveLength(0);
+			// Commands that send nothing still work there, including one that saves a setting.
+			expect((await tsuzuki(["export", "-C", novel, "--with-human"])).code).toBe(0);
 		} finally {
 			if (before === undefined) delete process.env.TSUZUKI_ENGINE;
 			else process.env.TSUZUKI_ENGINE = before;
@@ -404,7 +406,7 @@ describe("translate --retry-refused", () => {
 });
 
 describe("init --provider", () => {
-	test("openai writes OpenAI blocks with no fallback; a missing key names it and the flag", async () => {
+	test("openai writes OpenAI blocks with Claude as fallback; a missing key names it and the flag", async () => {
 		const { root, novel, cleanup } = await makeFixtures("zh");
 		cleanups.push(cleanup);
 		expect((await tsuzuki(["init", novel, "--lang", "zh", "--provider", "openai"])).code).toBe(0);
@@ -421,7 +423,12 @@ describe("init --provider", () => {
 			effort: "low",
 			thinking: "off",
 		});
-		expect(config.fallback).toBeNull();
+		expect(config.fallback).toEqual({
+			engine: "claude-api",
+			model: "claude-sonnet-5-5",
+			effort: "medium",
+			thinking: "adaptive",
+		});
 		expect(config.export).toEqual({ withHuman: false });
 
 		const human = join(root, "human");

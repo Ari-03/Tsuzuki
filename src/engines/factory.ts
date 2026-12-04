@@ -22,14 +22,16 @@ type Env = Record<string, string | undefined>;
  * error behind several requests. The bare adapters are returned; retries live
  * in `clearanceGate` (gate.ts), which retries only slow-down and transient kinds.
  *
- * `TSUZUKI_ENGINE=fake` serves the made-up engine from `fakeEngine` for every
- * id instead, so the CLI can be tried with no keys. `warn` prints its notice.
+ * `TSUZUKI_ENGINE=fake` serves the made-up engine from `fakeEngine` for the
+ * two API ids instead, so the CLI can be tried with no keys. `claude-plan` is
+ * unavailable either way until it is built. `warn` prints its notice.
  */
 export function createEngine(
 	id: EngineId,
 	env: Env = process.env,
 	warn: (text: string) => void = (text) => process.stderr.write(text),
 ): EngineAvailability {
+	if (id === "claude-plan") return { kind: "unavailable", id, reason: "not implemented in v1" };
 	if (env.TSUZUKI_ENGINE === "fake") return { kind: "ready", engine: fakeEngine(id, warn) };
 	switch (id) {
 		case "claude-api": {
@@ -56,8 +58,6 @@ export function createEngine(
 			const client = new OpenAI({ apiKey, maxRetries: 0 });
 			return { kind: "ready", engine: createOpenAiApiEngine(client) };
 		}
-		case "claude-plan":
-			return { kind: "unavailable", id, reason: "not implemented in v1" };
 	}
 }
 

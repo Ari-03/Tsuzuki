@@ -2,7 +2,7 @@
 
 Tsuzuki (続き, "continuation") picks up an English translation of a Chinese, Korean or Japanese web novel where the fan translation stopped. It learns names, style and character voices from the chapters the human translator finished, then translates the remaining raw chapters with Claude or OpenAI. You get one markdown file per chapter and an EPUB that is rebuilt as chapters arrive.
 
-`docs/BRIEF.md` has the requirements and `docs/ARCHITECTURE.md` has the design.
+`docs/OVERVIEW.md` explains it in plain language. `docs/BRIEF.md` has the requirements and `docs/ARCHITECTURE.md` has the design.
 
 ## Setup
 
@@ -28,7 +28,7 @@ To run on OpenAI only, create the novel folder with `--provider openai`:
 tsuzuki init my-novel --lang zh --title "My Novel" --provider openai
 ```
 
-That writes `gpt-6.2-sol` for `translate`, `gpt-6-luna` for `cheap` and no fallback into `tsuzuki.json`. `--provider claude` is the default. For a folder you already created, change the `translate` and `cheap` blocks in its `tsuzuki.json` by hand. If a command needs an engine that is not set up, the error names the key to set and the block that asked for it.
+That writes `gpt-6.2-sol` for `translate`, `gpt-6-luna` for `cheap` and Claude Sonnet as the refusal fallback into `tsuzuki.json` (skipped until Claude is set up, as OpenAI is for a Claude folder). `--provider claude` is the default. For a folder you already created, change the `translate` and `cheap` blocks in its `tsuzuki.json` by hand. If a command needs an engine that is not set up, the error names the key to set and the block that asked for it.
 
 The Claude models are `claude-sonnet-5-5` (default), `claude-opus-5-5` and `claude-haiku-5-5` (default for `cheap`).
 

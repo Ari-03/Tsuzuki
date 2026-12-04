@@ -62,13 +62,14 @@ export async function runStep<J extends Job>(
 ): Promise<StepOutcome> {
 	const { cli, workspace, command } = context;
 	const { store } = workspace;
+	// First, so a fake-engine folder refuses a real engine before anything is recorded.
+	const source = workspaceEngines(cli, workspace);
 	const runId = store.startRun(command);
 	let outcome: StepOutcome | null = null;
 	try {
 		const meter = { cacheRead: 0, prompt: 0, estimate: false };
 		// Null while the controller runs, since it guards the jobs; the budget once `finish` runs.
 		let finishBudget: number | null = null;
-		const source = workspaceEngines(cli, workspace);
 		const metered: EngineProvider = (id) => {
 			const availability = source(id);
 			if (availability.kind === "unavailable") return availability;

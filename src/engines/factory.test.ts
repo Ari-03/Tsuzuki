@@ -100,13 +100,14 @@ describe("TSUZUKI_ENGINE=fake", () => {
 		}) as const;
 
 	// The only in-process fake-mode test, because the warning is once per process.
-	test("serves a $0 fake for every id, answers each schema, and warns once", async () => {
+	test("serves a $0 fake for each API id, answers each schema, and warns once", async () => {
 		const warnings: string[] = [];
 		const warn = (text: string) => {
 			warnings.push(text);
 		};
 		const signal = new AbortController().signal;
-		const ids: EngineId[] = ["claude-api", "openai-api", "claude-plan"];
+		const ids: EngineId[] = ["claude-api", "openai-api"];
+		expect(createEngine("claude-plan", { TSUZUKI_ENGINE: "fake" }, warn).kind).toBe("unavailable");
 		for (const id of ids) {
 			const availability = createEngine(id, { TSUZUKI_ENGINE: "fake" }, warn);
 			if (availability.kind !== "ready") throw new Error(availability.reason);

@@ -11,7 +11,10 @@ const LANGS = ["zh", "ko", "ja"] as const satisfies readonly SourceLang[];
 
 const isLang = (value: string): value is SourceLang => LANGS.some((lang) => lang === value);
 
-/** The model blocks `init --provider` writes. Claude is the defaults; OpenAI has no fallback. */
+/**
+ * The model blocks `init --provider` writes. Claude is the defaults; each falls back to the
+ * other provider's translate model, which is skipped while that provider is not set up.
+ */
 const PROVIDERS = {
 	claude: {
 		translate: DEFAULT_CONFIG.translate,
@@ -26,7 +29,7 @@ const PROVIDERS = {
 			thinking: "adaptive",
 		},
 		cheap: { engine: "openai-api", model: "gpt-6-luna", effort: "low", thinking: "off" },
-		fallback: null,
+		fallback: DEFAULT_CONFIG.translate,
 	},
 } as const satisfies Record<string, Pick<NovelConfig, "translate" | "cheap" | "fallback">>;
 
@@ -44,7 +47,7 @@ Creates <dir> with tsuzuki.json holding every setting, spelled out so you can ed
 
   --lang <zh|ko|ja>   Source language of the raw novel (required)
   --provider <name>   claude (default): Claude models, one retry of a refusal on OpenAI;
-                      openai: OpenAI models only (gpt-6.2-sol, gpt-6-luna), no fallback
+                      openai: OpenAI models (gpt-6.2-sol, gpt-6-luna), Claude as fallback
   --title <title>     Book title (default: the folder name)
   --author <name>     Book author`,
 	async run(args, cli) {
