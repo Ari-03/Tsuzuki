@@ -7,7 +7,7 @@ import { z } from "zod";
 import { planTranslate } from "../../../src/app/index.ts";
 import { openWorkspace } from "../../../src/store/index.ts";
 import { novelDir } from "../server/library.ts";
-import { manager } from "../server/runs.ts";
+import { type ControlTarget, manager } from "../server/runs.ts";
 import { runtime } from "../server/runtime.ts";
 import { control, novelName, runRequest, translateRequest } from "./schemas.ts";
 
@@ -20,11 +20,20 @@ export const startRun = createServerFn({ method: "POST" })
 		return runs.activity(data.novel);
 	});
 
-/** Pause, resume, stop, a new budget or a new number of chapters at once for the novel's run. */
+/** The run or task the pressed panel showed. */
+const controlTarget = z.discriminatedUnion("kind", [
+	z.object({ kind: z.literal("run"), runId: z.number().int() }),
+	z.object({ kind: z.literal("task"), startedAt: z.number() }),
+]) satisfies z.ZodType<ControlTarget>;
+
+/**
+ * Pause, resume, stop, a new budget or a new number of chapters at once for
+ * the novel's run, refused unless `target` is the run or task going now.
+ */
 export const controlRun = createServerFn({ method: "POST" })
-	.validator(z.object({ novel: novelName, control }))
+	.validator(z.object({ novel: novelName, target: controlTarget, control }))
 	.handler(({ data }) => {
-		manager().control(data.novel, data.control);
+		manager().control(data.novel, data.target, data.control);
 		return null;
 	});
 

@@ -59,7 +59,7 @@ export const NOT_LEARNED_TEXT =
 
 /** The banner over a bundle that is out of date, for the store's reason. */
 export function staleBundleText(reason: string): string {
-	return `${staleText(reason).cause} What is shown here is set aside until Learn runs again; new chapters are not translated with it.`;
+	return `${staleText(reason).cause} Until Learn runs again, only the terms you set are shown here, and new chapters are not translated with the rest.`;
 }
 
 /** The search box's placeholder. */

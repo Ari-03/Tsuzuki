@@ -122,6 +122,10 @@ export function missingText(column: "machine" | "fan", purpose: "translate" | "e
 	return purpose === "eval" ? "This chapter has no eval translation yet." : "Not translated yet.";
 }
 
+/** In place of the fan translation of a pair that also covers a blocked raw chapter. */
+export const FAN_WITHHELD_TEXT =
+	"The fan translation is not shown here: its chapters also cover a raw chapter that is blocked, so they may hold that chapter's text.";
+
 /** The provider's own words when it declined a chapter. */
 export const providerSaidText = (detail: string) => `The provider said: “${detail}”`;
 
@@ -154,18 +158,14 @@ export function redoOneWords(index: number): StartWords {
 }
 
 /**
- * The dialog for sending every flagged chapter again. `between` counts the
- * untranslated chapters among them that go too, because a run covers one range.
+ * The dialog for sending every flagged chapter again. Only flagged chapters
+ * go; chapters not translated yet are left for an ordinary translate run.
  */
-export function redoFlaggedWords(flagged: number, between: number): StartWords {
+export function redoFlaggedWords(flagged: number): StartWords {
 	const these = flagged === 1 ? "the flagged chapter" : `the ${count(flagged)} flagged chapters`;
-	const also =
-		between === 0
-			? ""
-			: ` ${plural(between, "chapter")} in between ${between === 1 ? "is" : "are"} not translated yet, so ${between === 1 ? "it goes" : "they go"} too.`;
 	return {
 		title: "Redo the flagged chapters",
-		intro: `Tsuzuki sends ${these} again, with the problems the checks found, so the model can fix them. Each new translation replaces the old one.${also}`,
+		intro: `Tsuzuki sends ${these} again, with the problems the checks found, so the model can fix them. Each new translation replaces the old one. Chapters not translated yet are left alone.`,
 		start: flagged === 1 ? "Redo 1 chapter" : `Redo ${count(flagged)} chapters`,
 	};
 }

@@ -5,15 +5,16 @@
 // so the run panel above shows it like any other run.
 
 import { createFileRoute, getRouteApi, Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { getEvalReport, getEvalReports } from "../../../api/novel.ts";
-import { planRun, startRun } from "../../../api/runs.ts";
+import { startRun } from "../../../api/runs.ts";
 import { Banner } from "../../../components/banner.tsx";
 import { Button } from "../../../components/button.tsx";
 import { Card } from "../../../components/card.tsx";
 import { Dialog } from "../../../components/dialog.tsx";
 import { Markdown } from "../../../components/markdown.tsx";
 import { useNovelEvents } from "../../../components/novel-events.tsx";
+import { usePlan } from "../../../components/start-dialogs.tsx";
 import { type EvalFacts, reportBody, reportFacts } from "../../../shared/eval-report.ts";
 import { lockText, modelText } from "../../../shared/words.ts";
 import {
@@ -25,6 +26,7 @@ import {
 	factRows,
 	JUDGE_HINT,
 	JUDGE_LABEL,
+	judgePlanText,
 	LEARN_FIRST_TEXT,
 	modelsText,
 	NO_REPORTS_TEXT,
@@ -37,6 +39,7 @@ import {
 	SIDE_BY_SIDE_HINT,
 	SIDE_BY_SIDE_TITLE,
 	START_EVAL_LABEL,
+	staleReportText,
 } from "../../../shared/words-eval.ts";
 import { startProblemText } from "../../../shared/words-pipeline.ts";
 
@@ -64,7 +67,6 @@ export const Route = createFileRoute("/n/$novel/eval")({
 	component: EvalPage,
 });
 
-type Plan = Awaited<ReturnType<typeof planRun>>;
 type Report = Awaited<ReturnType<typeof getEvalReport>>;
 
 function EvalPage() {
@@ -146,6 +148,11 @@ function ReportView({
 				</p>
 			</header>
 			{facts && <Facts facts={facts} />}
+			{report.reason !== null && (
+				<div className="border-rule border-b px-6 py-4">
+					<Banner tone="warn">{staleReportText(report.reason)}</Banner>
+				</div>
+			)}
 			{report.chapters.length > 0 && (
 				<section className="border-rule border-b px-6 py-4">
 					<h4 className="font-medium text-ink text-sm">{SIDE_BY_SIDE_TITLE}</h4>
@@ -153,7 +160,7 @@ function ReportView({
 					<ul className="mt-3 flex flex-wrap gap-2">
 						{report.chapters.map((rawIndex) => (
 							<li key={rawIndex}>
-								<ReaderLink novel={novel} rawIndex={rawIndex} />
+								<ReaderLink novel={novel} runId={report.runId} rawIndex={rawIndex} />
 							</li>
 						))}
 					</ul>
@@ -186,13 +193,21 @@ function Facts({ facts }: { facts: EvalFacts }) {
 	);
 }
 
-// A held-out chapter in the reader with the eval translation selected.
-function ReaderLink({ novel, rawIndex }: { novel: string; rawIndex: number }) {
+// A held-out chapter in the reader with this run's saved eval translation selected.
+function ReaderLink({
+	novel,
+	runId,
+	rawIndex,
+}: {
+	novel: string;
+	runId: number;
+	rawIndex: number;
+}) {
 	return (
 		<Link
 			to="/n/$novel/chapters/$index"
 			params={{ novel, index: String(rawIndex) }}
-			search={{ purpose: "eval" }}
+			search={{ purpose: "eval", run: runId }}
 			className="tabular block rounded-md border border-rule px-3 py-1 text-ink text-sm transition-colors hover:border-indigo hover:text-indigo"
 		>
 			{chapterLink(rawIndex)}
@@ -232,21 +247,14 @@ function StartDialog({
 	spend: { totalUsd: number; budgetUsd: number | null };
 	onClose: () => void;
 }) {
-	const [plan, setPlan] = useState<Plan | null>(null);
 	const [judge, setJudge] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [starting, setStarting] = useState(false);
 
-	// The plan reads only: no lock, no write, no engine call.
-	useEffect(() => {
-		let live = true;
-		planRun({ data: { novel, request: { command: "eval", judge: false, run: {} } } })
-			.then((result) => live && setPlan(result))
-			.catch((failure: unknown) => live && setError(startProblemText(failure)));
-		return () => {
-			live = false;
-		};
-	}, [novel]);
+	// The plan reads only: no lock, no write, no engine call. It is made again when the judge
+	// box changes, since judging adds paid calls, and Start waits for the plan of this choice.
+	const planState = usePlan(novel, { command: "eval", judge, run: {} });
+	const plan = planState.kind === "ready" ? planState.plan : null;
 
 	const start = async () => {
 		setStarting(true);
@@ -279,11 +287,22 @@ function StartDialog({
 				</>
 			}
 		>
-			{plan === null && error === null && <p className="text-muted">{PLANNING_TEXT}</p>}
+			{planState.kind === "loading" && <p className="text-muted">{PLANNING_TEXT}</p>}
+			{planState.kind === "error" && (
+				<p role="alert" className="text-brick">
+					{planState.message}
+				</p>
+			)}
 			{plan && (
 				<>
 					<p className="text-base text-ink">{evalPlanText(plan)}</p>
 					<p className="text-muted">{modelText(plan.choice)}</p>
+					{plan.judge && (
+						<p className="text-ink">
+							{judgePlanText(plan.judge)}{" "}
+							<span className="text-muted">({modelText(plan.judge.choice)})</span>
+						</p>
+					)}
 					{plan.needsPrepass.length > 0 && (
 						<Banner tone="warn">{needsNotesText(plan.needsPrepass.length)}</Banner>
 					)}

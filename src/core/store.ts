@@ -21,7 +21,14 @@ import type {
 /** A stored translation without its text, for listings. */
 export type TranslationInfo = Pick<
 	Translation,
-	"rawIndex" | "purpose" | "status" | "engine" | "model" | "costUsd" | "createdAt"
+	| "rawIndex"
+	| "purpose"
+	| "status"
+	| "engine"
+	| "model"
+	| "costUsd"
+	| "costIsEstimate"
+	| "createdAt"
 >;
 
 /** Recorded spend for one purpose, engine and model. */

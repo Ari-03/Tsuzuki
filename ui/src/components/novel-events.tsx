@@ -56,7 +56,8 @@ function writeDismissed(novel: string, at: number): void {
 
 /**
  * Opens the novel's event stream for the pages inside it. Calls
- * `router.invalidate()` on `end`, at most once a second on `job`, and on every
+ * `router.invalidate()` on `end`, at most once a second on `job` and on a run
+ * snapshot with a new budget (already saved to tsuzuki.json), and on every
  * `hello` after the first (a reconnect, or a restarted server).
  */
 export function NovelEvents({ novel, children }: { novel: string; children: ReactNode }) {
@@ -74,6 +75,8 @@ export function NovelEvents({ novel, children }: { novel: string; children: Reac
 		let hellos = 0;
 		let nextId = 0;
 		let refreshedAt = 0;
+		// The budget of the last run snapshot, so pages showing the budget catch up with a change.
+		let budget: number | null | undefined;
 		let soon: ReturnType<typeof setTimeout> | null = null;
 
 		const refresh = () => {
@@ -96,12 +99,18 @@ export function NovelEvents({ novel, children }: { novel: string; children: Reac
 				case "hello":
 					setActivity(event.activity);
 					setLast(event.last);
+					budget = event.activity?.kind === "run" ? event.activity.snapshot.budgetUsd : undefined;
 					hellos += 1;
 					if (hellos > 1) refresh();
 					return;
-				case "snapshot":
+				case "snapshot": {
 					setActivity(event.activity);
+					if (event.activity.kind !== "run") return;
+					const { budgetUsd } = event.activity.snapshot;
+					if (budget !== undefined && budgetUsd !== budget) refreshSoon();
+					budget = budgetUsd;
 					return;
+				}
 				case "job": {
 					const { type: _, ...job } = event;
 					push({ id: nextId++, kind: "job", ...job });

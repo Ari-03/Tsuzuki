@@ -2,7 +2,8 @@
 // the store, without a terminal. The CLI attaches its status line and keys;
 // the web UI attaches its buttons and event stream. Every safety rule a run
 // depends on (clearance gate, budget guard, clearance check around `finish`)
-// is applied here, so no caller can skip it.
+// is applied here, so no caller can skip it. So is saving a budget changed
+// mid-run to tsuzuki.json.
 
 import type {
 	Job,
@@ -16,7 +17,7 @@ import type {
 import type { Workspace } from "../core/store.ts";
 import { EngineError, type EngineProvider, pausesRun } from "../engines/engine.ts";
 import { BudgetReached, budgetGuard } from "../knowledge/index.ts";
-import { createRunController } from "../run/controller.ts";
+import { createRunController, type Finisher } from "../run/controller.ts";
 import { workspaceEngines } from "./engines.ts";
 
 /** A job whose last attempt failed, with that attempt's error message. */
@@ -55,8 +56,10 @@ export type DriveOptions<J extends Job> = {
 	endOnPause: (reason: PauseReason) => boolean;
 	/**
 	 * Called once, before the controller starts. Returns the detach function,
-	 * called once when the controller is done. The controller's `subscribe`
-	 * stops delivering after the snapshot that made the run end on a pause.
+	 * called once when the controller is done, after `finish`. The controller's
+	 * `subscribe` stops delivering after the snapshot that made the run end on a
+	 * pause, and its `setBudget` saves the budget to tsuzuki.json first (it
+	 * throws a plain sentence for an amount below zero, and nothing changes).
 	 */
 	attach?: (controller: RunController, run: { runId: number; meter: () => RunMeter }) => () => void;
 	/** Called after each job is saved or has failed its last attempt. */
@@ -90,18 +93,20 @@ const savedOf = (s: RunSnapshot) => s.done + s.flagged + s.refused + s.blocked;
 /**
  * Records a run, builds the step for it (`build` gets the run id and an engine
  * provider that meters cache use), and drives it with the controller. Budget
- * is the novel's total: spend before this run counts. `step.finish` runs only
- * when the controller finishes with the clearance generation where the step
- * was built (else the run ends `paused` for `clearance-changed`, as when the
- * gate stops it); its paid calls go through `budgetGuard`, a call the budget
- * cannot cover ends the run `paused` with reason budget, and their spend is
- * added to the outcome's totals. An error from `finish` after the generation
- * moved (a refusal naming minors there flags chapters) ends the run `paused`
- * for `clearance-changed`; any other error is rethrown as `FinishFailed`.
+ * is the novel's total: spend before this run counts. `step.finish` runs
+ * inside the controller once every job is through, and only with the
+ * clearance generation where the step was built (else the run ends `paused`
+ * for `clearance-changed`, as when the gate stops it). While it runs the run
+ * stays `running`: stop aborts its signal and ends the run `stopped`, pause
+ * lets it complete, and each of its paid calls publishes a snapshot first.
+ * Its calls go through `budgetGuard` with the controller's live budget; a call
+ * the budget cannot cover pauses the run with reason budget, and resume runs
+ * `finish` again. An error from `finish` after the generation moved (a refusal
+ * naming minors there flags chapters) ends the run `paused` for
+ * `clearance-changed`; any other error is rethrown as `FinishFailed`.
  * A pause the caller keeps in the process (`endOnPause` false) rebuilds the
  * EPUB and waits for resume or stop; a `clearance-changed` pause always ends
  * the run, since nothing in this process can fix it and learn needs the lock.
- * A budget changed on the controller is saved to tsuzuki.json.
  */
 export async function driveStep<J extends Job>(
 	build: (runId: number, engines: EngineProvider) => Step<J>,
@@ -115,8 +120,8 @@ export async function driveStep<J extends Job>(
 	let outcome: StepOutcome | null = null;
 	try {
 		const meter = { cacheRead: 0, prompt: 0, estimate: false };
-		// Null while the controller runs, since it guards the jobs; the budget once `finish` runs.
-		let finishBudget: number | null = null;
+		// Set while `step.finish` runs: publishes a snapshot before each of its paid calls.
+		let finishing: (() => void) | null = null;
 		const metered: EngineProvider = (id) => {
 			const availability = source(id);
 			if (availability.kind === "unavailable") return availability;
@@ -126,6 +131,8 @@ export async function driveStep<J extends Job>(
 				engine: {
 					id: engine.id,
 					async complete(request, signal) {
+						// Every earlier call is in the ledger by now, so the snapshot shows its spend.
+						finishing?.();
 						const result = await engine.complete(request, signal);
 						const u = result.usage;
 						meter.cacheRead += u.cacheRead;
@@ -136,7 +143,10 @@ export async function driveStep<J extends Job>(
 				},
 			};
 		};
-		const engines = budgetGuard(metered, store, () => finishBudget);
+		// No budget for the jobs, which the controller guards; its live budget once `finish` runs.
+		const engines = budgetGuard(metered, store, () =>
+			finishing ? controller.snapshot().budgetUsd : null,
+		);
 
 		const step = build(runId, engines);
 		// The generation the step was built at: `build` is synchronous, so nothing moved it since.
@@ -188,6 +198,36 @@ export async function driveStep<J extends Job>(
 			}
 		};
 
+		const clearancePause = (): PauseReason => ({
+			kind: "engine",
+			error: "clearance-changed",
+			message: store.clearanceReason() ?? "the clearance changed",
+		});
+		// Holds the error of a `step.finish` that failed for a reason no pause covers; rethrown at the end.
+		const finishErrors: { error: unknown }[] = [];
+		const finisher: Finisher = async (signal, changed) => {
+			// A job may raise the generation with no later attempt left for the gate to stop.
+			if (store.clearance() !== generation) return clearancePause();
+			if (!step.finish) return null;
+			finishing = changed;
+			try {
+				await step.finish(signal);
+				return null;
+			} catch (error) {
+				// A refusal naming minors flagged chapters (or another write moved the generation):
+				// what finish was building is stale, so the run pauses for a rebuild.
+				if (store.clearance() !== generation) return clearancePause();
+				if (error instanceof BudgetReached) {
+					return { kind: "budget", spentUsd: error.spentUsd, budgetUsd: error.budgetUsd };
+				}
+				// A stop aborted it; the controller ends the run as stopped.
+				if (!signal.aborted) finishErrors.push({ error });
+				return null;
+			} finally {
+				finishing = null;
+			}
+		};
+
 		const estimateBefore = store.spendByPurpose().some((row) => row.hasEstimate);
 		const readMeter = (): RunMeter => ({
 			cacheShare: meter.prompt > 0 ? meter.cacheRead / meter.prompt : null,
@@ -202,6 +242,7 @@ export async function driveStep<J extends Job>(
 			recordedSpendUsd: () => store.totalSpendUsd(),
 			primeFirst: step.primeFirst,
 			maxAttempts: MAX_ATTEMPTS,
+			finisher,
 		});
 
 		// EPUB rebuilds run one at a time, in order, and at most one waits: a waiting
@@ -258,49 +299,24 @@ export async function driveStep<J extends Job>(
 						listeners.add(listener);
 						return () => listeners.delete(listener);
 					},
+					// Saved under this run's lock before the controller takes it, so a crash keeps it.
+					setBudget(budgetUsd) {
+						if (budgetUsd !== null && !(Number.isFinite(budgetUsd) && budgetUsd >= 0)) {
+							throw new Error("A budget must be a dollar amount of zero or more.");
+						}
+						workspace.saveConfig({ ...workspace.config, budgetUsd });
+						controller.setBudget(budgetUsd);
+					},
 				},
 				{ runId, meter: readMeter },
 			) ?? (() => {});
 
-		let final: RunSnapshot;
-		try {
-			final = await controller.start();
-		} finally {
+		const final = await controller.start().finally(() => {
 			unsubscribe();
 			detach();
-		}
-
-		if (final.budgetUsd !== workspace.config.budgetUsd) {
-			workspace.saveConfig({ ...workspace.config, budgetUsd: final.budgetUsd });
-		}
-		// A job may raise the generation with no later attempt left for the gate to stop.
-		if (final.state.kind === "finished" && store.clearance() !== generation) {
-			const message = store.clearanceReason() ?? "the clearance changed";
-			pausedFor = { kind: "engine", error: "clearance-changed", message };
-		} else if (final.state.kind === "finished" && step.finish) {
-			finishBudget = final.budgetUsd;
-			const before = store.totalSpendUsd();
-			try {
-				await step.finish(new AbortController().signal);
-			} catch (error) {
-				if (store.clearance() !== generation) {
-					// A refusal naming minors flagged chapters (or another write moved the generation):
-					// what finish was building is stale, so the run pauses for a rebuild.
-					const message = store.clearanceReason() ?? "the clearance changed";
-					pausedFor = { kind: "engine", error: "clearance-changed", message };
-				} else if (error instanceof BudgetReached) {
-					pausedFor = { kind: "budget", spentUsd: error.spentUsd, budgetUsd: error.budgetUsd };
-				} else {
-					throw new FinishFailed(error, [...failures.values()]);
-				}
-			}
-			const extra = store.totalSpendUsd() - before;
-			final = {
-				...final,
-				spentUsd: final.spentUsd + extra,
-				runSpentUsd: final.runSpentUsd + extra,
-			};
-		}
+		});
+		const [failedFinish] = finishErrors;
+		if (failedFinish) throw new FinishFailed(failedFinish.error, [...failures.values()]);
 		rebuild();
 		await rebuilds;
 

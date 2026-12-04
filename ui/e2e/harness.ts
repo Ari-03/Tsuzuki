@@ -182,7 +182,10 @@ export async function startApp(options: AppOptions = {}): Promise<App> {
 	async function close() {
 		// Stop rather than shut the manager down: it lives on globalThis for the next test file.
 		for (const id of novelIds(library)) {
-			if (runs.activity(id)?.kind === "run") runs.control(id, { action: "stop" });
+			const activity = runs.activity(id);
+			if (activity?.kind === "run") {
+				runs.control(id, { kind: "run", runId: activity.runId }, { action: "stop" });
+			}
 			await until(() => runs.activity(id) === null);
 		}
 		await browser.close();

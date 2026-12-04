@@ -18,6 +18,7 @@ import type { EngineProvider } from "../../../src/engines/engine.ts";
 import { openWorkspace, parseConfig } from "../../../src/store/index.ts";
 import type { RunChoice } from "../shared/events.ts";
 import type { ImportedSide } from "../shared/imports.ts";
+import { BUILD_DURING_TRANSLATE } from "../shared/words-export.ts";
 import { novelDir } from "./library.ts";
 import { manager, type RunManager } from "./runs.ts";
 import { runtime } from "./runtime.ts";
@@ -75,6 +76,28 @@ function plainImportError(error: unknown, paths: Partial<Record<Side, string>>):
 			? `No chapters were found in the EPUB for ${which}. Check the file, or lower the minimum length for EPUB items.`
 			: `No chapters were found in the files for ${which}. Check that they are the chapter files.`,
 	);
+}
+
+declare global {
+	/** The last EPUB build of each novel folder in this process (DESIGN trap 5). */
+	var tsuzukiEpubBuilds: Map<string, Promise<void>> | undefined;
+}
+
+// Runs `build` after every earlier build of the novel in `dir` has ended, so two
+// Build presses never rewrite out/ at the same time.
+function oneBuildAtATime<T>(dir: string, build: () => Promise<T>): Promise<T> {
+	globalThis.tsuzukiEpubBuilds ??= new Map();
+	const builds = globalThis.tsuzukiEpubBuilds;
+	const result = (builds.get(dir) ?? Promise.resolve()).then(build);
+	const ended = result.then(
+		() => {},
+		() => {},
+	);
+	builds.set(dir, ended);
+	void ended.then(() => {
+		if (builds.get(dir) === ended) builds.delete(dir);
+	});
+	return result;
 }
 
 /** Builds the tasks over `deps`. Tests pass their own manager and library. */
@@ -160,21 +183,29 @@ export function createTasks(deps: TaskDeps) {
 	 * Builds the EPUB. A changed "fan-translated chapters first" choice is
 	 * saved to tsuzuki.json, so that build is a task holding the lock; a build
 	 * with the remembered choice takes no lock, as `tsuzuki export` does.
+	 * Builds of one novel run one at a time, and none starts while this server
+	 * runs translate on the novel, which rebuilds the EPUB itself.
 	 * Throws a plain sentence when nothing is translated yet.
 	 */
 	async function buildEpub(novel: string, withHuman: boolean): Promise<{ chapters: number }> {
-		const workspace = openWorkspace(deps.novelDir(novel));
-		let result: Awaited<ReturnType<typeof exportNovel>> | null = null;
-		try {
-			if (workspace.config.export.withHuman === withHuman) {
-				result = await exportNovel(workspace, { withHuman: null, epubPath: null });
+		const dir = deps.novelDir(novel);
+		const result = await oneBuildAtATime(dir, async () => {
+			const going = deps.runs.activity(novel);
+			if (going?.kind === "run" && going.command === "translate") {
+				throw new Error(BUILD_DURING_TRANSLATE);
 			}
-		} finally {
-			workspace.close();
-		}
-		result ??= await deps.runs.task(novel, "export", (locked) =>
-			exportNovel(locked, { withHuman, epubPath: null }),
-		);
+			const workspace = openWorkspace(dir);
+			try {
+				if (workspace.config.export.withHuman === withHuman) {
+					return await exportNovel(workspace, { withHuman: null, epubPath: null });
+				}
+			} finally {
+				workspace.close();
+			}
+			return deps.runs.task(novel, "export", (locked) =>
+				exportNovel(locked, { withHuman, epubPath: null }),
+			);
+		});
 		if (result.epubPath === null) {
 			throw new Error("Nothing is translated yet, so there is no book to build.");
 		}

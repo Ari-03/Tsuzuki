@@ -273,7 +273,7 @@ Preconditions and their sentences stay exactly as they are ("No glossary yet. Ru
 
 **Files:** `ui/src/routes/n/$novel/chapters/index.tsx` (the filter and search are validated search params); `ui/src/routes/n/$novel/chapters/$index.tsx`; `ui/src/components/reader.tsx`; `ui/e2e/chapters.e2e.ts`.
 
-**Behaviour:** DESIGN section 9 "Chapters" and "Reader", section 10 for blocked, refused and flagged. "Redo flagged chapters" and "Redo this chapter" start `translate` with `retryFlagged` (and the chapter as the range); "Send to <engine>" starts it with `retryRefused`. Columns scroll together; empty columns collapse; the raw column sets `lang`.
+**Behaviour:** DESIGN section 9 "Chapters" and "Reader", section 10 for blocked, refused and flagged. "Redo flagged chapters" and "Redo this chapter" start `translate` with `retryFlagged` and `onlyFlagged` (and the chapter as the range), so only flagged chapters are sent; "Send to <engine>" starts it with `retryRefused`. Columns scroll together; empty columns collapse; the raw column sets `lang`.
 
 **Tests** (`chapters.e2e.ts`): each filter shows its count and rows; the filter survives a reload; the reader shows raw, machine and fan text for a paired chapter and the problems of a flagged one; a blocked chapter shows the explanation, no chapter text and no button; a refused chapter shows the send button only when a second engine is ready.
 

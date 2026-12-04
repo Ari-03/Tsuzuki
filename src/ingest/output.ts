@@ -51,7 +51,8 @@ export async function buildEpub(
 	chapters: OutputChapter[],
 ): Promise<void> {
 	await mkdir(dirname(path), { recursive: true });
-	const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+	// Unique per call, so two builds of one book never write or rename each other's file.
+	const temp = `${path}.${randomUUID()}.tmp`;
 	try {
 		const epub = await Epub.create(temp, {
 			title: book.title,

@@ -3,7 +3,9 @@
 // writes it back atomically. A saved entry is always `manual`, the one origin
 // learn keeps when it rebuilds a stale bundle (ADR 0001). Neither function
 // touches the bundle's stamp (meta.learned_generation) or calls saveLearned,
-// so an edit can never make a stale bundle look current. The callers run them
+// so an edit can never make a stale bundle look current. While the bundle is
+// stale, a learned entry cannot be saved: that would keep its fields, built
+// from data that lost clearance, through the next learn. The callers run them
 // inside `RunManager.task(novel, "glossary", ...)`, which holds the lock.
 
 import { existsSync, readFileSync } from "node:fs";
@@ -19,6 +21,7 @@ import {
 	ownEntryText,
 	unreadableText,
 } from "../shared/words-glossary-edit.ts";
+import { staysInside } from "./library.ts";
 
 /** What the edit dialog sends: the fields the owner can change, and whether this is a new term. */
 export type GlossaryEdit = Pick<
@@ -90,6 +93,9 @@ const issueText = (error: z.ZodError) => error.issues[0]?.message ?? "";
 function readGlossary(workspace: Workspace): Glossary {
 	const path = workspace.paths.glossary;
 	if (!existsSync(path)) throw new Error(GLOSSARY_REFUSALS.notLearned);
+	if (!staysInside(workspace.paths.root, path)) {
+		throw new Error(unreadableText("It is a link that leads outside the novel folder."));
+	}
 	let json: unknown;
 	try {
 		json = JSON.parse(readFileSync(path, "utf8"));
@@ -100,6 +106,10 @@ function readGlossary(workspace: Workspace): Glossary {
 	if (!parsed.success) throw new Error(unreadableText(issueText(parsed.error)));
 	return parsed.data;
 }
+
+// True when learned/ carries the current clearance generation's stamp.
+const bundleCurrent = (workspace: Workspace) =>
+	workspace.loadLearned()?.generation === workspace.store.clearance();
 
 // The changed glossary, sorted and checked as a whole.
 function checked(glossary: Glossary): Glossary {
@@ -128,6 +138,9 @@ function edited(workspace: Workspace, edit: GlossaryEdit) {
 	const others = glossary.entries.filter((entry) => entry !== current);
 	if (edit.adding && current) throw new Error(alreadyThereText(source));
 	if (!edit.adding && !current) throw new Error(goneText(source));
+	if (current && current.origin !== "manual" && !bundleCurrent(workspace)) {
+		throw new Error(GLOSSARY_REFUSALS.staleLearned);
+	}
 	const owner = others.find((entry) => entry.aliases.includes(source));
 	if (edit.adding && owner) throw new Error(aliasOfText(source, owner.source));
 	const aliases = tidyList(edit.aliases, source);
@@ -181,7 +194,8 @@ export function checkGlossaryChange(workspace: Workspace, change: GlossaryChange
  * `manual`. A changed entry keeps what learn counted (chapters seen in, first
  * seen, reading); a new one starts at zero. Refuses an added source that is
  * already there or is another entry's other form, an other form that has an
- * entry of its own, and an edit of an entry that is gone. Returns the saved entry.
+ * entry of its own, an edit of an entry that is gone, and an edit of a learned
+ * entry while the bundle is stale. Returns the saved entry.
  */
 export async function saveGlossaryEntry(
 	workspace: Workspace,

@@ -1,8 +1,10 @@
 // The confirmations before a paid step starts (DESIGN section 9, "Pipeline"):
-// learn and prepass show the model, the budget and the spend so far; translate
-// and eval also plan the run as the fields change (no lock, no engine call) and
-// show what it will send and cost. Starting goes through `startRun`, so every
-// safety rule is the server's; a refusal stays in the dialog, which stays open.
+// learn and prepass show the model, the budget and the spend so far, and learn
+// asks how many pairs to keep back for the eval; translate and eval also plan
+// the run as the fields change (no lock, no engine call) and show what it will
+// send and cost, and start only once that plan matches the fields. Starting
+// goes through `startRun`, so every safety rule is the server's; a refusal
+// stays in the dialog, which stays open.
 
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { RunOverrides } from "../../../src/app/index.ts";
@@ -10,12 +12,17 @@ import type { Effort, ModelChoice } from "../../../src/core/types.ts";
 import type { getSettings } from "../api/novel.ts";
 import { planRun, startRun } from "../api/runs.ts";
 import { modelText, parseBudget } from "../shared/words.ts";
+import { judgePlanText } from "../shared/words-eval.ts";
 import {
 	ABOUT_EVAL,
 	aboutRun,
 	budgetHint,
 	budgetLine,
 	DIALOG_TITLES,
+	defaultHoldout,
+	HOLDOUT_LABEL,
+	holdoutHint,
+	holdoutProblem,
 	JUDGE_LABEL,
 	KEEP_CAP_TEXT,
 	LIMIT_PROBLEM,
@@ -143,10 +150,20 @@ function SimpleDialog({
 	onClose,
 }: DialogProps & { command: "learn" | "prepass" }) {
 	const { start, error, pending } = useStart(novel, onClose);
-	const { prepass } = pipeline.numbers;
+	const { prepass, align } = pipeline.numbers;
 	const { config } = settings;
-	const request: Request =
-		command === "learn" ? { command, holdout: null } : { command, range: null };
+	// Learn refuses a holdout that leaves no pair to learn from, so the field starts below that.
+	const [holdoutText, setHoldoutText] = useState(() =>
+		String(defaultHoldout(config.holdout, align.pairs)),
+	);
+	const holdout = wholeNumber(holdoutText);
+	const problem = command === "learn" ? holdoutProblem(holdout, align.pairs) : null;
+	const request: Request | null =
+		command === "prepass"
+			? { command, range: null }
+			: holdout !== null && problem === null
+				? { command, holdout }
+				: null;
 	return (
 		<Dialog
 			open
@@ -156,13 +173,29 @@ function SimpleDialog({
 				<Actions
 					command={command}
 					onClose={onClose}
-					onStart={() => void start(request)}
+					onStart={() => request !== null && void start(request)}
 					pending={pending}
-					blocked={busy !== null}
+					blocked={busy !== null || request === null}
 				/>
 			}
 		>
 			<p className="text-ink">{aboutRun(command, prepass.total - prepass.ready)}</p>
+			{command === "learn" && (
+				<div>
+					<label htmlFor="learn-holdout" className="mb-1 block text-muted text-xs">
+						{HOLDOUT_LABEL}
+					</label>
+					<NumberInput
+						id="learn-holdout"
+						value={holdoutText}
+						describedBy="learn-holdout-note"
+						onChange={setHoldoutText}
+					/>
+					<p id="learn-holdout-note" className="mt-1 max-w-prose text-muted text-xs">
+						{holdoutHint(align.pairs)}
+					</p>
+				</div>
+			)}
 			<dl className="grid grid-cols-[7rem_1fr] gap-x-4 gap-y-1.5">
 				<dt className="text-muted">Model</dt>
 				<dd className="text-ink">{modelText(config.cheap)}</dd>
@@ -171,6 +204,7 @@ function SimpleDialog({
 				<dt className="text-muted">Spent</dt>
 				<dd className="text-ink">{moneyText(pipeline.spend)}</dd>
 			</dl>
+			{problem && <Note tone="error">{problem}</Note>}
 			{busy && <Note tone="warn">{busy}</Note>}
 			{error && <Note tone="error">{error}</Note>}
 		</Dialog>
@@ -268,26 +302,35 @@ function withoutRunOnly(request: PlanRequest): PlanRequest {
 	return { ...request, run };
 }
 
-// The plan for `request`, fetched again once the fields rest. Stale answers are dropped.
-function usePlan(novel: string, request: PlanRequest | null) {
-	const [state, setState] = useState<
-		{ kind: "loading" } | { kind: "ready"; plan: Plan } | { kind: "error"; message: string }
-	>({ kind: "loading" });
+/** Where a plan stands: on its way, ready, or refused with the server's sentence. */
+export type PlanState =
+	| { kind: "loading" }
+	| { kind: "ready"; plan: Plan }
+	| { kind: "error"; message: string };
+
+/**
+ * The plan for `request` in `novel`, fetched again once the fields rest. An
+ * answer counts only for the novel and request it was made for: until the
+ * current one has its own answer the state is `loading`, so nothing starts on
+ * numbers made for other fields.
+ */
+export function usePlan(novel: string, request: PlanRequest | null): PlanState {
 	// The effect runs when the request's content changes, not on every render's new object.
-	const key = request === null ? null : JSON.stringify(request);
+	const key = request === null ? null : JSON.stringify([novel, request]);
+	const [answer, setAnswer] = useState<{ key: string; state: PlanState } | null>(null);
 	const latest = useRef(request);
 	latest.current = request;
 	useEffect(() => {
 		const planned = latest.current;
 		if (key === null || planned === null) return;
 		let current = true;
-		setState({ kind: "loading" });
 		const timer = setTimeout(() => {
 			planRun({ data: { novel, request: planned } })
-				.then((plan) => current && setState({ kind: "ready", plan }))
+				.then((plan) => current && setAnswer({ key, state: { kind: "ready", plan } }))
 				.catch(
 					(failure: unknown) =>
-						current && setState({ kind: "error", message: startProblemText(failure) }),
+						current &&
+						setAnswer({ key, state: { kind: "error", message: startProblemText(failure) } }),
 				);
 		}, PLAN_DEBOUNCE_MS);
 		return () => {
@@ -295,7 +338,7 @@ function usePlan(novel: string, request: PlanRequest | null) {
 			clearTimeout(timer);
 		};
 	}, [novel, key]);
-	return state;
+	return answer !== null && answer.key === key ? answer.state : { kind: "loading" };
 }
 
 function PlannedDialog({
@@ -340,9 +383,9 @@ function PlannedDialog({
 				<Actions
 					command={command}
 					onClose={onClose}
-					onStart={() => "request" in built && void start(built.request)}
+					onStart={() => "request" in built && plan.kind === "ready" && void start(built.request)}
 					pending={pending}
-					blocked={busy !== null || !("request" in built)}
+					blocked={busy !== null || !("request" in built) || plan.kind !== "ready"}
 				/>
 			}
 		>
@@ -479,6 +522,7 @@ function PlanSummary({ plan, noCap }: { plan: Plan; noCap: boolean }) {
 	return (
 		<>
 			<p className="tabular font-medium text-ink">{planText(plan)}</p>
+			{plan.judge && <p className="tabular text-ink">{judgePlanText(plan.judge)}</p>}
 			{noCap && <Note tone="warn">{NO_BUDGET_TEXT}</Note>}
 			{skipped && <Note tone="warn">{skipped}</Note>}
 			{plan.prompt && (
@@ -505,16 +549,19 @@ function NumberInput({
 	value,
 	onChange,
 	placeholder,
+	describedBy,
 }: {
 	id: string;
 	value: string;
 	onChange: (value: string) => void;
 	placeholder?: string;
+	describedBy?: string;
 }) {
 	return (
 		<input
 			id={id}
 			inputMode="numeric"
+			aria-describedby={describedBy}
 			className={`${INPUT_CLASS} tabular w-20`}
 			value={value}
 			placeholder={placeholder}

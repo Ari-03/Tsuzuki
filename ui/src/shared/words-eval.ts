@@ -3,7 +3,7 @@
 // of the data; nothing here names a CLI command.
 
 import type { EvalFacts } from "./eval-report.ts";
-import { count, plural, usd } from "./words.ts";
+import { count, plural, staleText, usd } from "./words.ts";
 
 /** The eval page's opening line. */
 export const EVAL_INTRO =
@@ -73,6 +73,10 @@ export const ranText = (when: string) => `Ran ${when}.`;
 export const modelsText = (models: string) =>
 	`Translated with ${models.replaceAll(" · ", " on ")}.`;
 
+/** Over a report written before the clearance changed: only its numbers are shown. */
+export const staleReportText = (reason: string) =>
+	`${staleText(reason).cause} This report was written before that, so only its numbers are shown. Run the eval again to read its chapters and findings.`;
+
 /** The heading over the links into the reader. */
 export const SIDE_BY_SIDE_TITLE = "Read side by side";
 
@@ -89,8 +93,19 @@ export const RUN_EVAL_LABEL = "Run eval…";
 /** The start dialog's button. */
 export const START_EVAL_LABEL = "Start the eval";
 
-/** What the eval will send and cost, from the plan. */
-export function evalPlanText(plan: { jobs: number; estimateUsd: number }): string {
+/**
+ * What the eval will translate and cost, from the plan. With the judge, its
+ * calls are a separate line (`judgePlanText`), so "nothing is sent" is said
+ * only when the judge has nothing to score either.
+ */
+export function evalPlanText(plan: {
+	jobs: number;
+	estimateUsd: number;
+	judge?: { calls: number } | null;
+}): string {
+	if (plan.jobs === 0 && (plan.judge?.calls ?? 0) > 0) {
+		return "Every held-out chapter already has an eval translation with these settings, so none is translated again.";
+	}
 	if (plan.jobs === 0) {
 		return "Every held-out chapter already has an eval translation with these settings, so nothing is sent. The report is written again from them.";
 	}
@@ -109,12 +124,20 @@ export function needsNotesText(chapters: number): string {
 	return `${plural(chapters, "chapter")} ${chapters === 1 ? "has" : "have"} no current chapter notes and will be left out. Run the Prepass step first to include ${chapters === 1 ? "it" : "them"}.`;
 }
 
+/** What scoring with the second model adds to an eval, apart from the chapters. */
+export function judgePlanText(judge: { calls: number; estimateUsd: number }): string {
+	if (judge.calls === 0) {
+		return "The second model has already scored these chapters, so it is not asked again.";
+	}
+	return `Scoring sends ${plural(judge.calls, "request")} to the second model, estimated ${usd(judge.estimateUsd)} more.`;
+}
+
 /** The judge checkbox and its hint. */
 export const JUDGE_LABEL = "Also have a second model score each chapter";
 
 /** Under the judge checkbox. */
 export const JUDGE_HINT =
-	"It reads the source, the fan translation and the eval translation and scores accuracy, fluency and style. This costs extra and is not in the estimate.";
+	"It reads the source, the fan translation and the eval translation and scores accuracy, fluency and style. This costs extra; when it is ticked, the estimate above shows how much.";
 
 /** Why the eval cannot start: nothing learned yet. */
 export const LEARN_FIRST_TEXT =

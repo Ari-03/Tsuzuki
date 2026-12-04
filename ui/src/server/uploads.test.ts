@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { importsDir, MAX_UPLOAD_FILES, saveUpload, sortUpload } from "./uploads.ts";
@@ -27,6 +27,16 @@ describe("saveUpload", () => {
 		expect(readdirSync(path).sort()).toEqual(["x.txt", "y.md"]);
 		expect(readdirSync(dir)).toEqual(["imports"]);
 		expect(existsSync(join(dir, "..", "x.txt"))).toBe(false);
+	});
+
+	test("refuses an imports folder that is a link leading out of the novel", async () => {
+		const dir = novelFolder();
+		const outside = novelFolder();
+		symlinkSync(outside, join(dir, "imports"));
+		await expect(saveUpload(dir, "raw", [file("1.txt")])).rejects.toThrow(
+			/leads outside the novel folder/,
+		);
+		expect(readdirSync(outside)).toEqual([]);
 	});
 
 	test("other file types and hidden files are dropped and reported", async () => {

@@ -12,7 +12,15 @@ export {
 } from "../knowledge/index.ts";
 export { type LockStatus, lockStatus } from "../store/index.ts";
 export { HOLDOUT_META_KEY, rangeOf } from "../translate/chapters.ts";
-export { describeFinding, holdoutRawIndexes, translateStart } from "../translate/index.ts";
+export {
+	describeFinding,
+	evalStampPath,
+	holdoutRawIndexes,
+	type SavedEvalChapter,
+	type SavedEvalRun,
+	savedEvalRun,
+	translateStart,
+} from "../translate/index.ts";
 export {
 	type DriveOptions,
 	driveStep,
@@ -31,7 +39,17 @@ export {
 	requireEngine,
 	workspaceEngines,
 } from "./engines.ts";
-export { type ExportNovelOptions, type ExportOptions, exportBook, exportNovel } from "./export.ts";
+export {
+	type EpubBuild,
+	type EpubCounts,
+	type ExportNovelOptions,
+	type ExportOptions,
+	type ExportResult,
+	epubBuild,
+	epubCurrent,
+	exportBook,
+	exportNovel,
+} from "./export.ts";
 export {
 	type AlignNovelOptions,
 	type AlignResult,

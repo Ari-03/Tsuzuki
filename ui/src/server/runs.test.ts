@@ -5,6 +5,7 @@ import { FAKE_ENGINE_META_KEY, lockStatus, type RunRequest } from "../../../src/
 import { isClean } from "../../../src/core/types.ts";
 import type { EngineProvider, EngineRequest } from "../../../src/engines/engine.ts";
 import { createFakeEngine, type FakeReply } from "../../../src/engines/fake.ts";
+import { STYLE_SCHEMA } from "../../../src/knowledge/index.ts";
 import { openWorkspace } from "../../../src/store/index.ts";
 import {
 	fakeEngines,
@@ -15,7 +16,7 @@ import {
 } from "../../../tests/e2e/helpers.ts";
 import type { NovelEvent, RunEnd } from "../shared/events.ts";
 import { novelDir } from "./library.ts";
-import { createRunManager, type RunManager } from "./runs.ts";
+import { type ControlTarget, createRunManager, type RunManager } from "./runs.ts";
 
 const NOVEL = "novel"; // the folder makeFixtures puts the novel in, inside its temp root
 
@@ -102,6 +103,13 @@ const runSnapshot = (runs: RunManager) => {
 	return activity?.kind === "run" ? activity.snapshot : null;
 };
 
+/** The target of a button press on the run going now. */
+const thisRun = (runs: RunManager): ControlTarget => {
+	const activity = runs.activity(NOVEL);
+	if (activity?.kind !== "run") throw new Error("no live run");
+	return { kind: "run", runId: activity.runId };
+};
+
 const translated = (dir: string, rawIndex: number) => {
 	const workspace = openWorkspace(dir);
 	try {
@@ -146,7 +154,7 @@ describe("run manager", () => {
 		const { dir, runs, events } = await setup();
 		await runs.start(NOVEL, translate());
 		await until(() => runSnapshot(runs)?.inFlight === 1);
-		runs.control(NOVEL, { action: "pause" });
+		runs.control(NOVEL, thisRun(runs), { action: "pause" });
 		await until(() => runSnapshot(runs)?.state.kind === "paused");
 		expect(states(events)).toEqual(["running", "draining", "paused"]);
 		const snapshot = runSnapshot(runs);
@@ -163,9 +171,9 @@ describe("run manager", () => {
 		await runs.start(NOVEL, translate());
 		const runId = runIdOf(runs);
 		await until(() => runSnapshot(runs)?.inFlight === 1);
-		runs.control(NOVEL, { action: "pause" });
+		runs.control(NOVEL, thisRun(runs), { action: "pause" });
 		await until(() => runSnapshot(runs)?.state.kind === "paused");
-		runs.control(NOVEL, { action: "resume" });
+		runs.control(NOVEL, thisRun(runs), { action: "resume" });
 		const end = await nthEnd(events);
 		expect(end.outcome).toBe("finished");
 		expect(end.runId).toBe(runId);
@@ -184,7 +192,7 @@ describe("run manager", () => {
 			const snapshot = runSnapshot(runs);
 			return snapshot !== null && snapshot.done === 1 && snapshot.inFlight === 1;
 		});
-		runs.control(NOVEL, { action: "stop" });
+		runs.control(NOVEL, thisRun(runs), { action: "stop" });
 		const stopped = await nthEnd(events);
 		expect(stopped.outcome).toBe("stopped");
 		if (stopped.outcome !== "stopped") return;
@@ -222,8 +230,8 @@ describe("run manager", () => {
 		const state = runSnapshot(runs)?.state;
 		expect(state?.kind === "paused" && state.reason.kind).toBe("budget");
 		const raised = spent + 50;
-		runs.control(NOVEL, { action: "budget", budgetUsd: raised });
-		runs.control(NOVEL, { action: "resume" });
+		runs.control(NOVEL, thisRun(runs), { action: "budget", budgetUsd: raised });
+		runs.control(NOVEL, thisRun(runs), { action: "resume" });
 		const end = await nthEnd(events);
 		expect(end.outcome).toBe("finished");
 		const config: { budgetUsd: number | null } = JSON.parse(
@@ -384,6 +392,59 @@ describe("run manager", () => {
 		runs.subscribe(NOVEL, (event) => later.push(event));
 		expect(later[0]?.type === "hello" && later[0].last).toEqual(end);
 		expect(later[0]?.type === "hello" && later[0].activity).toBeNull();
+	});
+
+	test("learn's paid finish keeps the run live: Stop aborts the held call and the run ends stopped", async () => {
+		const fast = createFakeEngine({ delayMs: 5, respond: (r) => reply("zh", r) });
+		// The style call, made in learn's finish, hangs until it is aborted.
+		const held = createFakeEngine({ delayMs: 60_000, respond: (r) => reply("zh", r) });
+		const engines: EngineProvider = () => ({
+			kind: "ready",
+			engine: {
+				id: fast.id,
+				complete: (request, signal) =>
+					(request.json === STYLE_SCHEMA ? held : fast).complete(request, signal),
+			},
+		});
+		const { runs, events } = await setup(engines);
+		// A holdout other than the one prepareNovel learned with, so learn rebuilds and calls style.
+		await runs.start(NOVEL, { command: "learn", holdout: 1 });
+		await until(() => held.inFlight() > 0);
+		expect(runSnapshot(runs)?.state.kind).toBe("running");
+		runs.control(NOVEL, thisRun(runs), { action: "stop" });
+		const end = await nthEnd(events);
+		expect(end.outcome).toBe("stopped");
+		expect(held.calls).toHaveLength(1);
+		expect(held.inFlight()).toBe(0);
+	});
+
+	test("a new budget is in tsuzuki.json before control returns, lower or higher", async () => {
+		const { dir, runs } = await setup();
+		const onDisk = () => {
+			const config: { budgetUsd: number | null } = JSON.parse(
+				readFileSync(join(dir, "tsuzuki.json"), "utf8"),
+			);
+			return config.budgetUsd;
+		};
+		await runs.start(NOVEL, translate(1, 0));
+		await until(() => runSnapshot(runs)?.state.kind === "paused");
+		runs.control(NOVEL, thisRun(runs), { action: "budget", budgetUsd: 5 });
+		expect(onDisk()).toBe(5);
+		runs.control(NOVEL, thisRun(runs), { action: "budget", budgetUsd: 1 });
+		expect(onDisk()).toBe(1);
+		expect(runSnapshot(runs)?.budgetUsd).toBe(1);
+	});
+
+	test("a press aimed at another run or at a task is refused and changes nothing", async () => {
+		const { runs, events } = await setup();
+		await runs.start(NOVEL, translate());
+		const runId = runIdOf(runs) ?? 0;
+		const stale = { kind: "run", runId: runId - 1 } as const;
+		expect(() => runs.control(NOVEL, stale, { action: "stop" })).toThrow("That run is over.");
+		const task = { kind: "task", startedAt: Date.now() } as const;
+		expect(() => runs.control(NOVEL, task, { action: "stop" })).toThrow("That task is over.");
+		const end = await nthEnd(events);
+		expect(end.outcome).toBe("finished");
 	});
 });
 

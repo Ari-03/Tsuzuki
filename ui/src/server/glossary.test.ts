@@ -159,16 +159,22 @@ describe("saving an entry", () => {
 
 	test("a stale bundle stays stale after an edit, and learn keeps the edit when it rebuilds", async () => {
 		const { novel } = await learnedNovel();
+		const wang = bundle(novel).entry("王明");
+		if (!wang) throw new Error("the fixture has no 王明");
+		await locked(novel, (workspace) =>
+			saveGlossaryEntry(workspace, editOf(wang, { rendering: "Ming Wang" })),
+		);
 		expect((await tsuzuki(["translate", "-C", novel, "--concurrency", "1"], refusing)).code).toBe(
 			0,
 		);
 		const stale = bundle(novel);
 		expect(stale.stamp).not.toBe(stale.clearance);
-		const wang = stale.entry("王明");
-		if (!wang) throw new Error("the fixture has no 王明");
+		const manual = stale.entry("王明");
+		if (!manual) throw new Error("the edit is gone");
 
+		// The owner's own entry stays editable while the bundle is stale.
 		await locked(novel, (workspace) =>
-			saveGlossaryEntry(workspace, editOf(wang, { rendering: "Ming Wang", status: "provisional" })),
+			saveGlossaryEntry(workspace, editOf(manual, { status: "provisional" })),
 		);
 		const edited = bundle(novel);
 		expect(edited.stamp).toBe(stale.stamp);
@@ -184,6 +190,29 @@ describe("saving an entry", () => {
 		});
 		// The learned entry next to it was rebuilt from the chapters.
 		expect(rebuilt.entry("青云宗")?.origin).toBe("human");
+	});
+
+	test("a learned entry cannot be saved as the owner's while the bundle is stale", async () => {
+		const { novel } = await learnedNovel();
+		expect((await tsuzuki(["translate", "-C", novel, "--concurrency", "1"], refusing)).code).toBe(
+			0,
+		);
+		const stale = bundle(novel);
+		const sect = stale.entry("青云宗");
+		if (!sect) throw new Error("the fixture has no 青云宗");
+		const edit = editOf(sect, { rendering: "Azure Cloud" });
+		await expect(locked(novel, (workspace) => saveGlossaryEntry(workspace, edit))).rejects.toThrow(
+			GLOSSARY_REFUSALS.staleLearned,
+		);
+		const workspace = openWorkspace(novel);
+		try {
+			expect(() => checkGlossaryChange(workspace, { save: edit })).toThrow(
+				GLOSSARY_REFUSALS.staleLearned,
+			);
+		} finally {
+			workspace.close();
+		}
+		expect(bundle(novel).entry("青云宗")).toEqual(sect);
 	});
 
 	test("a new term is added as manual and sorted in; a clash is refused with a sentence", async () => {

@@ -652,6 +652,7 @@ function createStore(db: Database): Store {
 						engine: row.engine,
 						model: row.model,
 						costUsd: row.cost_usd,
+						costIsEstimate: row.cost_is_estimate === 1,
 						createdAt: row.created_at,
 					}),
 				),

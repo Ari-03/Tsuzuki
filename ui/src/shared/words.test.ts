@@ -146,6 +146,10 @@ describe("stateText", () => {
 		expect(stateText(snapshot({ kind: "idle" }))).toBe("Starting");
 		expect(stateText(snapshot({ kind: "running" }))).toBe("Running, 2 chapters in progress");
 		expect(stateText(snapshot({ kind: "running" }, { inFlight: 0 }))).toBe("Running");
+		// Every job settled, the run not ended: learn's style and voices or the eval judge.
+		expect(stateText(snapshot({ kind: "running" }, { inFlight: 0, pending: 0 }), "eval")).toBe(
+			"Finishing",
+		);
 		expect(stateText(snapshot({ kind: "draining", reason: { kind: "user" } }))).toBe(
 			"Pausing: 2 chapters are finishing",
 		);
@@ -425,10 +429,19 @@ describe("run panel lines", () => {
 	});
 
 	test("the stop question", () => {
-		expect(stopConfirmText(3)).toBe(
+		const running = { kind: "running" } as const;
+		expect(stopConfirmText(snapshot(running, { inFlight: 3 }))).toBe(
 			"3 chapters are in progress. Stopping cuts them off, and the provider may still bill them. Everything already saved stays saved.",
 		);
-		expect(stopConfirmText(1)).toStartWith("1 chapter is in progress. Stopping cuts it off");
+		expect(stopConfirmText(snapshot(running, { inFlight: 1 }))).toStartWith(
+			"1 chapter is in progress. Stopping cuts it off",
+		);
+		// Jobs still queued, none in flight: Stop goes at once.
+		expect(stopConfirmText(snapshot(running, { inFlight: 0 }))).toBeNull();
+		// The finishing calls are paid work in progress, so Stop still asks.
+		expect(stopConfirmText(snapshot(running, { inFlight: 0, pending: 0 }), "learn")).toStartWith(
+			"The run's last paid calls are in progress.",
+		);
 	});
 
 	test("the budget field", () => {

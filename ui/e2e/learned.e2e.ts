@@ -94,11 +94,15 @@ describe("eval", () => {
 		expect(await report.getByText("|---|").count()).toBe(0);
 		expect(app.errors).toEqual([]);
 
+		// The link opens what this run saved (its stamp), not whatever the eval row is now.
+		const runId = /^Report for run (\d+)$/.exec(
+			(await report.getAttribute("aria-label")) ?? "",
+		)?.[1];
 		const link = report.getByRole("link", { name: "Chapter 9" });
 		await report.getByRole("link", { name: "Chapter 10" }).waitFor();
-		expect(await link.getAttribute("href")).toBe(`/n/${id}/chapters/9?purpose=eval`);
+		expect(await link.getAttribute("href")).toBe(`/n/${id}/chapters/9?purpose=eval&run=${runId}`);
 		await link.click();
-		await page.waitForURL(`${app.url}/n/${id}/chapters/9?purpose=eval`);
+		await page.waitForURL(`${app.url}/n/${id}/chapters/9?purpose=eval&run=${runId}`);
 		// The reader opens with the eval translation selected, not the translate one.
 		await page
 			.getByRole("link", { name: "Eval translation" })

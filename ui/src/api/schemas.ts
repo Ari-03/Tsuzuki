@@ -26,6 +26,7 @@ const translate = z.object({
 	limit: z.number().int().min(1).nullable(),
 	retryFlagged: z.boolean(),
 	retryRefused: z.boolean(),
+	onlyFlagged: z.boolean().optional(),
 	run: overrides,
 });
 

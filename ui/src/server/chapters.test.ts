@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { statusReport } from "../../../src/app/index.ts";
@@ -13,8 +13,10 @@ import {
 	ZERO_USAGE,
 } from "../../../src/core/types.ts";
 import { initWorkspace } from "../../../src/store/index.ts";
+import { type SavedEvalChapter, writeEvalStamp } from "../../../src/translate/eval-stamp.ts";
 import { BOOKS } from "../../../tests/e2e/helpers.ts";
 import { type ChapterState, chapterRows, chapterView } from "./chapters.ts";
+import { evalReport } from "./views.ts";
 
 // A zh novel built straight in the store, no engine involved:
 //   raw 1..10, human 1..5, aligned 1↔1, 2↔2-3 (a split), 3-4↔4 (a merge), 5↔5;
@@ -129,7 +131,7 @@ beforeAll(() => {
 	for (let i = 1; i <= 8; i++) store.saveNotes(notes(i, generation));
 	store.saveNotes(notes(9, generation, true));
 	const runId = store.startRun("translate");
-	store.saveTranslation(translation(6, runId, generation, "done"), []);
+	store.saveTranslation({ ...translation(6, runId, generation, "done"), costIsEstimate: true }, []);
 	store.saveTranslation(translation(7, runId, generation, "flagged"), []);
 	store.saveTranslation(translation(8, runId, generation, "refused"), []);
 	store.saveTranslation(translation(5, runId, generation, "done", "eval"), []);
@@ -184,10 +186,11 @@ describe("chapterRows", () => {
 		const byIndex = new Map(chapterRows(workspace).map((r) => [r.index, r]));
 		expect(byIndex.get(6)).toMatchObject({
 			costUsd: 0.036,
+			costIsEstimate: true,
 			model: "claude-sonnet-5-5",
 			problems: 0,
 		});
-		expect(byIndex.get(7)).toMatchObject({ problems: 2, needsNotes: false });
+		expect(byIndex.get(7)).toMatchObject({ problems: 2, needsNotes: false, costIsEstimate: false });
 		expect(byIndex.get(10)).toMatchObject({ state: "pending", needsNotes: true });
 		expect([...byIndex.values()].filter((r) => r.holdout).map((r) => r.index)).toEqual([5]);
 	});
@@ -215,6 +218,7 @@ describe("chapterView", () => {
 			previous: 8,
 			next: 10,
 			purpose: "translate",
+			runId: null,
 			lang: "zh",
 			holdout: false,
 			state: "blocked",
@@ -231,6 +235,7 @@ describe("chapterView", () => {
 		if (split.state === "blocked") throw new Error("chapter 2 should be readable");
 		expect(split.state).toBe("fan");
 		expect(split.fan.map((c) => c.index)).toEqual([2, 3]);
+		expect(split.fanWithheld).toBe(false);
 		expect(split.fan[1]?.text).toContain("day 3");
 		expect(split.raw).toEqual({ title: "第2章", text: expect.stringContaining("王明") });
 		const merged = chapterView(workspace, 4, "translate");
@@ -267,6 +272,111 @@ describe("chapterView", () => {
 		expect(view).toMatchObject({ holdout: true, purpose: "eval" });
 		expect(view.machine.text).toBe("eval text: Ming walked.");
 		expect(chapterView(workspace, 5, "translate")).toMatchObject({ state: "fan", machine: null });
+	});
+
+	test("an eval run's link shows what that run saved, only while its stamp is current", async () => {
+		const { store, paths } = workspace;
+		const generation = store.clearance();
+		const saved: SavedEvalChapter = {
+			rawIndex: 5,
+			status: "done",
+			engine: "openai-api",
+			model: "gpt-6.2-sol",
+			costUsd: 0.02,
+			costIsEstimate: true,
+			text: "run 41 text",
+			problems: [],
+			warnings: [],
+		};
+		await writeEvalStamp(paths.evalDir, 41, { generation, chapters: [saved] });
+		await writeEvalStamp(paths.evalDir, 42, { generation: generation - 1, chapters: [saved] });
+
+		const view = chapterView(workspace, 5, "eval", 41);
+		if (view.state !== "done") throw new Error(`chapter 5 is ${view.state}`);
+		expect(view).toMatchObject({ runId: 41, purpose: "eval" });
+		expect(view.machine).toMatchObject({ text: "run 41 text", model: "gpt-6.2-sol" });
+		// Without the run, the reader still shows the current eval row.
+		const latest = chapterView(workspace, 5, "eval");
+		if (latest.state !== "done") throw new Error(`chapter 5 is ${latest.state}`);
+		expect(latest.machine.text).toBe("eval text: Ming walked.");
+
+		expect(() => chapterView(workspace, 5, "eval", 42)).toThrow(
+			"was made before the clearance changed",
+		);
+		expect(() => chapterView(workspace, 5, "eval", 43)).toThrow(
+			"was made before the clearance changed",
+		);
+		// The block check comes before the run is read.
+		expect(chapterView(workspace, 9, "eval", 41)).toMatchObject({ state: "blocked" });
+	});
+
+	test("an eval file that is a link out of the novel is never read", async () => {
+		const { store, paths } = workspace;
+		const outside = mkdtempSync(join(tmpdir(), "tsuzuki-outside-"));
+		try {
+			// A current, well-formed stamp and a report, both outside the novel, linked into eval/.
+			const leaked = "text from outside the novel";
+			await writeEvalStamp(outside, 77, {
+				generation: store.clearance(),
+				chapters: [
+					{
+						rawIndex: 5,
+						status: "done",
+						engine: "claude-api",
+						model: "claude-sonnet-5-5",
+						costUsd: 0,
+						costIsEstimate: false,
+						text: leaked,
+						problems: [],
+						warnings: [],
+					},
+				],
+			});
+			symlinkSync(join(outside, "report-77.json"), join(paths.evalDir, "report-77.json"));
+			writeFileSync(join(outside, "report.md"), `# Eval report, run 77\n\n${leaked}\n`);
+			symlinkSync(join(outside, "report.md"), join(paths.evalDir, "report-77.md"));
+
+			expect(() => chapterView(workspace, 5, "eval", 77)).toThrow(
+				"was made before the clearance changed",
+			);
+			expect(() => evalReport(workspace, 77)).toThrow("There is no eval report for run 77.");
+		} finally {
+			rmSync(join(paths.evalDir, "report-77.json"), { force: true });
+			rmSync(join(paths.evalDir, "report-77.md"), { force: true });
+			rmSync(outside, { recursive: true, force: true });
+		}
+	});
+
+	test("a pair's fan translation is withheld when another of its raw chapters is blocked", () => {
+		// Its own novel: raw 1-2 merge into fan chapter 1, and raw 2 is flagged for minors.
+		const novel = initWorkspace(join(root, "merge"), {
+			title: "Merge",
+			author: null,
+			sourceLang: "zh",
+		});
+		try {
+			const { store } = novel;
+			store.replaceChapters("raw", [chapter("raw", 1), chapter("raw", 2)]);
+			const fanText = "The fan translation of both raw chapters, the blocked one included.";
+			store.replaceChapters("human", [
+				{ ...chapter("human", 1), text: fanText, sha256: sha(fanText) },
+			]);
+			store.saveAlignment([
+				{ raw: { from: 1, to: 2 }, human: { from: 1, to: 1 }, confidence: 1, method: "auto" },
+			]);
+			store.saveNotes(notes(1, store.clearance()));
+			store.saveNotes(notes(2, store.clearance(), true));
+
+			const view = chapterView(novel, 1, "translate");
+			if (view.state === "blocked") throw new Error("chapter 1 is clean and should be readable");
+			expect(view.raw.text).toContain("王明");
+			expect(view.fan).toEqual([]);
+			expect(view.fanWithheld).toBe(true);
+			expect(JSON.stringify(view)).not.toContain(fanText);
+			expect(chapterView(novel, 2, "translate")).toMatchObject({ state: "blocked" });
+		} finally {
+			novel.close();
+		}
 	});
 
 	test("the first and last chapters have one neighbour; pending has no machine text", () => {

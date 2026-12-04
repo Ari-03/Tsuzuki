@@ -2,9 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	BOOKS,
 	fakeEngines,
 	HOLDOUT,
 	HUMAN,
+	machineChapter,
 	makeFixtures,
 	prepareNovel,
 	RAW,
@@ -206,6 +208,97 @@ describe("runs", () => {
 		const reportPath = /^Report: (\S+)$/.exec(lines.join("\n"))?.[1] ?? "";
 		expect(reportPath).toMatch(/eval\/report-\d+\.md$/);
 		expect(existsSync(reportPath)).toBe(true);
+	});
+
+	test("a judged eval plans its judge calls apart from the chapters, and makes just those", async () => {
+		// The judge answers with valid scores, so a verdict is saved and not asked for again.
+		const scores = { accuracy: 4, fluency: 4, styleMatch: 4, mistranslations: [] };
+		const { engines, fake } = fakeEngines("zh", (request) =>
+			request.purpose === "eval-judge"
+				? { kind: "ok", text: JSON.stringify(scores) }
+				: reply("zh", request),
+		);
+		const workspace = open(await learnedNovel());
+		const plain: TranslateRequest = { command: "eval", judge: false, run: {} };
+		const judged: TranslateRequest = { command: "eval", judge: true, run: {} };
+		const judgeCalls = () => fake.calls.filter((c) => c.purpose === "eval-judge").length;
+
+		expect(planTranslate(workspace, engines, plain).judge).toBeNull();
+		await prepareRun(workspace, engines, plain).run(quietHooks());
+		expect(judgeCalls()).toBe(0);
+
+		// The chapters are translated already, yet the judge still has every group to score.
+		const plan = planTranslate(workspace, engines, judged);
+		expect(plan.jobs).toBe(0);
+		expect(plan.estimateUsd).toBe(0);
+		expect(plan.judge?.calls).toBe(HOLDOUT);
+		expect(plan.judge?.estimateUsd).toBeGreaterThan(0);
+		await prepareRun(workspace, engines, judged).run(quietHooks());
+		expect(judgeCalls()).toBe(HOLDOUT);
+
+		// Saved verdicts are reused: nothing is planned, and nothing is sent.
+		expect(planTranslate(workspace, engines, judged).judge).toMatchObject({ calls: 0 });
+		await prepareRun(workspace, engines, judged).run(quietHooks());
+		expect(judgeCalls()).toBe(HOLDOUT);
+	});
+
+	test("a judged first eval plans a judge call for each group it translates", async () => {
+		const workspace = open(await learnedNovel());
+		const { engines, fake } = fakeEngines("zh");
+		const request: TranslateRequest = { command: "eval", judge: true, run: {} };
+		const plan = planTranslate(workspace, engines, request);
+		expect(plan.jobs).toBe(HOLDOUT);
+		expect(plan.judge?.calls).toBe(HOLDOUT);
+		await prepareRun(workspace, engines, request).run(quietHooks());
+		expect(fake.calls.filter((c) => c.purpose === "eval-judge")).toHaveLength(HOLDOUT);
+	});
+
+	test("onlyFlagged redoes flagged chapters and leaves pending ones in the range alone", async () => {
+		// Chapters 11 and 13 come back with untranslated source text, so QC flags them.
+		const flaggedOnce = new Set([HUMAN + 1, RAW]);
+		const flagging = fakeEngines("zh", (request) => {
+			const n = Number(/## Chapter to translate\n\n\D*(\d+)/.exec(request.body)?.[1] ?? 0);
+			return request.purpose === "translate" && flaggedOnce.has(n)
+				? { kind: "ok", text: `${machineChapter("zh", n)}\n\n${BOOKS.zh.raw(n).join("\n\n")}` }
+				: reply("zh", request);
+		});
+		const workspace = open(await learnedNovel());
+		const middle = HUMAN + 2;
+		const redo = {
+			command: "translate",
+			range: { from: HUMAN + 1, to: RAW },
+			limit: null,
+			retryFlagged: true,
+			retryRefused: false,
+			onlyFlagged: true,
+			run: {},
+		} satisfies TranslateRequest;
+		for (const index of flaggedOnce) {
+			const one: TranslateRequest = {
+				...redo,
+				range: { from: index, to: index },
+				retryFlagged: false,
+				onlyFlagged: false,
+			};
+			await prepareRun(workspace, flagging.engines, one).run(quietHooks());
+		}
+		const status = (i: number) => workspace.store.currentTranslation(i, "translate")?.status;
+		expect([...flaggedOnce].map(status)).toEqual(["flagged", "flagged"]);
+		expect(status(middle)).toBeUndefined();
+
+		const { engines, fake } = fakeEngines("zh");
+		const plan = planTranslate(workspace, engines, redo);
+		expect(plan.jobs).toBe(2);
+		expect(plan.prompt?.body).toContain("problems");
+		await prepareRun(workspace, engines, redo).run(quietHooks());
+		const sent = fake.calls.filter((c) => c.purpose === "translate");
+		expect(sent).toHaveLength(2);
+		expect(sent.some((c) => c.body.includes(`第${middle}章`))).toBe(false);
+		expect(status(middle)).toBeUndefined();
+
+		// The CLI's --retry-flagged keeps its meaning: the pending chapter in the range goes too.
+		const cli = { ...redo, onlyFlagged: false };
+		expect(planTranslate(workspace, engines, cli).jobs).toBe(1);
 	});
 
 	test("chapters without prepass notes are left out with a warning through the hooks", async () => {

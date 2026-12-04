@@ -50,25 +50,55 @@ async function buildUi(): Promise<void> {
 	}
 }
 
-// Resolves once `url` answers at all; throws when the server exits first or is too slow.
-async function waitUntilUp(url: string, exited: Promise<number>): Promise<void> {
-	const stopped = exited.then((code) => ({ code }));
-	const deadline = Date.now() + STARTUP_TIMEOUT_MS;
-	while (Date.now() < deadline) {
-		const answer = await Promise.race([
-			fetch(url).then(
-				() => true,
-				() => false,
-			),
-			stopped,
-		]);
-		if (answer === true) return;
-		if (answer !== false) {
-			throw new Error(`The web UI server stopped while starting (exit code ${answer.code}).`);
-		}
-		await Bun.sleep(100);
+// What the server child said over IPC (ui/server.ts, `ServerSignal`).
+type Signal = { type: "ready"; url: string } | { type: "port-in-use" };
+
+// The server's message as a `Signal`, or null for anything else.
+function readSignal(message: unknown): Signal | null {
+	if (typeof message !== "object" || message === null || !("type" in message)) return null;
+	if (message.type === "port-in-use") return { type: "port-in-use" };
+	if (message.type === "ready" && "url" in message && typeof message.url === "string") {
+		return { type: "ready", url: message.url };
 	}
-	throw new Error(`The web UI server did not answer at ${url}.`);
+	return null;
+}
+
+/**
+ * Starts ui/server.ts on `port` (0 picks a free one) and resolves with its
+ * address, which the server sends only after its own listen succeeded, so a
+ * different server already on the port is never mistaken for it. Kills the
+ * child and throws a plain sentence when the port is taken, the server stops
+ * first, or it does not report in time.
+ */
+export async function startServer(library: string, port: number) {
+	const signal = Promise.withResolvers<Signal>();
+	const server = Bun.spawn([process.execPath, "run", join(UI_DIR, "server.ts")], {
+		env: { ...process.env, TSUZUKI_NOVELS: library, TSUZUKI_UI_PORT: String(port) },
+		stdio: ["ignore", "inherit", "inherit"],
+		ipc(message) {
+			const read = readSignal(message);
+			if (read) signal.resolve(read);
+		},
+	});
+	// A last IPC message can land just after the exit is seen, so an exit waits briefly for it.
+	const exited = server.exited.then(async (code) => {
+		const late = await Promise.race([signal.promise, Bun.sleep(200).then(() => null)]);
+		return late ?? { type: "exited" as const, code };
+	});
+	const slow = Bun.sleep(STARTUP_TIMEOUT_MS).then(() => ({ type: "slow" as const }));
+	const first = await Promise.race([signal.promise, exited, slow]);
+	if (first.type === "ready") return { url: first.url, server };
+	server.kill();
+	switch (first.type) {
+		case "port-in-use":
+			throw new Error(
+				`Port ${port} is already in use, maybe by another Tsuzuki. Choose another with --port.`,
+			);
+		case "slow":
+			throw new Error(`The web UI server did not start within ${STARTUP_TIMEOUT_MS / 1000} s.`);
+		case "exited":
+			throw new Error(`The web UI server stopped while starting (exit code ${first.code}).`);
+	}
 }
 
 // Opens `page` in the default browser with macOS `open`; false when that failed.
@@ -108,23 +138,13 @@ Ctrl-C once lets chapters in flight finish; twice stops at once.
 		if (!existsSync(library)) throw new Error(`The library folder ${library} does not exist.`);
 
 		await buildUi();
-		const server = Bun.spawn([process.execPath, "run", join(UI_DIR, "server.ts")], {
-			env: { ...process.env, TSUZUKI_NOVELS: library, TSUZUKI_UI_PORT: String(port) },
-			stdio: ["ignore", "inherit", "inherit"],
-		});
+		const { url, server } = await startServer(library, port);
 		// Ctrl-C reaches the server too (same process group); it decides when to exit.
 		const ignore = () => {};
 		const forward = () => server.kill("SIGTERM");
 		process.on("SIGINT", ignore);
 		process.on("SIGTERM", forward);
 		try {
-			const url = `http://127.0.0.1:${port}`;
-			try {
-				await waitUntilUp(url, server.exited);
-			} catch (error) {
-				server.kill();
-				throw error;
-			}
 			print(cli, `Tsuzuki is running at ${url} (Ctrl-C to quit)`);
 			if (values.open !== false) {
 				const page = novel === null ? url : `${url}/n/${encodeURIComponent(novel)}`;

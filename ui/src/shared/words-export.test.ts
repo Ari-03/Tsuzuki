@@ -1,7 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { builtText, contentLines, fileSize, hasBook } from "./words-export.ts";
+import type { RunSnapshot } from "../../../src/core/run.ts";
+import type { Activity } from "./events.ts";
+import {
+	BUILD_DURING_TRANSLATE,
+	buildBlockText,
+	builtText,
+	CHOICE_DURING_RUN,
+	contentLines,
+	fileSize,
+} from "./words-export.ts";
 
-const counts = { human: 10, translated: 18, flagged: 2, refused: 0, blocked: 1 };
+const counts = { human: 10, translated: 18, flagged: 2, refused: 0, blocked: 1, pending: 0 };
 
 describe("export words", () => {
 	test("fileSize uses bytes, KB and MB", () => {
@@ -34,11 +43,53 @@ describe("export words", () => {
 			label: "Placeholders for chapters a provider declined",
 			value: "3",
 		});
+		expect(contentLines({ ...counts, pending: 2 }, false)).toContainEqual({
+			label: "Placeholders for chapters not translated yet",
+			value: "2",
+		});
 	});
 
-	test("hasBook needs a translation or a placeholder; fan chapters alone are not a book", () => {
-		expect(hasBook(counts)).toBe(true);
-		expect(hasBook({ human: 10, translated: 0, flagged: 0, refused: 0, blocked: 0 })).toBe(false);
-		expect(hasBook({ human: 0, translated: 0, flagged: 0, refused: 0, blocked: 1 })).toBe(true);
+	test("Build waits for this server's translate run, and a changed choice for any activity", () => {
+		const snapshot: RunSnapshot = {
+			state: { kind: "running" },
+			total: 4,
+			pending: 2,
+			inFlight: 2,
+			done: 0,
+			flagged: 0,
+			refused: 0,
+			blocked: 0,
+			failed: 0,
+			aborted: 0,
+			spentUsd: 0,
+			runSpentUsd: 0,
+			budgetUsd: null,
+			avgCostUsd: null,
+			projectedUsd: 0,
+			concurrency: 2,
+			startedAt: 0,
+		};
+		const run = (command: "translate" | "prepass"): Activity => ({
+			kind: "run",
+			runId: 3,
+			command,
+			choice: {
+				engine: "claude-api",
+				model: "claude-sonnet-5-5",
+				effort: "medium",
+				thinking: "adaptive",
+			},
+			snapshot,
+			cacheShare: null,
+			hasEstimate: false,
+		});
+		expect(buildBlockText(run("translate"), false)).toBe(BUILD_DURING_TRANSLATE);
+		expect(buildBlockText(run("translate"), true)).toBe(BUILD_DURING_TRANSLATE);
+		expect(buildBlockText(run("prepass"), false)).toBeNull();
+		expect(buildBlockText(run("prepass"), true)).toBe(CHOICE_DURING_RUN);
+		expect(buildBlockText({ kind: "task", command: "glossary", startedAt: 1 }, true)).toBe(
+			CHOICE_DURING_RUN,
+		);
+		expect(buildBlockText(null, true)).toBeNull();
 	});
 });

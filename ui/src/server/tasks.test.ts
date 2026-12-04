@@ -1,8 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { createNovel, lockStatus } from "../../../src/app/index.ts";
+import { createNovel, exportBook, lockStatus } from "../../../src/app/index.ts";
 import type { Workspace } from "../../../src/core/store.ts";
+import { ZERO_USAGE } from "../../../src/core/types.ts";
 import type { EngineProvider } from "../../../src/engines/engine.ts";
 import { createFakeEngine } from "../../../src/engines/fake.ts";
 import { openWorkspace } from "../../../src/store/index.ts";
@@ -213,6 +214,36 @@ describe("export", () => {
 		expect(ends(events).map((end) => [end.command, end.outcome])).toEqual([["export", "done"]]);
 	});
 
+	test("two Build presses at once both finish with a whole book", async () => {
+		const { tasks } = over(root);
+		const remembered = read(novel, ({ config }) => config.export.withHuman);
+		const [first, second] = await Promise.all([
+			tasks.buildEpub(NOVEL, remembered),
+			tasks.buildEpub(NOVEL, remembered),
+		]);
+		expect(second).toEqual(first);
+		const epub = read(novel, ({ paths }) => paths.epub);
+		expect(readFileSync(epub).subarray(0, 2).toString()).toBe("PK");
+		expect(readdirSync(dirname(epub)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+	});
+
+	test("Build is refused while a translate run rebuilds the EPUB itself", async () => {
+		const { root: other } = await preparedNovel();
+		const slow = createFakeEngine({ delayMs: 200, respond: (r) => reply("zh", r) });
+		const { runs, tasks } = over(other, () => ({ kind: "ready", engine: slow }));
+		await runs.start(NOVEL, {
+			command: "translate",
+			range: null,
+			limit: null,
+			retryFlagged: false,
+			retryRefused: false,
+			run: { concurrency: 1 },
+		});
+		await expect(tasks.buildEpub(NOVEL, false)).rejects.toThrow(
+			"A translate run is going and rebuilds the EPUB as it goes.",
+		);
+	});
+
 	test("with nothing translated there is no book to build", async () => {
 		const { root: other } = await emptyNovel();
 		const { tasks } = over(other);
@@ -252,8 +283,10 @@ describe("alignment", () => {
 		const saving = tasks.saveAlignment(NOVEL, { overrides: [], reset: false, verify: true });
 		const deadline = Date.now() + 5000;
 		while (slow.inFlight() === 0 && Date.now() < deadline) await Bun.sleep(5);
-		expect(runs.activity(NOVEL)).toMatchObject({ kind: "task", command: "align" });
-		runs.control(NOVEL, { action: "stop" });
+		const activity = runs.activity(NOVEL);
+		expect(activity).toMatchObject({ kind: "task", command: "align" });
+		if (activity?.kind !== "task") throw new Error("no task");
+		runs.control(NOVEL, { kind: "task", startedAt: activity.startedAt }, { action: "stop" });
 		const saved = await saving;
 		expect(saved.verify).toEqual({ stoppedBy: "stop" });
 		expect(saved.alignment.pairs).toBeGreaterThan(0);
@@ -320,13 +353,45 @@ describe.skipIf(!built)("upload and download routes", () => {
 		expect((await upload(form, "http://evil.example")).status).toBe(403);
 	});
 
-	test("the EPUB download is 404 before the first build and a ZIP after it", async () => {
+	test("the EPUB download is 404 before the first build, 409 without a current stamp, and a ZIP after a build", async () => {
 		const url = `${base}/api/novels/${NOVEL}/epub`;
 		expect((await fetch(url)).status).toBe(404);
 		expect((await fetch(`${base}/api/novels/nope/epub`)).status).toBe(404);
+		// A file no build of this generation vouches for is refused.
 		const epub = read(novel, ({ paths }) => paths.epub);
 		mkdirSync(dirname(epub), { recursive: true });
 		writeFileSync(epub, "PK\u0003\u0004 not really a book");
+		const unstamped = await fetch(url);
+		expect(unstamped.status).toBe(409);
+		expect(await unstamped.text()).toContain("Build it again on the Export page.");
+		// A real build (one placeholder, for a chapter a provider declined) stamps it.
+		const workspace = openWorkspace(novel);
+		try {
+			const { store } = workspace;
+			store.saveTranslation(
+				{
+					rawIndex: 1,
+					purpose: "translate",
+					runId: store.startRun("translate"),
+					engine: "claude-api",
+					model: "claude-sonnet-5-5",
+					requested: workspace.config.translate,
+					attempts: 1,
+					usage: ZERO_USAGE,
+					costUsd: 0,
+					costIsEstimate: false,
+					createdAt: new Date().toISOString(),
+					generation: store.clearance(),
+					status: "refused",
+					refusedBy: ["claude-api"],
+					detail: "declined",
+				},
+				[],
+			);
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+		} finally {
+			workspace.close();
+		}
 		const response = await fetch(url);
 		expect(response.status).toBe(200);
 		expect(response.headers.get("content-type")).toBe("application/epub+zip");

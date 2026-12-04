@@ -9,7 +9,9 @@ import { NOTES_SCHEMA } from "../../src/knowledge/index.ts";
 import {
 	BOOKS,
 	fakeEngines,
+	HOLDOUT,
 	HUMAN,
+	makeFixtures,
 	prepareNovel,
 	RAW,
 	reply,
@@ -86,6 +88,33 @@ test("a training chapter the content check flags is sent only in its own check",
 		expect(carrying).toHaveLength(1);
 		expect(carrying[0]?.json).toBe(NOTES_SCHEMA);
 		expect(fake.calls.filter((c) => c.purpose === "translate")).toHaveLength(RAW - HUMAN);
+	} finally {
+		cleanup();
+	}
+});
+
+test("learn reports pairs left out and a rebuild from the run's final state", async () => {
+	const { engines } = fakeEngines("zh");
+	const { root, novel, cleanup } = await makeFixtures("zh");
+	try {
+		const setup = [
+			["init", novel, "--lang", "zh", "--title", "Test"],
+			["import", "-C", novel, "--raw", join(root, "raw"), "--human", join(root, "human")],
+			["align", "-C", novel],
+		];
+		for (const args of setup) expect((await tsuzuki(args, engines)).code).toBe(0);
+
+		// Every pair is checked during the run, so none is left out of a clean book.
+		const first = await tsuzuki(["learn", "-C", novel, "--holdout", String(HOLDOUT)], engines);
+		expect(first.code).toBe(0);
+		expect(first.stdout).not.toContain("left out of learning");
+		expect(first.stdout).not.toContain("was rebuilt");
+
+		// A new holdout makes the glossary stale; `finish` rebuilds it and says why.
+		const again = await tsuzuki(["learn", "-C", novel, "--holdout", String(HOLDOUT + 1)], engines);
+		expect(again.code).toBe(0);
+		expect(again.stdout).toContain("The glossary was rebuilt because the holdout changed.");
+		expect(again.stdout).not.toContain("left out of learning");
 	} finally {
 		cleanup();
 	}

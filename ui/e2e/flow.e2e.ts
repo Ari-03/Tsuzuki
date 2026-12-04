@@ -415,4 +415,35 @@ describe("the whole flow", () => {
 		}
 		expect(errors).toEqual([]);
 	});
+
+	test("a terminal command that starts after the page opened shows without a reload", async () => {
+		const dir = join(app.library, ID);
+		const { page } = app;
+		await pipeline(page);
+		const banner = page.getByText(
+			/^A terminal command \(translate, started \d\d:\d\d\) is using this novel\./,
+		);
+		expect(await banner.count()).toBe(0);
+		const navigations = { count: 0 };
+		const count = () => navigations.count++;
+		page.on("framenavigated", count);
+		try {
+			// The test runner's parent: alive, and not this server.
+			const lock = { pid: process.ppid, command: "translate", startedAt: new Date().toISOString() };
+			writeFileSync(join(dir, "tsuzuki.lock"), `${JSON.stringify(lock)}\n`);
+			await banner.waitFor({ timeout: 10_000 });
+			await step(page, "Translate")
+				.getByText("Another program is using this novel. Wait until it is done.")
+				.waitFor();
+
+			rmSync(join(dir, "tsuzuki.lock"));
+			await banner.waitFor({ state: "detached", timeout: 10_000 });
+			// The page asked for the lock itself; it was never reloaded.
+			expect(navigations.count).toBe(0);
+		} finally {
+			page.off("framenavigated", count);
+			rmSync(join(dir, "tsuzuki.lock"), { force: true });
+		}
+		expect(app.errors).toEqual([]);
+	});
 });

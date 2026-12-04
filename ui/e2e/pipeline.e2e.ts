@@ -100,6 +100,80 @@ describe("pipeline page", () => {
 		expect(app.errors).toEqual([]);
 	});
 
+	test("Start waits for a plan of the current fields, and stays off when planning fails", async () => {
+		const page = await open(await app.makeNovel("prepassed", "plan-gate"));
+		// Plans are the only GET server calls that carry a run command.
+		const isPlan = (url: string) =>
+			url.includes("/_serverFn/") && decodeURIComponent(url).includes('"command"');
+		const held: (() => Promise<void>)[] = [];
+		// Every request the matcher caught, by method: plans are GET; a start is a POST with its data in the body.
+		const methods: string[] = [];
+		await page.route(
+			(url) => isPlan(url.href),
+			(route) => {
+				methods.push(route.request().method());
+				held.push(() => route.continue());
+			},
+		);
+		try {
+			await page.getByRole("button", { name: "Translate…" }).click();
+			const dialog = page.getByRole("dialog", { name: "Translate" });
+			const start = dialog.getByRole("button", { name: "Start translating" });
+			await dialog.getByText("Working out what this run will send…").waitFor();
+			while (held.length === 0) await page.waitForTimeout(50);
+			expect(await start.isDisabled()).toBe(true);
+
+			// The plan arrives: Start opens.
+			await page.unroute((url) => isPlan(url.href));
+			for (const release of held.splice(0)) await release();
+			await dialog.getByText(/chapters, estimated/).waitFor();
+			expect(await start.isDisabled()).toBe(false);
+
+			// Planning fails for new fields: Start closes again and says why.
+			await page.route(
+				(url) => isPlan(url.href),
+				(route) => route.abort(),
+			);
+			await dialog.getByLabel("at most").fill("2");
+			await dialog.getByRole("alert").waitFor();
+			expect(await start.isDisabled()).toBe(true);
+			await dialog.getByRole("button", { name: "Cancel" }).click();
+			await dialog.waitFor({ state: "hidden" });
+		} finally {
+			await page.unrouteAll();
+		}
+		expect(methods.length).toBeGreaterThan(0);
+		expect(methods.every((method) => method === "GET")).toBe(true);
+		expect(app.runs.activity("plan-gate")).toBeNull();
+		// The aborted plans log a failed load; those are the only errors this test may leave,
+		// and they are cleared so the tests after it start clean.
+		const failedLoad = "Failed to load resource: net::ERR_FAILED";
+		expect(app.errors.splice(0).filter((error) => error !== failedLoad)).toEqual([]);
+	});
+
+	test("learn keeps back fewer chapters than there are pairs, so a small novel gets past Learn", async () => {
+		const page = await open(await app.makeNovel("aligned", "few-pairs"));
+		await page.getByRole("button", { name: "Learn…" }).first().click();
+		const dialog = page.getByRole("dialog");
+		const field = dialog.getByLabel("Chapters kept back to test quality");
+		await field.waitFor();
+		const start = dialog.getByRole("button", { name: "Start learning" });
+		// Every pair kept back leaves nothing to learn from: refused before anything starts.
+		const pairs = Number(
+			/at least one of the (\d+) pairs/.exec((await dialog.textContent()) ?? "")?.[1] ?? 0,
+		);
+		expect(pairs).toBeGreaterThan(1);
+		await field.fill(String(pairs));
+		await dialog.getByText(/^Enter a whole number from 0 to /).waitFor();
+		expect(await start.isDisabled()).toBe(true);
+		await field.fill("1");
+		expect(await start.isDisabled()).toBe(false);
+		await start.click();
+		await dialog.waitFor({ state: "hidden" });
+		await stepIs(page, "Learn", "Done");
+		expect(app.errors).toEqual([]);
+	});
+
 	test("learn, then prepass, then translate start from the page and each completes", async () => {
 		const page = await open(await app.makeNovel("aligned", "flow"));
 		await runFromPage(page, "Learn…", "Start learning", "Learn");

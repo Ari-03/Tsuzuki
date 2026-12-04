@@ -48,6 +48,12 @@ export type TranslateStepOptions = {
 	/** Also retranslate chapters whose current row is flagged. */
 	retryFlagged: boolean;
 	/**
+	 * Only chapters whose current row is flagged are pending: untranslated
+	 * chapters in the range stay out. Implies `retryFlagged`. The web UI's Redo
+	 * uses it; the CLI's `--retry-flagged` does not.
+	 */
+	onlyFlagged?: boolean;
+	/**
 	 * Also send chapters whose current row is refused, but only to the primary or fallback
 	 * engines not in its `refusedBy`, and only when one of them is usable. Translate only.
 	 */
@@ -63,7 +69,8 @@ const TOKENS_PER_SUMMARY = 200;
 const BODY_FIXED_TOKENS = 200;
 const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 
-function estimateTokens(text: string): number {
+/** A rough token count for `text`: CJK characters and English words priced apart. */
+export function estimateTokens(text: string): number {
 	const cjk = text.match(CJK_CHAR)?.length ?? 0;
 	return Math.ceil(
 		cjk * TOKENS_PER_SOURCE_CHAR + ([...text].length - cjk) / ENGLISH_CHARS_PER_TOKEN,
@@ -114,7 +121,8 @@ function readyEngine(engines: EngineProvider, id: EngineId): Engine {
  * aligned (reimport clears the alignment), or unless the learned bundle is
  * current at it (`staleLearned`). The prefix is built once. Pending chapters
  * are in range and without a current row for the purpose (with
- * `retryFlagged`, flagged rows count as pending too). For eval, a current row
+ * `retryFlagged`, flagged rows count as pending too; with `onlyFlagged`, only
+ * flagged rows do). For eval, a current row
  * requested with a different choice (engine, model, effort or thinking), or a
  * `done` or `flagged` row built at another generation, also counts as
  * pending, so a second eval with another configuration translates the holdout
@@ -169,15 +177,18 @@ export function translateStep(
 			(c): c is ModelChoice => c !== null && !refusedBy.includes(c.engine),
 		);
 	};
+	const retryFlagged = options.retryFlagged || options.onlyFlagged === true;
 	const isPending = (current: Translation | null) =>
-		current === null ||
-		(options.retryFlagged && current.status === "flagged") ||
-		(refusedBefore(current) !== null &&
-			routeOf(current).some((c) => engines(c.engine).kind === "ready")) ||
-		(purpose === "eval" &&
-			(!sameChoice(current.requested, choice) ||
-				((current.status === "done" || current.status === "flagged") &&
-					current.generation !== generation)));
+		options.onlyFlagged === true
+			? current?.status === "flagged"
+			: current === null ||
+				(retryFlagged && current.status === "flagged") ||
+				(refusedBefore(current) !== null &&
+					routeOf(current).some((c) => engines(c.engine).kind === "ready")) ||
+				(purpose === "eval" &&
+					(!sameChoice(current.requested, choice) ||
+						((current.status === "done" || current.status === "flagged") &&
+							current.generation !== generation)));
 	const pending = inRange.filter((i) => isPending(store.currentTranslation(i, purpose)));
 	const notesOf = new Map(store.listNotes().map((n) => [n.rawIndex, n]));
 	const needsPrepass = pending.filter((i) => {
@@ -254,7 +265,7 @@ export function translateStep(
 			config,
 			chapter,
 			...contextOf(workspace, chapter.index, generation),
-			retryFindings: retryFindingsOf(current, options.retryFlagged, generation),
+			retryFindings: retryFindingsOf(current, retryFlagged, generation),
 		});
 		const expectedChars = [...stripRuby(chapter.text).trim()].length * lengthRatio;
 

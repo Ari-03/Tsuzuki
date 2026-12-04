@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import type { Job, JobResult, RunController, RunSnapshot, Step } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
 import type { EngineProvider } from "../engines/engine.ts";
@@ -14,7 +15,8 @@ type Script = {
 	/** Runs before the call; may throw to fail the attempt. */
 	before?: (job: TestJob) => void;
 	mark?: (job: TestJob) => JobResult["mark"];
-	finish?: () => Promise<void>;
+	/** `call` makes one paid call through the provider driveStep handed the step. */
+	finish?: (signal: AbortSignal, call: (signal: AbortSignal) => Promise<unknown>) => Promise<void>;
 };
 
 /** A step whose jobs each make one translate call through the provider driveStep hands it. */
@@ -22,6 +24,27 @@ function scriptedStep(workspace: Workspace, script: Script) {
 	return (_runId: number, engines: EngineProvider): Step<TestJob> => {
 		const generation = workspace.store.clearance();
 		const choice = workspace.config.translate;
+		const call = (body: string, signal: AbortSignal) => {
+			const availability = engines(choice.engine);
+			if (availability.kind === "unavailable") throw new Error(availability.reason);
+			return availability.engine.complete(
+				{
+					purpose: "translate",
+					model: choice.model,
+					effort: choice.effort,
+					thinking: choice.thinking,
+					prefix: "",
+					body,
+					json: null,
+					maxOutputTokens: 100,
+					cacheTtl: "short",
+					generation,
+					subjects: [],
+				},
+				signal,
+			);
+		};
+		const { finish } = script;
 		return {
 			jobs: Array.from({ length: script.jobs }, (_, i) => ({
 				id: `raw:${i + 1}`,
@@ -32,27 +55,12 @@ function scriptedStep(workspace: Workspace, script: Script) {
 			primeFirst: false,
 			async worker(job, signal) {
 				script.before?.(job);
-				const availability = engines(choice.engine);
-				if (availability.kind === "unavailable") throw new Error(availability.reason);
-				const result = await availability.engine.complete(
-					{
-						purpose: "translate",
-						model: choice.model,
-						effort: choice.effort,
-						thinking: choice.thinking,
-						prefix: "",
-						body: `chapter ${job.index}`,
-						json: null,
-						maxOutputTokens: 100,
-						cacheTtl: "short",
-						generation,
-						subjects: [],
-					},
-					signal,
-				);
+				const result = await call(`chapter ${job.index}`, signal);
 				return { costUsd: result.costUsd, mark: script.mark?.(job) ?? "done" };
 			},
-			...(script.finish && { finish: script.finish }),
+			...(finish && {
+				finish: (signal: AbortSignal) => finish(signal, (s) => call("finish", s)),
+			}),
 		};
 	};
 }
@@ -272,5 +280,129 @@ describe("driveStep", () => {
 		expect(error.cause).toBeInstanceOf(Error);
 		expect(error.failures).toEqual([{ label: "ch 2", message: "bad chapter" }]);
 		expect(workspace.store.listRuns().at(-1)?.outcome).toBe("error");
+	});
+
+	test("finish runs inside the run: it is still running, and stop aborts it and ends the run stopped", async () => {
+		const { workspace, engines } = setup();
+		const controllers: RunController[] = [];
+		const { options } = recorder(workspace, engines, {
+			attach: (controller) => {
+				controllers.push(controller);
+				return () => {};
+			},
+		});
+		const entered = Promise.withResolvers<void>();
+		const aborted: boolean[] = [];
+		const step = scriptedStep(workspace, {
+			jobs: 2,
+			finish: async (signal) => {
+				entered.resolve();
+				// Held open like a slow judge call, until stopped (or a while passed).
+				await new Promise<void>((resolve) => {
+					signal.addEventListener("abort", () => resolve(), { once: true });
+					setTimeout(resolve, 300);
+				});
+				aborted.push(signal.aborted);
+				if (signal.aborted) throw new Error("aborted");
+			},
+		});
+		const running = driveStep(step, options);
+		await entered.promise;
+		const [controller] = controllers;
+		expect(controller?.snapshot().state.kind).toBe("running");
+		controller?.stop();
+		const outcome = await running;
+		expect(aborted).toEqual([true]);
+		expect(outcome.kind).toBe("stopped");
+		expect(workspace.store.listRuns().at(-1)?.outcome).toBe("stopped");
+	});
+
+	test("a pause during finish lets it complete and the run finishes", async () => {
+		const { workspace, engines } = setup();
+		const states: string[] = [];
+		const { options } = recorder(workspace, engines, {
+			attach: (controller) => controller.subscribe((s) => states.push(s.state.kind)),
+		});
+		const controllers: RunController[] = [];
+		const step = scriptedStep(workspace, {
+			jobs: 2,
+			finish: async (signal, call) => {
+				controllers.at(0)?.pause();
+				await call(signal);
+			},
+		});
+		const outcome = await driveStep(step, {
+			...options,
+			attach: (controller, run) => {
+				controllers.push(controller);
+				return options.attach?.(controller, run) ?? (() => {});
+			},
+		});
+		expect(outcome.kind).toBe("finished");
+		expect(states).toContain("draining");
+	});
+
+	test("a budget finish cannot cover pauses the run; a new budget and resume run finish again", async () => {
+		const { workspace, engines, fake } = setup();
+		const reasons: string[] = [];
+		let budgetSet = false;
+		const { options } = recorder(workspace, engines, {
+			endOnPause: (reason) => {
+				reasons.push(reason.kind);
+				return false;
+			},
+			attach: (controller) =>
+				controller.subscribe((s) => {
+					// Once every job is through: a cap of $0, which no finishing call fits under.
+					if (!budgetSet && s.done === 2) {
+						budgetSet = true;
+						controller.setBudget(0);
+					}
+					if (s.state.kind === "paused" && s.state.reason.kind === "budget") {
+						queueMicrotask(() => {
+							controller.setBudget(null);
+							controller.resume();
+						});
+					}
+				}),
+		});
+		let finishes = 0;
+		const step = scriptedStep(workspace, {
+			jobs: 2,
+			finish: async (signal, call) => {
+				finishes += 1;
+				await call(signal);
+			},
+		});
+		const outcome = await driveStep(step, options);
+		expect(reasons).toEqual(["budget"]);
+		expect(finishes).toBe(2);
+		// The guard refused the first finishing call before it reached the engine.
+		expect(fake.calls).toHaveLength(3);
+		expect(outcome.kind).toBe("finished");
+		expect(workspace.store.listRuns().at(-1)?.outcome).toBe("finished");
+	});
+
+	test("a budget set on the attached controller is in tsuzuki.json at once; a negative one is refused", async () => {
+		const { workspace, engines } = setup();
+		const onDisk = () => {
+			const config: { budgetUsd: number | null } = JSON.parse(
+				readFileSync(workspace.paths.config, "utf8"),
+			);
+			return config.budgetUsd;
+		};
+		const seen: (number | null)[] = [];
+		const { options } = recorder(workspace, engines, {
+			attach: (controller) => {
+				controller.setBudget(5);
+				seen.push(onDisk(), controller.snapshot().budgetUsd);
+				expect(() => controller.setBudget(-1)).toThrow("zero or more");
+				seen.push(onDisk(), controller.snapshot().budgetUsd);
+				return () => {};
+			},
+		});
+		const outcome = await driveStep(scriptedStep(workspace, { jobs: 1 }), options);
+		expect(seen).toEqual([5, 5, 5, 5]);
+		expect(outcome.snapshot.budgetUsd).toBe(5);
 	});
 });

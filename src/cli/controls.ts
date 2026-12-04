@@ -38,7 +38,10 @@ const ENTER = new Set(["\r", "\n"]);
  * confirms while jobs are in flight), b then a dollar amount and Enter sets
  * the budget (Esc cancels), + and - change concurrency, Ctrl-C once pauses
  * and twice stops. Without a TTY, SIGINT once pauses and twice stops.
- * Returns the detach function, which always restores the terminal mode.
+ * A budget the controller refuses (an amount below zero, or tsuzuki.json
+ * could not be written) is shown as a message until the next key, and the
+ * budget stays as it was. Returns the detach function, which always restores
+ * the terminal mode.
  */
 export function attachControls(
 	controller: RunController,
@@ -65,8 +68,26 @@ export function attachControls(
 	let mode: { kind: "keys" } | { kind: "confirm-stop" } | { kind: "budget"; typed: string } = {
 		kind: "keys",
 	};
+	// True while a refused budget's sentence is shown; the next key clears it.
+	let notice = false;
+
+	// Sets the budget, or shows why it could not be set. Thrown inside a key handler, the
+	// error would be uncaught and could end the command.
+	const setBudget = (amount: number) => {
+		try {
+			controller.setBudget(amount);
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			notice = true;
+			message(`The budget was not changed: ${reason}`);
+		}
+	};
 
 	const key = (ch: string) => {
+		if (notice) {
+			notice = false;
+			message(null);
+		}
 		if (ch === CTRL_C) {
 			mode = { kind: "keys" };
 			message(null);
@@ -78,7 +99,7 @@ export function attachControls(
 				mode = { kind: "keys" };
 				message(null);
 				const amount = Number(typed);
-				if (typed !== "" && Number.isFinite(amount)) controller.setBudget(amount);
+				if (typed !== "" && Number.isFinite(amount)) setBudget(amount);
 			} else if (ch === ESC) {
 				mode = { kind: "keys" };
 				message(null);

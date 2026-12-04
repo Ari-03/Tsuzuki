@@ -87,11 +87,8 @@ function Chapters() {
 	);
 	const flagged = rows.filter((row) => row.state === "flagged");
 	const first = flagged[0]?.index ?? 0;
+	// The run covers first to last but sends only the flagged chapters in it.
 	const last = flagged[flagged.length - 1]?.index ?? 0;
-	// A run covers one range, so untranslated chapters between the flagged ones go too.
-	const between = rows.filter(
-		(row) => row.state === "pending" && !row.needsNotes && row.index > first && row.index < last,
-	).length;
 
 	const onSearch = (value: string) => {
 		setText(value);
@@ -166,7 +163,7 @@ function Chapters() {
 			{redo && (
 				<StartDialog
 					novel={novel}
-					words={redoFlaggedWords(flagged.length, between)}
+					words={redoFlaggedWords(flagged.length)}
 					request={retryRequest({ from: first, to: last }, "flagged")}
 					onClose={() => setRedo(false)}
 				/>
@@ -223,7 +220,11 @@ function ChapterTable({ novel, rows }: { novel: string; rows: ChapterRow[] }) {
 							</span>
 						</td>
 						<td data-numeric className="whitespace-nowrap">
-							{row.costUsd === null ? <span className="text-muted">–</span> : usd(row.costUsd)}
+							{row.costUsd === null ? (
+								<span className="text-muted">–</span>
+							) : (
+								usd(row.costUsd, row.costIsEstimate)
+							)}
 						</td>
 						<td className="whitespace-nowrap text-ink-soft">
 							{row.model ?? <span className="text-muted">–</span>}

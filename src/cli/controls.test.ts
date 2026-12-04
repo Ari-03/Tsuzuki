@@ -41,8 +41,9 @@ function stub(inFlight: number) {
 	return { controller, calls };
 }
 
-function keys(inFlight = 0) {
-	const { controller, calls } = stub(inFlight);
+function keys(inFlight = 0, setBudget?: RunController["setBudget"]) {
+	const { controller: base, calls } = stub(inFlight);
+	const controller = setBudget ? { ...base, setBudget } : base;
 	const input = new PassThrough();
 	const raw: boolean[] = [];
 	const messages: (string | null)[] = [];
@@ -80,6 +81,22 @@ describe("attachControls with a TTY", () => {
 		detach();
 		expect(calls).toEqual([["setBudget", 60]]);
 		expect(messages.at(-1)).toBeNull();
+	});
+
+	test("a budget that cannot be saved is shown, not thrown, and the next key clears it", async () => {
+		const { calls, press, detach, messages } = keys(0, () => {
+			throw new Error("Could not write tsuzuki.json: no space left on device.");
+		});
+		await press("b");
+		await press("60");
+		await press("\r");
+		expect(messages.at(-1)).toBe(
+			"The budget was not changed: Could not write tsuzuki.json: no space left on device.",
+		);
+		await press("p");
+		detach();
+		expect(messages.at(-1)).toBeNull();
+		expect(calls).toEqual([["pause"]]);
 	});
 
 	test("s with jobs in flight needs a second s", async () => {

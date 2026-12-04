@@ -2,15 +2,19 @@
 // optional judge scores for the holdout, plus side-by-side files to read.
 
 import { createHash } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { writeFileAtomic } from "../core/fs.ts";
-import type { Workspace } from "../core/store.ts";
-import type {
-	ChapterRange,
-	ModelChoice,
-	QcFinding,
-	Translation,
-	TranslationStatus,
+import { costUsd } from "../core/pricing.ts";
+import type { Store, Workspace } from "../core/store.ts";
+import {
+	type ChapterRange,
+	isClean,
+	type ModelChoice,
+	type QcFinding,
+	type Translation,
+	type TranslationStatus,
+	ZERO_USAGE,
 } from "../core/types.ts";
 import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import { EngineError, type EngineProvider, type JsonSchema } from "../engines/engine.ts";
@@ -18,8 +22,14 @@ import { chapterFileName } from "../ingest/index.ts";
 import { isSendable } from "../knowledge/index.ts";
 import { chrF, matchGlossary, stripRuby } from "../text/index.ts";
 import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
+import {
+	clearEvalStamp,
+	type SavedEvalChapter,
+	savedEvalChapter,
+	writeEvalStamp,
+} from "./eval-stamp.ts";
 import { describeFinding } from "./prompt.ts";
-import { sameChoice } from "./step.ts";
+import { estimateTokens, sameChoice } from "./step.ts";
 
 /** One mistranslation the judge pointed out. */
 export type Mistranslation = { source: string; machine: string; problem: string };
@@ -137,17 +147,108 @@ function isJudgeScores(value: unknown): value is JudgeScores {
 	);
 }
 
+/** The judge's request body for one group: source, fan translation and machine translation. */
+const judgeBody = (source: string, human: string, machine: string) =>
+	`## Source\n\n${source}\n\n## Human translation\n\n${human.trim()}\n\n## Machine translation\n\n${machine}\n`;
+
+// A parsed verdict is kept in meta under this key, so an eval resumed after a budget pause
+// skips it. The key names the whole judge choice: another effort or thinking mode judges anew.
+function judgeKey(choice: ModelChoice, body: string): string {
+	const { engine, model, effort, thinking } = choice;
+	return `eval-judge:${createHash("sha256").update(`${engine}\n${model}\n${effort}\n${thinking}\n${JUDGE_PREFIX}\n${body}`).digest("hex")}`;
+}
+
+// The verdict saved under `key`, or null when there is none to reuse.
+function savedVerdict(store: Store, key: string): JudgeScores | null {
+	const saved = store.getMeta(key);
+	const scores: unknown = saved === null ? null : JSON.parse(saved);
+	return isJudgeScores(scores) ? scores : null;
+}
+
+// A rough guess at a judge reply's length in tokens, for the plan's estimate.
+const JUDGE_OUTPUT_ESTIMATE = 1_500;
+
 const chars = (text: string) => [...text.trim()].length;
 const withoutTitle = (markdown: string) => markdown.replace(/^\s*#[^\n]*(?:\n|$)/, "");
 const usd = (value: number) => `$${value.toFixed(value < 1 ? 4 : 2)}`;
 const pct = (value: number | null) => (value === null ? "–" : `${Math.round(value * 100)}%`);
 const num = (value: number | null, digits = 2) => (value === null ? "–" : value.toFixed(digits));
 
+/** What the judge of an eval would be asked: how many paid calls, and their estimated cost. */
+export type JudgePlan = { calls: number; estimateUsd: number; choice: ModelChoice };
+
+/**
+ * The judge calls `writeEvalReport` would make once the eval has translated
+ * `translating`, without a call or a write: one per held-out group it would
+ * send (sendable, every raw chapter with text built at `generation` for
+ * `choice`) whose verdict is not saved yet. A group with a chapter in
+ * `translating` always needs a call, since its text will be new; its machine
+ * translation is guessed at the length of the fan translation.
+ */
+export function planJudge(
+	workspace: Workspace,
+	options: {
+		choice: ModelChoice;
+		judge: ModelChoice;
+		generation: number;
+		translating: ReadonlySet<number>;
+	},
+): JudgePlan {
+	const { store } = workspace;
+	const holdout = new Set(holdoutRawIndexes(store));
+	const estimate = (body: string) =>
+		costUsd(options.judge.model, {
+			...ZERO_USAGE,
+			inputUncached: estimateTokens(`${JUDGE_PREFIX}\n${body}`),
+			output: JUDGE_OUTPUT_ESTIMATE,
+		});
+	const plan: JudgePlan = { calls: 0, estimateUsd: 0, choice: options.judge };
+	for (const { raw, human: humanRange } of store.getAlignment()) {
+		if (!raw || !humanRange || !holdout.has(raw.from) || !isSendable(store, raw)) continue;
+		const human = rangeOf(humanRange.from, humanRange.to)
+			.map((i) => store.getChapter("human", i)?.text ?? "")
+			.join("\n\n");
+		const sources: string[] = [];
+		const machine: string[] = [];
+		let fresh = false;
+		for (const rawIndex of rangeOf(raw.from, raw.to)) {
+			const chapter = store.getChapter("raw", rawIndex);
+			if (!chapter) break;
+			sources.push(chapter.text.trim());
+			if (options.translating.has(rawIndex)) {
+				fresh = true;
+				continue;
+			}
+			const found = store.currentTranslation(rawIndex, "eval");
+			if (!found || !sameChoice(found.requested, options.choice)) break;
+			if (found.status !== "done" && found.status !== "flagged") break;
+			if (found.generation !== options.generation) break;
+			machine.push(withoutTitle(found.text).trim());
+		}
+		// Not every chapter of the group will have current text, so the report does not judge it.
+		if (sources.length !== raw.to - raw.from + 1) continue;
+		if (!fresh && machine.length !== sources.length) continue;
+		const sourceText = sources.join("\n\n");
+		if (fresh) {
+			plan.calls++;
+			plan.estimateUsd += estimate(judgeBody(sourceText, human, human.trim()));
+			continue;
+		}
+		const body = judgeBody(sourceText, human, machine.join("\n\n"));
+		if (savedVerdict(store, judgeKey(options.judge, body)) !== null) continue;
+		plan.calls++;
+		plan.estimateUsd += estimate(body);
+	}
+	return plan;
+}
+
 /**
  * Scores the current eval translations of the holdout that were requested
- * with `options.choice`, and writes `eval/report-<runId>.md` and one
- * `eval/<runId>/NNNN.md` per aligned group (named by its first raw chapter).
- * With `judge`, asks the judge model once about every group whose raw
+ * with `options.choice`, and writes `eval/report-<runId>.md`, one
+ * `eval/<runId>/NNNN.md` per aligned group whose raw chapters are all clean
+ * (named by its first raw chapter; the folder is replaced as a whole), then
+ * the stamp `eval/report-<runId>.json` (eval-stamp.ts). With `judge`, asks
+ * the judge model once about every group whose raw
  * chapters all have text and are sendable, and whose eval rows were all built
  * at `options.generation` (their output may echo their prompts); it
  * records those calls in the ledger as `eval-judge`. A group that fails either
@@ -177,6 +278,8 @@ export async function writeEvalReport(
 	const unsentGroups: ChapterRange[] = [];
 	const sideBySide: { rawIndex: number; content: string }[] = [];
 	const translations: Translation[] = [];
+	// Each row's translation as the stamp records it, for the reader's link to this run.
+	const savedChapters: SavedEvalChapter[] = [];
 	for (const { raw, human: humanRange } of alignment) {
 		if (!raw || !humanRange || !holdout.has(raw.from)) continue;
 		const human = rangeOf(humanRange.from, humanRange.to)
@@ -201,6 +304,7 @@ export async function writeEvalReport(
 			if (!translation) continue;
 			if (translation.generation !== generation) current = false;
 			translations.push(translation);
+			savedChapters.push(savedEvalChapter(translation, isClean(store.getNotes(rawIndex))));
 			const findings =
 				translation.status === "done" || translation.status === "flagged"
 					? translation.findings
@@ -253,14 +357,10 @@ export async function writeEvalReport(
 		if (unsent) {
 			verdict = { kind: "failed", error: NOT_SENT };
 		} else if (judge && judgeEngine?.kind === "ready" && complete) {
-			const body = `## Source\n\n${sourceText}\n\n## Human translation\n\n${human.trim()}\n\n## Machine translation\n\n${joined}\n`;
-			// A parsed verdict is kept in meta, so an eval resumed after a budget pause skips it.
-			// The key names the whole judge choice: another effort or thinking mode judges anew.
-			const { engine, model, effort, thinking } = judge.choice;
-			const key = `eval-judge:${createHash("sha256").update(`${engine}\n${model}\n${effort}\n${thinking}\n${JUDGE_PREFIX}\n${body}`).digest("hex")}`;
-			const saved = store.getMeta(key);
-			const savedScores: unknown = saved === null ? null : JSON.parse(saved);
-			if (isJudgeScores(savedScores)) {
+			const body = judgeBody(sourceText, human, joined);
+			const key = judgeKey(judge.choice, body);
+			const savedScores = savedVerdict(store, key);
+			if (savedScores !== null) {
 				verdict = { kind: "scored", ...savedScores };
 			} else {
 				const result = await judgeEngine.engine.complete(
@@ -296,6 +396,9 @@ export async function writeEvalReport(
 		};
 		rows.push(...groupRows.map((row) => ({ ...row, ...scores })));
 
+		// The side-by-side file quotes the whole group's fan translation and machine text, so a
+		// group with a chapter that is not clean (blocked, or unchecked) gets none.
+		if (!isSendable(store, raw)) continue;
 		const first = store.getChapter("raw", raw.from);
 		const label = raw.to > raw.from ? `raw ${raw.from}–${raw.to}` : `raw ${raw.from}`;
 		const models = [...new Set(groupRows.map((r) => `${r.engine} · ${r.model} · ${r.status}`))];
@@ -340,13 +443,16 @@ export async function writeEvalReport(
 		remainingChars,
 		projectedUsd,
 	});
+	// Unstamped while it is written, stamped last: a report cut off halfway reads as stale.
+	await clearEvalStamp(paths.evalDir, runId);
+	// A report rewritten in place (a resumed eval) drops the side files of groups blocked since.
+	const sideDir = join(paths.evalDir, String(runId));
+	await rm(sideDir, { recursive: true, force: true });
 	for (const { rawIndex, content } of sideBySide) {
-		await writeFileAtomic(
-			join(paths.evalDir, String(runId), chapterFileName(rawIndex, rawCount)),
-			`${content}\n`,
-		);
+		await writeFileAtomic(join(sideDir, chapterFileName(rawIndex, rawCount)), `${content}\n`);
 	}
 	await writeFileAtomic(reportPath, report);
+	await writeEvalStamp(paths.evalDir, runId, { generation, chapters: savedChapters });
 	return { reportPath, rows };
 }
 

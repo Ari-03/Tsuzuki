@@ -62,6 +62,23 @@ describe.skipIf(!built)("serve", () => {
 		expect(html).toContain(Bun.version);
 	});
 
+	test("forbids framing on pages, static files and refusals", async () => {
+		const asset = (await fetch(`http://127.0.0.1:${port}/`).then((r) => r.text())).match(
+			/\/assets\/[^"]+\.js/,
+		)?.[0];
+		expect(asset).toBeDefined();
+		const responses = [
+			await fetch(`http://127.0.0.1:${port}/`),
+			await fetch(`http://127.0.0.1:${port}${asset}`),
+			await fetch(`http://127.0.0.1:${port}/`, { headers: { origin: "http://evil.example" } }),
+		];
+		expect(responses.map((r) => r.status)).toEqual([200, 200, 403]);
+		for (const response of responses) {
+			expect(response.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
+			expect(response.headers.get("x-frame-options")).toBe("DENY");
+		}
+	});
+
 	test("refuses a foreign Host with 403", async () => {
 		expect((await rawGet("/", "evil.example")).status).toBe(403);
 		expect((await rawGet("/", `evil.example:${port}`)).status).toBe(403);

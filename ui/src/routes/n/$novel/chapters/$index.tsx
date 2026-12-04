@@ -1,7 +1,8 @@
 // `/n/$novel/chapters/$index`: the reader. Raw text, machine translation and
 // fan translation side by side, with what the checks found, who declined the
 // chapter, or, for a blocked chapter, only the explanation and no text at all.
-// `?purpose=eval` shows the eval translation of a held-out chapter.
+// `?purpose=eval` shows the eval translation of a held-out chapter; `&run=<id>`
+// shows what that eval run saved instead of the latest one.
 
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
@@ -38,9 +39,15 @@ import {
 
 /** The reader of one raw chapter. */
 export const Route = createFileRoute("/n/$novel/chapters/$index")({
-	validateSearch: (search: Record<string, unknown>): { purpose?: "eval" } =>
-		search.purpose === "eval" ? { purpose: "eval" } : {},
-	loaderDeps: ({ search }) => ({ purpose: search.purpose ?? ("translate" as const) }),
+	validateSearch: (search: Record<string, unknown>): { purpose?: "eval"; run?: number } => {
+		if (search.purpose !== "eval") return {};
+		const run = Number(search.run);
+		return Number.isSafeInteger(run) && run > 0 ? { purpose: "eval", run } : { purpose: "eval" };
+	},
+	loaderDeps: ({ search }) => ({
+		purpose: search.purpose ?? ("translate" as const),
+		run: search.run,
+	}),
 	// A path that is not a whole number asks for chapter 0, which the server answers with its sentence.
 	loader: ({ params, deps }) => {
 		const index = Number(params.index);
@@ -49,6 +56,7 @@ export const Route = createFileRoute("/n/$novel/chapters/$index")({
 				novel: params.novel,
 				index: Number.isInteger(index) ? index : 0,
 				purpose: deps.purpose,
+				...(deps.run !== undefined && { run: deps.run }),
 			},
 		});
 	},

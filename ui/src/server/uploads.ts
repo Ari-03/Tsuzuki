@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { extname, join } from "node:path";
 import type { ImportResult, Side } from "../../../src/core/types.ts";
+import { staysInside } from "./library.ts";
 
 /** The most files one side may have in one upload. */
 export const MAX_UPLOAD_FILES = 20_000;
@@ -94,6 +95,7 @@ export function sortUpload(side: Side, files: File[]): SortedUpload {
  * <dir>/imports/<side>, so a failed write leaves the earlier upload whole.
  * Returns the path to hand to `importSides` (the folder, or its `book.epub`)
  * and the files that were left out. The caller holds the novel's lock.
+ * Refuses when imports/ or imports/<side> is a link that leads out of `dir`.
  */
 export async function saveUpload(
 	dir: string,
@@ -104,6 +106,11 @@ export async function saveUpload(
 	const final = importsDir(dir, side);
 	const temp = `${final}.tmp`;
 	const old = `${final}.old`;
+	if (!staysInside(dir, final)) {
+		throw new Error(
+			`The imports folder for ${sideName(side)} leads outside the novel folder. Replace the link with a real folder.`,
+		);
+	}
 	await rm(temp, { recursive: true, force: true });
 	await mkdir(temp, { recursive: true });
 	for (const { name, file } of sorted.files) await Bun.write(join(temp, name), file);

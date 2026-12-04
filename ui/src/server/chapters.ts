@@ -19,6 +19,7 @@ import {
 	type Translation,
 	type TranslationStatus,
 } from "../../../src/core/types.ts";
+import { evalStamp } from "./library.ts";
 
 /** Where a raw chapter stands: covered by the fan translation, a translate outcome, or not yet sent. */
 export type ChapterState = TranslationStatus | "fan" | "pending";
@@ -42,6 +43,8 @@ export type ChapterRow = {
 	holdout: boolean;
 	/** From the current translate row; null without one. */
 	costUsd: number | null;
+	/** True when part of `costUsd` was priced by estimate, so it shows with "~". */
+	costIsEstimate: boolean;
 	model: string | null;
 	/** Findings that flagged the chapter (warnings are not counted). */
 	problems: number;
@@ -66,6 +69,8 @@ type ViewBase = {
 	previous: number | null;
 	next: number | null;
 	purpose: ReaderPurpose;
+	/** The eval run whose saved translation the machine column shows; null for the current row. */
+	runId: number | null;
 	lang: Workspace["config"]["book"]["sourceLang"];
 	holdout: boolean;
 };
@@ -73,8 +78,13 @@ type ViewBase = {
 /** Raw text, the fan translation of its aligned pair, and the machine row for the purpose. */
 type ReadableView = ViewBase & {
 	raw: { title: string; text: string };
-	/** The fan-translated chapters of the aligned pair; empty outside a pair. */
+	/** The fan-translated chapters of the aligned pair; empty outside a pair, and when `fanWithheld`. */
 	fan: { index: number; title: string; text: string }[];
+	/**
+	 * True when another raw chapter of the aligned pair is blocked: the pair's
+	 * fan translation renders that chapter too, so none of it is shown.
+	 */
+	fanWithheld: boolean;
 	/** Number of fan-translated chapters, so the reader can say where they stop. */
 	fanChapters: number;
 };
@@ -102,6 +112,16 @@ function blockedBy(notes: ChapterNotes | null): BlockedReason | null {
 	return notes.contentFlags.minorsInSexualContent
 		? "minors-in-sexual-content"
 		: "content-check-refused";
+}
+
+/** Why raw chapter `index` is blocked, by its notes or its translate row, or null when it is not. */
+function blockedAt(workspace: Workspace, index: number): BlockedReason | null {
+	const { store } = workspace;
+	const translated = store.currentTranslation(index, "translate");
+	return (
+		blockedBy(store.getNotes(index)) ??
+		(translated?.status === "blocked" ? translated.reason : null)
+	);
 }
 
 /** Raw chapters of the eval holdout; empty until learn has recorded one. */
@@ -154,6 +174,7 @@ export function chapterRows(workspace: Workspace): ChapterRow[] {
 			needsNotes: sendable && (notes === null || notes.generation !== generation),
 			holdout: holdout.has(chapter.index),
 			costUsd: row?.costUsd ?? null,
+			costIsEstimate: row?.costIsEstimate ?? false,
 			model: row?.model ?? null,
 			problems: current?.status === "flagged" ? flagFindings(current.findings).length : 0,
 		};
@@ -162,13 +183,17 @@ export function chapterRows(workspace: Workspace): ChapterRow[] {
 
 /**
  * The reader's data for raw chapter `index`, with the machine column taken
- * from the current row for `purpose`. Throws a plain sentence for an index
- * that is not a raw chapter.
+ * from the current row for `purpose`, or with `runId`, from that eval run's
+ * saved translation (eval-stamp.ts). The block check comes first either way;
+ * a run whose stamp is not current is refused, since what it saved may come
+ * from data that lost clearance since. Throws a plain sentence for an index
+ * that is not a raw chapter and for such a run.
  */
 export function chapterView(
 	workspace: Workspace,
 	index: number,
 	purpose: ReaderPurpose,
+	runId: number | null = null,
 ): ChapterView {
 	const { store, config } = workspace;
 	const rawCount = store.chapterCount("raw");
@@ -184,24 +209,24 @@ export function chapterView(
 		previous: index > 1 ? index - 1 : null,
 		next: index < rawCount ? index + 1 : null,
 		purpose,
+		runId: purpose === "eval" ? runId : null,
 		lang: config.book.sourceLang,
 		holdout: holdoutSet(workspace).has(index),
 	};
 
-	const notes = store.getNotes(index);
-	const translated = store.currentTranslation(index, "translate");
-	const row = purpose === "translate" ? translated : store.currentTranslation(index, purpose);
+	const row = store.currentTranslation(index, purpose);
 	// Notes or any stored row may block the chapter; then no text is read at all.
-	const reason =
-		blockedBy(notes) ??
-		(translated?.status === "blocked" ? translated.reason : null) ??
-		(row?.status === "blocked" ? row.reason : null);
+	const reason = blockedAt(workspace, index) ?? (row?.status === "blocked" ? row.reason : null);
 	if (reason !== null) return { ...base, state: "blocked", reason };
 
 	const raw = store.getChapter("raw", index);
 	if (raw === null) throw new Error(`Raw chapter ${index} is missing from the database.`);
 	const alignment = store.getAlignment();
-	const human = alignment.find((g) => g.raw && g.raw.from <= index && index <= g.raw.to)?.human;
+	const group = alignment.find((g) => g.raw && g.raw.from <= index && index <= g.raw.to);
+	const pair = group?.raw ?? null;
+	const fanWithheld =
+		pair !== null && rangeOf(pair.from, pair.to).some((i) => blockedAt(workspace, i) !== null);
+	const human = fanWithheld ? null : group?.human;
 	const fan = (human ? rangeOf(human.from, human.to) : []).flatMap((i) => {
 		const chapter = store.getChapter("human", i);
 		return chapter ? [{ index: i, title: chapter.title, text: chapter.text }] : [];
@@ -210,9 +235,11 @@ export function chapterView(
 		...base,
 		raw: { title: raw.title, text: raw.text },
 		fan,
+		fanWithheld,
 		fanChapters: store.chapterCount("human"),
 	};
 
+	if (base.runId !== null) return savedEvalView(workspace, readable, base.runId);
 	if (row === null) {
 		const state = index < translateStart(alignment) ? "fan" : "pending";
 		return { ...readable, state, machine: null };
@@ -252,4 +279,31 @@ export function chapterView(
 			// Handled above; kept so the switch covers every status.
 			return { ...base, state: "blocked", reason: row.reason };
 	}
+}
+
+// The reader's machine column from eval run `runId`'s stamp. The caller has made sure the chapter is not blocked.
+function savedEvalView(workspace: Workspace, readable: ReadableView, runId: number): ChapterView {
+	const { store } = workspace;
+	// A stamp that is a link out of the novel reads as missing, so it is refused like a stale one.
+	const saved = evalStamp(workspace, runId);
+	if (saved === null || saved.generation !== store.clearance()) {
+		throw new Error(
+			`The eval of run ${runId} was made before the clearance changed, so its translations are not shown. Run the eval again to read them.`,
+		);
+	}
+	const chapter = saved.chapters.find((c) => c.rawIndex === readable.index);
+	if (
+		!chapter ||
+		chapter.text === null ||
+		(chapter.status !== "done" && chapter.status !== "flagged")
+	) {
+		const state = readable.index < translateStart(store.getAlignment()) ? "fan" : "pending";
+		return { ...readable, state, machine: null };
+	}
+	const { text, engine, model, costUsd, costIsEstimate, problems, warnings } = chapter;
+	return {
+		...readable,
+		state: chapter.status,
+		machine: { text, engine, model, costUsd, costIsEstimate, problems, warnings },
+	};
 }

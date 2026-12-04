@@ -5,6 +5,7 @@
 import type {
 	Job,
 	JobResult,
+	PauseReason,
 	RunController,
 	RunOptions,
 	RunSnapshot,
@@ -46,14 +47,25 @@ const FAILURE_STREAK = 5;
 type Settled = { ok: true; result: JobResult } | { ok: false; error: unknown };
 
 /**
+ * Paid work after the last job (learn's style and voices calls, the eval
+ * judge), run inside the controller so stop aborts its `signal` and pause
+ * lets it complete. Resolves null when it is done, or with the reason the run
+ * pauses: `resume` then runs it again. `changed` publishes a snapshot, so
+ * spend made during it shows before the run ends.
+ */
+export type Finisher = (signal: AbortSignal, changed: () => void) => Promise<PauseReason | null>;
+
+/**
  * Builds a controller over `options.jobs`. Nothing runs until `start()`.
  * `recordedSpendUsd` reads the novel's recorded spend (the ledger total) live,
  * so a call counts as soon as it is saved, even when its job then fails;
  * without it the controller adds up what finished workers report.
- * `clock` replaces real time in tests.
+ * `finisher` runs once the queue is empty and nothing is in flight, also while
+ * draining; the run is `running` (or `draining`) until it resolves, and a
+ * rejection makes `start()` reject. `clock` replaces real time in tests.
  */
 export function createRunController<J extends Job>(
-	options: RunOptions<J> & { recordedSpendUsd?: () => number },
+	options: RunOptions<J> & { recordedSpendUsd?: () => number; finisher?: Finisher },
 	clock: RunClock = REAL_CLOCK,
 ): RunController {
 	type Entry = { job: J; attempts: number; requeues: number };
@@ -78,6 +90,9 @@ export function createRunController<J extends Job>(
 	let waking = false;
 	let streak = 0;
 	let startedAt = 0;
+	// The finisher's abort while it runs, and whether it is done (true when there is none).
+	let finishing: AbortController | null = null;
+	let finishDone = !options.finisher;
 
 	const spentUsd = options.recordedSpendUsd ?? (() => options.spentBeforeUsd + reportedUsd);
 	const runSpentUsd = () => spentUsd() - options.spentBeforeUsd;
@@ -116,11 +131,15 @@ export function createRunController<J extends Job>(
 	// Settles draining and stopping, detects the end, and starts jobs while the rules allow.
 	const pump = () => {
 		if (state.kind === "stopping") {
-			if (flights.size === 0) end("stopped");
+			if (flights.size === 0 && finishing === null) end("stopped");
 			return;
 		}
 		if (state.kind !== "running" && state.kind !== "draining") return;
-		if (queue.length === 0 && flights.size === 0) return end("finished");
+		if (queue.length === 0 && flights.size === 0) {
+			if (finishDone) return end("finished");
+			if (finishing === null && options.finisher) runFinish(options.finisher);
+			return;
+		}
 		if (state.kind === "draining") {
 			if (flights.size === 0) state = { kind: "paused", reason: state.reason };
 			return;
@@ -176,6 +195,31 @@ export function createRunController<J extends Job>(
 			settle(flight, settled);
 			update();
 		});
+	};
+
+	// Starts the finisher outside the current update, so its first call cannot re-enter pump.
+	const runFinish = (finish: Finisher) => {
+		const abort = new AbortController();
+		finishing = abort;
+		void Promise.resolve()
+			.then(() => finish(abort.signal, update))
+			.then(
+				(reason) => {
+					finishing = null;
+					// A stop ends the run as stopped whatever the finisher did.
+					if (state.kind !== "stopping") {
+						if (reason === null) finishDone = true;
+						else state = { kind: "paused", reason };
+					}
+					update();
+				},
+				(error: unknown) => {
+					finishing = null;
+					state = { kind: "stopped" };
+					timers.abort();
+					ended.reject(error);
+				},
+			);
 	};
 
 	const settle = (flight: Flight, settled: Settled) => {
@@ -265,6 +309,7 @@ export function createRunController<J extends Job>(
 			}
 			state = { kind: "stopping" };
 			for (const flight of flights) flight.abort.abort();
+			finishing?.abort();
 			update();
 		},
 		setBudget(next) {

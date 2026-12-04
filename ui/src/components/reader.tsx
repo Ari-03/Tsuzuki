@@ -14,6 +14,7 @@ import {
 	budgetLine,
 	columnName,
 	ESTIMATE_NOTE,
+	FAN_WITHHELD_TEXT,
 	missingText,
 	PLANNING_TEXT,
 	planText,
@@ -37,10 +38,10 @@ export type ReadableChapter = Exclude<ReaderChapter, { state: "blocked" }>;
 export type TranslateRequest = Parameters<typeof planRun>[0]["data"]["request"];
 
 /**
- * A translate run over `range` that sends flagged chapters again
- * (`retry: "flagged"`) or declined ones to a provider that has not declined
- * them (`retry: "refused"`). The step leaves out every other saved chapter and
- * never sends a blocked one.
+ * A translate run over `range` that sends only its flagged chapters again
+ * (`retry: "flagged"`), leaving untranslated ones alone, or declined ones to
+ * a provider that has not declined them (`retry: "refused"`). The step never
+ * sends a blocked chapter.
  */
 export function retryRequest(
 	range: { from: number; to: number },
@@ -52,6 +53,7 @@ export function retryRequest(
 		limit: null,
 		retryFlagged: retry === "flagged",
 		retryRefused: retry === "refused",
+		onlyFlagged: retry === "flagged",
 		run: {},
 	};
 }
@@ -169,7 +171,8 @@ function missingLines(chapter: ReadableChapter): string[] {
 	if (!chapter.machine && (chapter.state === "pending" || chapter.purpose === "eval")) {
 		lines.push(missingText("machine", chapter.purpose));
 	}
-	if (chapter.fan.length === 0 && chapter.fanChapters > 0)
+	if (chapter.fanWithheld) lines.push(FAN_WITHHELD_TEXT);
+	else if (chapter.fan.length === 0 && chapter.fanChapters > 0)
 		lines.push(missingText("fan", chapter.purpose));
 	return lines;
 }

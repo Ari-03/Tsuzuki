@@ -11,14 +11,14 @@ import { Card } from "../../../components/card.tsx";
 import { useNovelEvents } from "../../../components/novel-events.tsx";
 import { problemText } from "../../../shared/words.ts";
 import {
+	buildBlockText,
 	builtNote,
 	builtText,
-	CHOICE_DURING_RUN,
+	CLEARED_EPUB,
 	COPIED,
 	COPY_FAILED,
 	contentLines,
 	fileSize,
-	hasBook,
 	NO_EPUB_YET,
 	NOTHING_TO_BUILD,
 	PATH_HINT,
@@ -62,10 +62,11 @@ function ExportPage() {
 	const [building, setBuilding] = useState(false);
 	const [note, setNote] = useState<{ tone: "good" | "bad"; text: string } | null>(null);
 
-	// A changed choice is written to tsuzuki.json, which a run in this window holds.
-	const choiceBlocked = withHuman !== view.withHuman && activity !== null;
+	// A translate run here rebuilds the EPUB itself, and a changed choice is written to
+	// tsuzuki.json, which any activity in this novel holds.
+	const blocked = buildBlockText(activity, withHuman !== view.withHuman);
 	// `now` is set once the page is live; a click before that would do nothing.
-	const canBuild = now !== null && hasBook(view.chapters) && !choiceBlocked && !building;
+	const canBuild = now !== null && view.buildable && blocked === null && !building;
 
 	const build = async () => {
 		setBuilding(true);
@@ -110,10 +111,10 @@ function ExportPage() {
 							{building ? "Building the EPUB…" : "Build the EPUB"}
 						</Button>
 						<p role="status" className="text-sm">
-							{!hasBook(view.chapters) ? (
+							{!view.buildable ? (
 								<span className="text-muted">{NOTHING_TO_BUILD}</span>
-							) : choiceBlocked ? (
-								<span className="text-ochre">{CHOICE_DURING_RUN}</span>
+							) : blocked !== null ? (
+								<span className="text-ochre">{blocked}</span>
 							) : note ? (
 								<span className={note.tone === "good" ? "text-moss" : "text-brick"}>
 									{note.text}
@@ -132,8 +133,12 @@ function ExportPage() {
 					title={title}
 					now={now}
 					epub={view.epub}
-					current={view.current}
-					lines={contentLines(view.chapters, view.withHuman)}
+					currency={view.currency ?? "current"}
+					lines={
+						view.contents === null
+							? []
+							: contentLines(view.contents.counts, view.contents.withHuman)
+					}
 				/>
 			)}
 		</div>
@@ -147,14 +152,14 @@ function BookPlate({
 	title,
 	now,
 	epub,
-	current,
+	currency,
 	lines,
 }: {
 	novel: string;
 	title: string;
 	now: number | null;
 	epub: Epub;
-	current: boolean;
+	currency: NonNullable<ExportData["currency"]>;
 	lines: ReturnType<typeof contentLines>;
 }) {
 	return (
@@ -177,27 +182,36 @@ function BookPlate({
 						<span className="break-all">{epub.name}</span>, {fileSize(epub.bytes)}
 						<span className="tabular">{now !== null && `, ${builtText(epub.builtAt, now)}`}</span>
 					</p>
-					{!current && <p className="mt-2 text-ochre text-sm">{STALE_EPUB}</p>}
+					{currency !== "current" && (
+						<p className="mt-2 text-ochre text-sm">
+							{currency === "cleared" ? CLEARED_EPUB : STALE_EPUB}
+						</p>
+					)}
 				</header>
 
-				<dl className="max-w-md divide-y divide-rule border-rule border-y text-sm">
-					{lines.map((line) => (
-						<div key={line.label} className="flex items-baseline justify-between gap-6 py-2">
-							<dt className="text-ink-soft">{line.label}</dt>
-							<dd className="tabular text-ink">{line.value}</dd>
-						</div>
-					))}
-				</dl>
+				{lines.length > 0 && (
+					<dl className="max-w-md divide-y divide-rule border-rule border-y text-sm">
+						{lines.map((line) => (
+							<div key={line.label} className="flex items-baseline justify-between gap-6 py-2">
+								<dt className="text-ink-soft">{line.label}</dt>
+								<dd className="tabular text-ink">{line.value}</dd>
+							</div>
+						))}
+					</dl>
+				)}
 
 				<div className="space-y-3">
 					<div className="flex flex-wrap gap-2">
-						<a
-							href={`/api/novels/${encodeURIComponent(novel)}/epub`}
-							download={epub.name}
-							className="inline-flex items-center justify-center rounded-md border border-indigo bg-indigo px-3.5 py-1.5 font-medium text-on-indigo text-sm hover:opacity-90"
-						>
-							Download
-						</a>
+						{/* A file built before the clearance changed is not served; the route refuses it too. */}
+						{currency !== "cleared" && (
+							<a
+								href={`/api/novels/${encodeURIComponent(novel)}/epub`}
+								download={epub.name}
+								className="inline-flex items-center justify-center rounded-md border border-indigo bg-indigo px-3.5 py-1.5 font-medium text-on-indigo text-sm hover:opacity-90"
+							>
+								Download
+							</a>
+						)}
 						<CopyPath path={epub.path} />
 					</div>
 					<p className="break-all text-ink-soft text-sm">{epub.path}</p>

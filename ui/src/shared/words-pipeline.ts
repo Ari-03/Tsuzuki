@@ -152,8 +152,19 @@ export const NO_BUDGET_TEXT = "No budget: this run can spend without a cap.";
 export const KEEP_CAP_TEXT =
 	"Enter an amount. To run with no cap, remove the budget in Settings first.";
 
-/** What a planned translate or eval run will send and cost. */
-export function planText(plan: { jobs: number; estimateUsd: number }): string {
+/**
+ * What a planned translate or eval run will send and cost. A judged eval
+ * can have no chapter to translate and still ask the judge; its calls have
+ * their own line (`judgePlanText`).
+ */
+export function planText(plan: {
+	jobs: number;
+	estimateUsd: number;
+	judge?: { calls: number } | null;
+}): string {
+	if (plan.jobs === 0 && (plan.judge?.calls ?? 0) > 0) {
+		return "No chapter to translate: every one is already done.";
+	}
 	if (plan.jobs === 0) return "Nothing to send: every chapter in this range is already done.";
 	return `${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd)}. A rough estimate until the first chapters finish.`;
 }
@@ -180,6 +191,34 @@ export function rangeProblem(from: number, to: number, last: number): string | n
 	if (from > to) return "The first chapter must come before the last one.";
 	if (to > last) return `The book has ${plural(last, "raw chapter")}.`;
 	return null;
+}
+
+/** The learn dialog's field: how many aligned pairs the eval keeps for itself. */
+export const HOLDOUT_LABEL = "Chapters kept back to test quality";
+
+/**
+ * The holdout the learn dialog starts with: the novel's setting, lowered so
+ * at least one of the `pairs` aligned pairs is left to learn from.
+ */
+export const defaultHoldout = (configured: number, pairs: number) =>
+	Math.max(0, Math.min(configured, pairs - 1));
+
+/** Under the holdout field: what kept-back chapters are for, and how many can be. */
+export function holdoutHint(pairs: number): string {
+	const most = Math.max(0, pairs - 1);
+	if (most === 0) {
+		return "With only one pair of chapters, all of it is needed to learn from, so none can be kept back to test quality.";
+	}
+	return `Learn leaves these paired chapters out, so the eval can test quality on chapters the fans already translated. Keep back from 0 to ${most}: at least one of the ${plural(pairs, "pair")} must be left to learn from.`;
+}
+
+/** Why the holdout field is refused, or null when learn can use it. */
+export function holdoutProblem(holdout: number | null, pairs: number): string | null {
+	const most = Math.max(0, pairs - 1);
+	if (holdout !== null && holdout >= 0 && holdout <= most) return null;
+	return most === 0
+		? "Enter 0: the only pair of chapters is needed to learn from."
+		: `Enter a whole number from 0 to ${most}, so at least one pair of chapters is left to learn from.`;
 }
 
 /** Why the "at most" field of the translate dialog is refused. */
@@ -276,6 +315,24 @@ export const CLEARANCE_STEPS = [
 
 /** Under a clearance step that waits for the one before it. */
 export const CLEARANCE_WAITING = "Opens once the step before it is done.";
+
+/**
+ * A clearance step held back by a page the pipeline needs first: the link's
+ * label, and why. After a changed reimport this is the Alignment page.
+ */
+export function clearancePageFirst(step: "import" | "align"): { label: string; about: string } {
+	return step === "align"
+		? {
+				label: "Pair the chapters again",
+				about:
+					"The chapters were imported again, so their pairing was cleared. Check it on the Alignment page first; then this step opens.",
+			}
+		: {
+				label: "Import the chapters",
+				about:
+					"Both the raw novel and the fan translation must be imported before anything can be rebuilt.",
+			};
+}
 
 /** The banner for a novel folder used with the fake engine while real providers are on. */
 export const FAKE_FOLDER_TEXT =

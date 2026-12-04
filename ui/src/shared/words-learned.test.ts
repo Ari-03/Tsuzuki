@@ -17,6 +17,7 @@ import {
 	reportName,
 	reportWhen,
 	SIDE_BY_SIDE_HINT,
+	staleReportText,
 } from "./words-eval.ts";
 import {
 	aliasText,
@@ -48,7 +49,7 @@ describe("glossary words", () => {
 
 	test("an out-of-date bundle says why, in the clearance card's words", () => {
 		expect(staleBundleText("the alignment changed")).toBe(
-			"The pairing of raw and fan-translated chapters changed. What is shown here is set aside until Learn runs again; new chapters are not translated with it.",
+			"The pairing of raw and fan-translated chapters changed. Until Learn runs again, only the terms you set are shown here, and new chapters are not translated with the rest.",
 		);
 		expect(
 			staleBundleText("raw chapter 212 was flagged for sexual content involving minors"),
@@ -71,6 +72,12 @@ describe("eval words", () => {
 		expect(reportName(9)).toBe("Run 9");
 		expect(ranText("2 Jan 2026, 14:30")).toBe("Ran 2 Jan 2026, 14:30.");
 		expect(chapterLink(1180)).toBe("Chapter 1,180");
+	});
+
+	test("staleReportText says why only the numbers are shown", () => {
+		expect(staleReportText("the alignment changed")).toBe(
+			"The pairing of raw and fan-translated chapters changed. This report was written before that, so only its numbers are shown. Run the eval again to read its chapters and findings.",
+		);
 	});
 
 	test("evalPlanText for chapters to send and for none", () => {

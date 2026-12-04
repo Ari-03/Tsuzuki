@@ -1,10 +1,12 @@
 // `/n/$novel`: the frame around every page of a novel. Side navigation, the
 // banner for a terminal command holding the novel, the event stream and the
-// live run panel; the page itself renders below the panel.
+// live run panel; the page itself renders below the panel. While the tab is
+// visible it asks for the lock every few seconds, so a terminal command that
+// starts or ends after the page opened shows without a reload.
 
 import { createFileRoute, Link, Outlet, useRouter, useRouterState } from "@tanstack/react-router";
 import { type MouseEvent, useEffect } from "react";
-import { getNovel } from "../../../api/novel.ts";
+import { getLock, getNovel } from "../../../api/novel.ts";
 import { Banner } from "../../../components/banner.tsx";
 import { NovelEvents } from "../../../components/novel-events.tsx";
 import { RunPanel } from "../../../components/run-panel.tsx";
@@ -20,6 +22,13 @@ export const Route = createFileRoute("/n/$novel")({
 
 /** How often the page reloads its data while a terminal command holds the novel. */
 const LOCK_REFRESH_MS = 5000;
+
+/** How often a visible page asks whether the lock changed. */
+const LOCK_POLL_MS = 3000;
+
+/** The parts of a lock that change when a command starts, ends or dies. */
+const lockStamp = (lock: { pid: number; startedAt: string; alive: boolean } | null) =>
+	lock === null ? "" : `${lock.pid} ${lock.startedAt} ${lock.alive}`;
 
 // The pages of a novel, in pipeline order. Paths are relative to /n/$novel.
 const PAGES = [
@@ -45,6 +54,30 @@ function NovelLayout() {
 		const timer = setInterval(() => void router.invalidate(), LOCK_REFRESH_MS);
 		return () => clearInterval(timer);
 	}, [busyElsewhere, router]);
+
+	// A command can take the lock after the page loaded. A visible tab asks for the lock alone
+	// (no database read) and reloads the page's data when it differs from what the loader saw.
+	const seen = lockStamp(lock);
+	useEffect(() => {
+		let live = true;
+		const poll = () => {
+			if (document.visibilityState !== "visible") return;
+			getLock({ data: { novel } })
+				.then((now) => {
+					if (live && lockStamp(now) !== seen) void router.invalidate();
+				})
+				.catch(() => {
+					// A failed ask changes nothing; the next one tries again.
+				});
+		};
+		const timer = setInterval(poll, LOCK_POLL_MS);
+		document.addEventListener("visibilitychange", poll);
+		return () => {
+			live = false;
+			clearInterval(timer);
+			document.removeEventListener("visibilitychange", poll);
+		};
+	}, [novel, seen, router]);
 
 	const title = summary.error === null ? summary.title : novel;
 	return (

@@ -27,14 +27,24 @@ export type Control =
 	| { action: "budget"; budgetUsd: number | null }
 	| { action: "concurrency"; concurrency: number };
 
+/**
+ * The activity a button belongs to, as the panel showed it: a run by its id,
+ * a task by when it started (a later task on the novel starts later).
+ */
+export type ControlTarget = { kind: "run"; runId: number } | { kind: "task"; startedAt: number };
+
 /** The one place the UI starts, steers and watches work on a novel. */
 export type RunManager = {
 	/** What is happening in this novel right now, or null. */
 	activity(novel: string): Activity | null;
 	/** Resolves once the run is recorded and dispatching. Rejects with a plain sentence otherwise. */
 	start(novel: string, request: RunRequest): Promise<void>;
-	/** Applies a button press to the novel's run (only `stop` to a task). Throws when nothing can take it. */
-	control(novel: string, control: Control): void;
+	/**
+	 * Applies a button press to the novel's run (only `stop` to a task) when
+	 * `target` is what is going now. A new budget is saved to tsuzuki.json
+	 * before this returns. Throws a plain sentence when nothing can take it.
+	 */
+	control(novel: string, target: ControlTarget, control: Control): void;
 	/** A locked operation without a controller: import, align, export choice, settings, glossary. */
 	task<T>(
 		novel: string,
@@ -279,9 +289,18 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 		await Promise.race([attached.promise, finished]);
 	}
 
-	function control(novel: string, control: Control): void {
+	function control(novel: string, target: ControlTarget, control: Control): void {
 		const slot = slots.get(novel);
 		if (!slot) throw new Error("Nothing is running for this novel.");
+		// A stale page must not steer a newer run or task.
+		const current =
+			slot.kind === "task"
+				? target.kind === "task" && target.startedAt === slot.startedAt
+				: target.kind === "run" && (slot.live === null || target.runId === slot.live.runId);
+		if (!current) {
+			const what = target.kind === "run" ? "run" : "task";
+			throw new Error(`That ${what} is over. The panel now shows what is going on in this novel.`);
+		}
 		if (slot.kind === "task") {
 			if (control.action !== "stop") {
 				throw new Error(`Only Stop works while ${slot.command} is going.`);
@@ -291,6 +310,12 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 		}
 		if (!slot.live) throw new Error("The run is still starting. Try again in a moment.");
 		const { controller } = slot.live;
+		// Saved to tsuzuki.json (driveStep's setBudget) before the press is acknowledged, so a
+		// crash keeps it; the snapshot it publishes carries the new budget to every page.
+		if (control.action === "budget") {
+			controller.setBudget(control.budgetUsd);
+			return;
+		}
 		// Applied after the caller returns, never inside the controller's own update.
 		queueMicrotask(() => {
 			switch (control.action) {
@@ -300,8 +325,6 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 					return controller.resume();
 				case "stop":
 					return controller.stop();
-				case "budget":
-					return controller.setBudget(control.budgetUsd);
 				case "concurrency":
 					return controller.setConcurrency(control.concurrency);
 			}

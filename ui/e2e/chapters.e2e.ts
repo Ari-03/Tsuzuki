@@ -283,4 +283,27 @@ describe("chapters", () => {
 		await page.getByText("No chapter is flagged right now.").waitFor();
 		expect(app.errors).toEqual([]);
 	});
+
+	test("Redo leaves untranslated chapters between the flagged ones alone", async () => {
+		// 12 and 15 flagged, 13 and 14 never translated.
+		const id = await app.makeNovel("prepassed", "redo-gap", "Redo gap");
+		edit(id, (workspace, runId) => {
+			for (const n of [12, 15])
+				workspace.store.saveTranslation(row(workspace, n, runId, "flagged"), []);
+		});
+		const { page } = app;
+		await page.goto(`${app.url}/n/${id}/chapters?filter=flagged`);
+		const before = app.fake.calls.length;
+		await page.getByRole("button", { name: "Redo flagged chapters…" }).click();
+		const dialog = page.getByRole("dialog", { name: "Redo the flagged chapters" });
+		await dialog
+			.getByText("Chapters not translated yet are left alone.", { exact: false })
+			.waitFor();
+		await dialog.getByText(/^2 chapters, estimated \$/).waitFor();
+		await dialog.getByRole("button", { name: "Redo 2 chapters" }).click();
+		const end = page.getByRole("region", { name: "Last run" });
+		await end.getByText("Translate finished. 2 chapters saved.").waitFor({ timeout: 15_000 });
+		expect(translatedSince(before).sort((a, b) => a - b)).toEqual([12, 15]);
+		expect(app.errors).toEqual([]);
+	});
 });

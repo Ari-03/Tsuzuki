@@ -5,7 +5,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { lockStatus } from "../../../src/app/index.ts";
-import { readNovel } from "../server/library.ts";
+import { novelDir, readNovel } from "../server/library.ts";
 import { runtime } from "../server/runtime.ts";
 import {
 	alignmentView,
@@ -31,6 +31,15 @@ export const getNovel = createServerFn({ method: "GET" })
 			fakeEngine: runtime().fake,
 		})),
 	);
+
+/**
+ * Who holds the novel's lock, and nothing else: no database is opened, so
+ * an open page can ask every few seconds whether a terminal command started
+ * or ended.
+ */
+export const getLock = createServerFn({ method: "GET" })
+	.validator(NovelInput)
+	.handler(({ data }) => lockStatus(novelDir(data.novel)));
 
 /** The alignment page's groups. */
 export const getAlignment = createServerFn({ method: "GET" })

@@ -1,11 +1,12 @@
 // Production entry of the web UI: Bun.serve on 127.0.0.1, static files from
 // dist/client, everything else to the TanStack Start handler in dist/server.
-// `tsuzuki ui` builds first and runs this file; tests import `serve`.
+// `tsuzuki ui` builds first and runs this file, which reports its address
+// over IPC once it listens (`ServerSignal`); tests import `serve`.
 
 import { statSync } from "node:fs";
 import { join, normalize } from "node:path";
 import type { EngineProvider } from "../src/engines/engine.ts";
-import { checkRequest } from "./src/server/guard.ts";
+import { checkRequest, denyFraming } from "./src/server/guard.ts";
 import { configureRuntime } from "./src/server/runtime.ts";
 
 const DIST = join(import.meta.dir, "dist");
@@ -57,16 +58,20 @@ export async function serve(options: ServeOptions): Promise<RunningServer> {
 	if (!isStartHandler(handler)) {
 		throw new Error("The web UI is not built. Run `bun run build:ui` first.");
 	}
+	// A built file when the path names one, else the app.
+	const answer = (request: Request) => {
+		const file = clientFile(new URL(request.url).pathname);
+		return file ? new Response(Bun.file(file)) : handler.fetch(request);
+	};
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: options.port,
 		idleTimeout: 0, // event streams stay open; they send their own heartbeat
 		maxRequestBodySize: MAX_BODY_BYTES,
-		fetch(request) {
-			const refusal = checkRequest(request, port);
-			if (refusal) return refusal;
-			const file = clientFile(new URL(request.url).pathname);
-			return file ? new Response(Bun.file(file)) : handler.fetch(request);
+		async fetch(request): Promise<Response> {
+			const response = checkRequest(request, port) ?? (await answer(request));
+			denyFraming(response.headers);
+			return response;
 		},
 	});
 	const port = server.port ?? options.port;
@@ -77,10 +82,32 @@ export async function serve(options: ServeOptions): Promise<RunningServer> {
 	};
 }
 
+/**
+ * What this file tells `tsuzuki ui` over IPC once it has tried to listen:
+ * the address it bound, or that the port is taken. The launcher trusts no
+ * other sign that the server is up (src/cli/commands/ui.ts checks this shape).
+ */
+export type ServerSignal = { type: "ready"; url: string } | { type: "port-in-use"; port: number };
+
+const portInUse = (error: unknown) =>
+	error instanceof Error && "code" in error && error.code === "EADDRINUSE";
+
 if (import.meta.main) {
 	const port = Number(process.env.TSUZUKI_UI_PORT ?? 4777);
 	if (!Number.isInteger(port) || port < 0 || port > 65535) {
 		throw new Error(`TSUZUKI_UI_PORT must be a port number, not "${process.env.TSUZUKI_UI_PORT}".`);
 	}
-	await serve({ port, novels: process.env.TSUZUKI_NOVELS ?? process.cwd() });
+	const tell = (signal: ServerSignal) => process.send?.(signal);
+	try {
+		const { url } = await serve({ port, novels: process.env.TSUZUKI_NOVELS ?? process.cwd() });
+		tell({ type: "ready", url });
+	} catch (error) {
+		if (!portInUse(error)) throw error;
+		if (!process.send) {
+			throw new Error(`Port ${port} is already in use. Set TSUZUKI_UI_PORT to another port.`);
+		}
+		tell({ type: "port-in-use", port });
+		process.exitCode = 1;
+		process.disconnect?.();
+	}
 }

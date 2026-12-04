@@ -62,6 +62,8 @@ export const GLOSSARY_REFUSALS = {
 	noRendering: "Write how the term should read in English.",
 	onlyManual:
 		"Only terms set by you can be deleted. This one was learned from the chapters; change it instead.",
+	staleLearned:
+		"What was learned is out of date, so a learned term cannot be changed now. Run Learn on the pipeline page first, or add the term again as your own once it is gone.",
 };
 
 /** The glossary file on disk could not be read; nothing was changed. */

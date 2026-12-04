@@ -6,11 +6,11 @@
 import { useRouter } from "@tanstack/react-router";
 import type { MouseEvent, ReactNode } from "react";
 import type { RunEnd } from "../shared/events.ts";
+import { startBlock } from "../shared/pipeline-rules.ts";
 import {
 	ALL_DONE,
 	lastRunText,
 	type Pipeline,
-	type PipelineStepId,
 	type PipelineStepState,
 	STATE_LABELS,
 	STEPS,
@@ -25,14 +25,6 @@ import { Button } from "./button.tsx";
 import { useInBrowser } from "./use-in-browser.ts";
 
 type Step = Pipeline["steps"][number];
-
-// The steps a start needs done first. Eval never blocks translate.
-const REQUIRES: Record<StartCommand, PipelineStepId[]> = {
-	learn: ["import", "align"],
-	prepass: ["align", "learn"],
-	eval: ["learn"],
-	translate: ["learn"],
-};
 
 const STATE_TONES: Record<PipelineStepState, BadgeTone> = {
 	done: "good",
@@ -70,19 +62,17 @@ export function PipelineSteps({
 	onStart: (command: StartCommand) => void;
 }) {
 	const base = `/n/${encodeURIComponent(novel)}`;
-	const stateOf = (id: PipelineStepId) => pipeline.steps.find((s) => s.id === id)?.state;
 	const { numbers } = pipeline;
 
-	// Why `command` cannot start yet, or null when it can.
-	const blockedBy = (command: StartCommand, step: Step): string | null => {
-		const missing = REQUIRES[command].find((id) => stateOf(id) !== "done");
-		if (missing) return waitingText(missing);
-		if (step.engineProblem) return startProblemText(step.engineProblem);
-		return busy;
+	// Why `command` cannot start yet, or null when it can. The clearance card uses the same rules.
+	const blockedBy = (command: StartCommand): string | null => {
+		const block = startBlock(pipeline, command);
+		if (block === null) return busy;
+		return "missing" in block ? waitingText(block.missing) : startProblemText(block.engineProblem);
 	};
 
 	const start = (command: StartCommand, step: Step, again: boolean) => {
-		const reason = blockedBy(command, step);
+		const reason = blockedBy(command);
 		return (
 			<StartButton
 				key={command}

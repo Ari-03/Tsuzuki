@@ -116,7 +116,18 @@ export function pauseText(reason: PauseReason, command = "translate"): string {
 	}
 }
 
-/** Where a run is, as a short phrase: "Running, 4 chapters in progress". */
+/**
+ * True while a run makes its paid calls after the last job (learn's style and
+ * voices, the eval judge): every job has settled, yet the run has not ended.
+ * The controller ends a run at once when nothing is left and there is no such
+ * work, so an empty queue with nothing in flight means it is going.
+ */
+export const isFinishing = (snapshot: RunSnapshot) =>
+	(snapshot.state.kind === "running" || snapshot.state.kind === "draining") &&
+	snapshot.pending === 0 &&
+	snapshot.inFlight === 0;
+
+/** Where a run is, as a short phrase: "Running, 4 chapters in progress", or "Finishing" during its last paid calls. */
 export function stateText(snapshot: RunSnapshot, command = "translate"): string {
 	const unit = unitOf(command);
 	const { inFlight } = snapshot;
@@ -124,6 +135,7 @@ export function stateText(snapshot: RunSnapshot, command = "translate"): string 
 		case "idle":
 			return "Starting";
 		case "running":
+			if (isFinishing(snapshot)) return "Finishing";
 			return inFlight > 0 ? `Running, ${plural(inFlight, unit)} in progress` : "Running";
 		case "draining":
 			return inFlight > 0
@@ -422,8 +434,17 @@ export function progressOf(snapshot: RunSnapshot, command: string): string {
 export const feedLabel = (label: string, rawIndex: number | null) =>
 	rawIndex === null ? label : `Chapter ${count(rawIndex)}`;
 
-/** The question before Stop cuts off work in progress. */
-export function stopConfirmText(inFlight: number, command = "translate"): string {
+/**
+ * The question before Stop cuts off paid work in progress: jobs in flight, or
+ * the finishing calls (`isFinishing`). Null when nothing is in progress, so
+ * Stop needs no confirmation.
+ */
+export function stopConfirmText(snapshot: RunSnapshot, command = "translate"): string | null {
+	const { inFlight } = snapshot;
+	if (isFinishing(snapshot)) {
+		return "The run's last paid calls are in progress. Stopping cuts them off, and the provider may still bill them. Everything already saved stays saved.";
+	}
+	if (inFlight === 0) return null;
 	const one = inFlight === 1;
 	return `${plural(inFlight, unitOf(command))} ${one ? "is" : "are"} in progress. Stopping cuts ${one ? "it" : "them"} off, and the provider may still bill ${one ? "it" : "them"}. Everything already saved stays saved.`;
 }

@@ -23,11 +23,13 @@ export const getChapter = createServerFn({ method: "GET" })
 			novel: z.string().min(1),
 			index: z.number().int(),
 			purpose: z.enum(["translate", "eval"]),
+			/** An eval run whose saved translation to show; omitted for the current one. */
+			run: z.number().int().positive().optional(),
 		}),
 	)
 	.handler(({ data }) =>
 		readNovel(data.novel, (workspace) => {
-			const chapter = chapterView(workspace, data.index, data.purpose);
+			const chapter = chapterView(workspace, data.index, data.purpose, data.run ?? null);
 			const engines = runtime().engines();
 			const sendTo =
 				chapter.state === "refused" && chapter.purpose === "translate"

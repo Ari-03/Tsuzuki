@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Workspace } from "../../../src/core/store.ts";
 import type { EngineProvider } from "../../../src/engines/engine.ts";
@@ -14,6 +14,7 @@ import {
 	tsuzuki,
 } from "../../../tests/e2e/helpers.ts";
 import {
+	epubDownload,
 	evalReport,
 	evalReports,
 	exportView,
@@ -129,6 +130,7 @@ describe("pipelineView through the pipeline", () => {
 		if (!first) throw new Error("no report");
 		const report = read((w) => evalReport(w, first.runId));
 		expect(report.markdown.length).toBeGreaterThan(0);
+		expect(report.current).toBe(true);
 		expect(report.chapters).toEqual([HUMAN - 1, HUMAN]);
 	});
 
@@ -148,10 +150,15 @@ describe("pipelineView through the pipeline", () => {
 		expect(view.steps.every((s) => s.state === "done")).toBe(true);
 		expect(view.numbers.export.current).toBe(true);
 		expect(read(exportView)).toMatchObject({
-			current: true,
+			currency: "current",
 			withHuman: false,
-			chapters: { translated: RAW - HUMAN, flagged: 0, refused: 0, blocked: 0 },
+			buildable: true,
+			contents: {
+				withHuman: false,
+				counts: { translated: RAW - HUMAN, flagged: 0, refused: 0, blocked: 0, pending: 0 },
+			},
 		});
+		expect(read(epubDownload)).toEqual({ path: read((w) => w.paths.epub) });
 	});
 
 	test("a store write that raises the generation makes learn stale and next", () => {
@@ -167,9 +174,36 @@ describe("pipelineView through the pipeline", () => {
 		expect(learn?.state).toBe("stale");
 		expect(view.staleReason).toBeString();
 		expect(learn?.summary).toBe(`out of date: ${view.staleReason}`);
-		expect(read(learnedView)).toMatchObject({ exists: true, current: false });
+		// A stale bundle's learned terms and passages are withheld; only the owner's own terms remain.
+		const learned = read(learnedView);
+		expect(learned).toMatchObject({ exists: true, current: false, styleGuide: "", examples: [] });
+		expect(learned.glossary.every((entry) => entry.origin === "manual")).toBe(true);
+		expect(read((w) => w.loadLearned()?.styleGuide)).not.toBe("");
 		// The notes were built under the old generation, so the prepass waits for learn.
 		expect(states(view).prepass).toBe("waiting");
+		// The EPUB was built before the raise: shown as out of date, and not downloadable.
+		expect(states(view).export).not.toBe("done");
+		expect(read(exportView).currency).toBe("cleared");
+		expect(read(epubDownload)).toMatchObject({ status: 409 });
+		// An eval report from before the raise keeps its numbers and loses every quoting section.
+		const [report] = read(evalReports);
+		if (!report) throw new Error("no report");
+		const evalDir = read((w) => w.paths.evalDir);
+		const quote = "王明 → Ming, a quoted line";
+		appendFileSync(
+			join(evalDir, `report-${report.runId}.md`),
+			`\n## Mistranslations (judge)\n\n### Raw 9\n\n- ${quote}\n\n## Cost\n\n${quote}\n`,
+		);
+		const stale = read((w) => evalReport(w, report.runId));
+		expect(stale).toMatchObject({ current: false, chapters: [] });
+		expect(stale.reason).toBeString();
+		expect(stale.markdown).toContain("## Cost");
+		expect(stale.markdown).toContain("## Chapters");
+		expect(stale.markdown).not.toContain(quote);
+		expect(stale.markdown).not.toContain("Mistranslations");
+		// A report without its stamp (an older Tsuzuki) counts as stale too.
+		rmSync(join(evalDir, `report-${report.runId}.json`));
+		expect(read((w) => evalReport(w, report.runId)).current).toBe(false);
 	});
 
 	test("a missing engine is named with what to set up", () => {

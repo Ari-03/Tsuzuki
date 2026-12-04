@@ -34,7 +34,8 @@ import { INPUT_CLASS } from "./field.tsx";
 import { type FeedItem, useNovelEvents } from "./novel-events.tsx";
 
 type RunActivity = Extract<Activity, { kind: "run" }>;
-type ControlInput = Parameters<typeof controlRun>[0]["data"]["control"];
+type ControlData = Parameters<typeof controlRun>[0]["data"];
+type ControlInput = ControlData["control"];
 
 /** How many feed lines the panel shows. */
 const FEED_SHOWN = 8;
@@ -49,15 +50,16 @@ const STATE_TONES: Record<RunSnapshot["state"]["kind"], BadgeTone> = {
 	finished: "good",
 };
 
-// Sends one button press to the server, keeping the sentence of a refusal for the panel.
-function useControl(novel: string) {
+// Sends button presses for the run or task `target` (what this panel shows) to the
+// server, keeping the sentence of a refusal for the panel.
+function useControl(novel: string, target: ControlData["target"]) {
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const send = async (...controls: ControlInput[]) => {
 		setBusy(true);
 		setError(null);
 		try {
-			for (const control of controls) await controlRun({ data: { novel, control } });
+			for (const control of controls) await controlRun({ data: { novel, target, control } });
 		} catch (failure) {
 			setError(problemText(failure));
 		} finally {
@@ -74,7 +76,9 @@ function useControl(novel: string) {
 export function RunPanel({ novel }: { novel: string }) {
 	const { activity, last, feed, dismissLast } = useNovelEvents();
 	if (activity?.kind === "run") return <LiveRun novel={novel} run={activity} feed={feed} />;
-	if (activity?.kind === "task") return <TaskLine novel={novel} command={activity.command} />;
+	if (activity?.kind === "task") {
+		return <TaskLine novel={novel} command={activity.command} startedAt={activity.startedAt} />;
+	}
 	// A task that went well shows its result on its own page.
 	if (last && last.outcome !== "done") return <EndCard end={last} onDismiss={dismissLast} />;
 	return null;
@@ -123,15 +127,18 @@ function PanelFrame({
 function LiveRun({ novel, run, feed }: { novel: string; run: RunActivity; feed: FeedItem[] }) {
 	const { snapshot, command, hasEstimate } = run;
 	const { state } = snapshot;
-	const control = useControl(novel);
+	const control = useControl(novel, { kind: "run", runId: run.runId });
 	const [confirmStop, setConfirmStop] = useState(false);
 	const share = snapshot.total > 0 ? savedOf(snapshot) / snapshot.total : 0;
 	const money = (value: number) => usd(value, hasEstimate);
 	const paused = state.kind === "paused" ? state.reason : null;
+	// The run stays `running` while learn's or eval's paid finishing calls go, so Stop shows until they settle.
 	const live = state.kind !== "stopping" && state.kind !== "stopped" && state.kind !== "finished";
 
+	// Null when nothing paid is in progress; then Stop goes at once.
+	const stopQuestion = stopConfirmText(snapshot, command);
 	const stop = () => {
-		if (snapshot.inFlight > 0) setConfirmStop(true);
+		if (stopQuestion !== null) setConfirmStop(true);
 		else void control.send({ action: "stop" });
 	};
 
@@ -253,7 +260,7 @@ function LiveRun({ novel, run, feed }: { novel: string; run: RunActivity; feed: 
 					</>
 				}
 			>
-				<p>{stopConfirmText(snapshot.inFlight, command)}</p>
+				<p>{stopQuestion}</p>
 			</Dialog>
 		</PanelFrame>
 	);
@@ -382,8 +389,16 @@ function Feed({ items }: { items: FeedItem[] }) {
 	);
 }
 
-function TaskLine({ novel, command }: { novel: string; command: TaskCommand }) {
-	const control = useControl(novel);
+function TaskLine({
+	novel,
+	command,
+	startedAt,
+}: {
+	novel: string;
+	command: TaskCommand;
+	startedAt: number;
+}) {
+	const control = useControl(novel, { kind: "task", startedAt });
 	// Only the paid pair check of align can be stopped; the other tasks are short.
 	const stoppable = command === "align";
 	return (

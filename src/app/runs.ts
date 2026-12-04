@@ -16,6 +16,8 @@ import {
 	buildPrefix,
 	contextOf,
 	holdoutRawIndexes,
+	type JudgePlan,
+	planJudge,
 	retryFindingsOf,
 	type TranslateStepOptions,
 	translateStep,
@@ -44,6 +46,8 @@ export type RunRequest =
 			limit: number | null;
 			retryFlagged: boolean;
 			retryRefused: boolean;
+			/** Only flagged chapters go, none untranslated in the range (the UI's Redo). Implies `retryFlagged`. */
+			onlyFlagged?: boolean;
 			run: RunOverrides;
 	  }
 	| { command: "eval"; judge: boolean; run: RunOverrides };
@@ -74,6 +78,8 @@ export type TranslatePlan = {
 	/** Pending chapters left out until a prepass checks them. */
 	needsPrepass: number[];
 	choice: ModelChoice;
+	/** The judge calls of an eval with `judge`, apart from the chapters; null when nothing is judged. */
+	judge: JudgePlan | null;
 	/** The first prompt the run would send, or null when it sends none. */
 	prompt: { rawIndex: number; prefix: string; body: string } | null;
 };
@@ -110,7 +116,8 @@ export function prepareRun(
 /**
  * The job count, estimated cost and first prompt of a translate or eval run,
  * after the same preconditions `prepareRun` checks except the engine's
- * availability. Saves nothing, not even the budget.
+ * availability, and for an eval with `judge` the judge calls it would add.
+ * Saves nothing, not even the budget.
  */
 export function planTranslate(
 	workspace: Workspace,
@@ -123,12 +130,22 @@ export function planTranslate(
 	const refusedBefore = step.jobs
 		.filter((job) => store.currentTranslation(job.rawIndex, options.purpose)?.status === "refused")
 		.map((job) => job.rawIndex);
+	const judge =
+		request.command === "eval" && request.judge
+			? planJudge(workspace, {
+					choice,
+					judge: judgeChoiceOf(workspace.config, engines, choice),
+					generation: step.generation,
+					translating: new Set(step.jobs.map((job) => job.rawIndex)),
+				})
+			: null;
 	const plan = {
 		jobs: step.jobs.length,
 		estimateUsd: step.jobs.reduce((sum, job) => sum + job.estimateUsd, 0),
 		refusedBefore,
 		needsPrepass: step.needsPrepass,
 		choice,
+		judge,
 	};
 	// The first job that is sent: a blocked chapter is saved as blocked, never sent or shown.
 	const first = step.jobs.find((job) => isClean(store.getNotes(job.rawIndex)));
@@ -166,6 +183,12 @@ export function needsPrepassWarning(needsPrepass: number[]): string | null {
 function warnNeedsPrepass(hooks: RunHooks, needsPrepass: number[]): void {
 	const warning = needsPrepassWarning(needsPrepass);
 	if (warning !== null) hooks.warn(warning);
+}
+
+/** The judge's model: the fallback when its engine is ready, otherwise the translate choice. */
+function judgeChoiceOf(config: NovelConfig, engines: EngineProvider, choice: ModelChoice) {
+	const { fallback } = config;
+	return fallback && engines(fallback.engine).kind === "ready" ? fallback : choice;
 }
 
 function requireLearned(workspace: Workspace): void {
@@ -209,9 +232,9 @@ function prepareLearn(
 		choice: config.cheap,
 		concurrency: config.concurrency,
 		async run(hooks) {
-			// Read after the run: groups left out because a raw chapter is blocked or unchecked,
-			// and why a stale glossary was rebuilt.
-			const built: { skipped: number; rebuilt: string | null } = { skipped: 0, rebuilt: null };
+			// The step itself, not copies of its getters: `skipped` and `rebuilt` change as the
+			// workers check chapters and `finish` saves, so they are read once the run settles.
+			const built: { step: ReturnType<typeof learnStep> | null } = { step: null };
 			const outcome = await driveStep(
 				(runId, metered) => {
 					const step = learnStep(workspace, metered, runId, { holdout });
@@ -219,22 +242,23 @@ function prepareLearn(
 					if (holdout !== workspace.config.holdout) {
 						workspace.saveConfig({ ...workspace.config, holdout });
 					}
-					built.skipped = step.skipped;
-					built.rebuilt = step.rebuilt;
+					built.step = step;
 					return step;
 				},
 				{ ...hooks, workspace, engines, command: "learn", concurrency: config.concurrency },
 			);
+			const skipped = built.step?.skipped ?? 0;
+			const rebuilt = built.step?.rebuilt ?? null;
 			const lines: string[] = [];
-			if (built.skipped > 0) {
+			if (skipped > 0) {
 				lines.push(
-					`${built.skipped} aligned pairs were left out of learning because a chapter is blocked or could not be checked for minors in sexual content.`,
+					`${skipped} aligned pairs were left out of learning because a chapter is blocked or could not be checked for minors in sexual content.`,
 				);
 			}
 			if (outcome.kind === "finished") {
-				if (built.rebuilt !== null) {
+				if (rebuilt !== null) {
 					lines.push(
-						`The glossary was rebuilt because ${built.rebuilt}. Entries with "origin": "manual" were kept; other hand edits were not.`,
+						`The glossary was rebuilt because ${rebuilt}. Entries with "origin": "manual" were kept; other hand edits were not.`,
 					);
 				}
 				const learned = workspace.loadLearned();
@@ -285,7 +309,8 @@ function translateSetup(workspace: Workspace, request: TranslateRequest) {
 					purpose: "translate",
 					range: request.range,
 					limit: request.limit,
-					retryFlagged: request.retryFlagged,
+					retryFlagged: request.retryFlagged || request.onlyFlagged === true,
+					onlyFlagged: request.onlyFlagged === true,
 					retryRefused: request.retryRefused,
 					choice,
 				};
@@ -308,8 +333,7 @@ function prepareTranslate(
 	const { budgetUsd } = request.run;
 	if (budgetUsd !== undefined) workspace.saveConfig({ ...workspace.config, budgetUsd });
 	const { command } = request;
-	const fallback = workspace.config.fallback;
-	const judgeChoice = fallback && engines(fallback.engine).kind === "ready" ? fallback : choice;
+	const judgeChoice = judgeChoiceOf(workspace.config, engines, choice);
 	const judge = request.command === "eval" && request.judge;
 
 	return {

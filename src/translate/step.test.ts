@@ -835,6 +835,23 @@ describe("eval report", () => {
 		expect(ws.store.spendByPurpose().some((r) => r.purpose === "eval-judge")).toBe(false);
 	});
 
+	test("no side-by-side file for a group with a blocked raw chapter, also when rewritten", async () => {
+		const ws = await evaluated("zh");
+		const sideDir = join(ws.paths.evalDir, "1");
+		const write = () =>
+			writeEvalReport(ws, 1, {
+				choice: ws.config.translate,
+				judge: null,
+				generation: ws.store.clearance(),
+			});
+		await write();
+		expect(readdirSync(sideDir).sort()).toEqual(["0004.md", "0005.md"]);
+
+		flagForMinors(ws, 5);
+		await write();
+		expect(readdirSync(sideDir)).toEqual(["0004.md"]);
+	});
+
 	test("a fake judge's scores appear and its calls are recorded as eval-judge", async () => {
 		const ws = await evaluated("ko");
 		const judge = createFakeEngine({

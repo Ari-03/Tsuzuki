@@ -99,15 +99,13 @@ describe("words for the start dialogs", () => {
 			intro: expect.stringContaining("sends chapter 413 again"),
 			start: "Redo the chapter",
 		});
-		const one = redoFlaggedWords(1, 0);
+		const one = redoFlaggedWords(1);
 		expect(one.intro).toContain("sends the flagged chapter again");
 		expect(one.start).toBe("Redo 1 chapter");
-		const many = redoFlaggedWords(3, 2);
+		const many = redoFlaggedWords(3);
 		expect(many.intro).toContain("the 3 flagged chapters");
-		expect(many.intro).toContain("2 chapters in between are not translated yet, so they go too.");
-		expect(redoFlaggedWords(2, 1).intro).toContain(
-			"1 chapter in between is not translated yet, so it goes too.",
-		);
+		// Only flagged chapters go: the Redo run selects nothing untranslated.
+		expect(many.intro).toContain("Chapters not translated yet are left alone.");
 		expect(sendToWords(8, "openai-api")).toEqual({
 			title: "Send chapter 8 to openai-api",
 			intro:
