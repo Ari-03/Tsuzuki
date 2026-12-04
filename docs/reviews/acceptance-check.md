@@ -75,8 +75,8 @@ Also added: Bun as a prerequisite, how a key is set, that a fake run flags every
 ## Should fix (small, none blocks a first real run)
 
 - **S1. `translate` overwrites the full-book EPUB.** `src/cli/commands/translate.ts:178` always calls `exportBook(…, { withHuman: false, … })`. After `export --with-human` wrote 30 chapters, a `translate` with nothing to do rewrote the same file with 10. Save the choice in `tsuzuki.json` (ACCEPTANCE O5), or default to including the human chapters. Documented in the README for now.
-- **S2. A refused chapter can never be tried again.** After chapter 23 was refused on an OpenAI-only setup, adding Claude and running `translate`, `translate --retry-flagged` or `translate --from 23 --to 23 --engine claude-api` all did nothing (`src/translate/chapters.ts`, pending excludes `refused`). An owner who starts with one provider and adds the second later cannot get the one fallback retry the brief allows. Owner decision: a `--retry-refused` that sends only to engines that have not refused the chapter, never for a minors block.
-- **S3. OpenAI-only still means hand-editing JSON.** `tsuzuki init --provider openai|claude` (ACCEPTANCE O2) would remove the step. The unavailable-engine error (`src/cli/context.ts`, near line 223) could also name the config block that asked for the engine.
+- **S2. A refused chapter can never be tried again.** After chapter 23 was refused on an OpenAI-only setup, adding Claude and running `translate`, `translate --retry-flagged` or `translate --from 23 --to 23 --engine claude-api` all did nothing (`src/translate/step.ts:155`, pending excludes `refused`). An owner who starts with one provider and adds the second later cannot get the one fallback retry the brief allows. Owner decision: a `--retry-refused` that sends only to engines that have not refused the chapter, never for a minors block.
+- **S3. OpenAI-only still means hand-editing JSON.** `tsuzuki init --provider openai|claude` (ACCEPTANCE O2) would remove the step. The unavailable-engine error (`requireEngine`, `src/cli/context.ts:227`) could also name the config block that asked for the engine.
 
 ## Nice to have
 
