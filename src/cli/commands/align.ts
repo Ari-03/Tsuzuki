@@ -1,7 +1,7 @@
 // `tsuzuki align`: pair raw and human chapters, optionally checked by the cheap model.
 
 import type { AlignmentGroup, ChapterRange } from "../../core/types.ts";
-import { type AlignOverride, align, budgetGuard } from "../../knowledge/index.ts";
+import { type AlignOverride, align, BudgetReached, budgetGuard } from "../../knowledge/index.ts";
 import {
 	type Command,
 	parseFlags,
@@ -83,7 +83,7 @@ Groups set by hand or checked by --verify are kept when you run it again.
 				if (runId !== null) store.endRun(runId, "error");
 				throw error;
 			}
-			const { groups, weak, firstUntranslatedRaw, unverified, skipped } = result;
+			const { groups, weak, firstUntranslatedRaw, unverified, stoppedBy, skipped } = result;
 			const paired = groups.filter((g) => g.raw && g.human).length;
 			print(cli, `${groups.length} groups, ${paired} with both sides.`);
 			if (values.show) for (const g of groups) print(cli, `  ${describe(g)}`);
@@ -94,7 +94,9 @@ Groups set by hand or checked by --verify are kept when you run it again.
 			if (unverified > 0) {
 				print(
 					cli,
-					`Budget reached: ${unverified} groups were not checked. Raise budgetUsd in tsuzuki.json and run \`tsuzuki align --verify\` again.`,
+					stoppedBy instanceof BudgetReached
+						? `Budget reached: ${unverified} groups were not checked. Raise budgetUsd in tsuzuki.json and run \`tsuzuki align --verify\` again.`
+						: `Verifying stopped (${stoppedBy?.message ?? "the clearance changed"}): ${unverified} groups were not checked. Run \`tsuzuki align --verify\` again.`,
 				);
 			}
 			if (skipped > 0) {

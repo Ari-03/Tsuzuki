@@ -272,6 +272,7 @@ export async function writeEvalReport(
 						maxOutputTokens: JUDGE_MAX_OUTPUT_TOKENS,
 						cacheTtl: config.cacheTtl,
 						generation,
+						subjects: [raw],
 					}),
 					judge.signal,
 				);

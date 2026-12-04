@@ -161,3 +161,20 @@ Every existing stamp is NULL, so every existing artifact is stale. Flags are kep
 - Eval rows saved before a change are translated again by the next `eval`, since the judge may not see them.
 - A `--retry-flagged` run after a change goes without the "last attempt" note for rows saved before it.
 - Hand edits to glossary entries that are not `manual` are lost when learn rebuilds a stale bundle.
+
+## Addendum: refusals
+
+Round 5 (A24 to A30) found refusals naming minors handled in each caller, each with its own idea of what to flag. They now go through one place, the gate, and the events table above gains two rows.
+
+| Event | Where | Reason text saved in `meta.clearance_reason` |
+|---|---|---|
+| A refusal naming minors flags the request's `subjects` | `blockForMinors` | `raw chapters N, M were flagged for sexual content involving minors` |
+| A flag spreads to a clean copy of the same text at another index | `saveNotes`, `blockForMinors` | the same reason, naming every chapter that lost clean notes |
+
+- **One stamp, one subject list.** `EngineRequest.subjects` is required next to `generation`: the raw ranges whose text, or whose paired human text, the request carries. The gate matches a refusal naming minors, or an `ok` reply to a JSON request that names minors and is not the schema's object (never a `truncated` one), and calls `blockForMinors(subjects, refusalKey, model)` through `recordMinorsRefusal` before it returns the result. That one transaction records the prompt in `refused_prompts`, flags every subject, and raises the counter once when any chapter lost clean notes. A failed write becomes `clearance-changed`, so the run pauses instead of retrying the refused request. Callers no longer flag anything; translate's plain-text check is the only other caller of `recordMinorsRefusal`.
+- **Refused prompts.** Before each attempt the gate also rejects with `clearance-changed` a request whose `refusalKey` (sha256 of prefix and body, without the model choice) is in `refused_prompts`, so the exact prompt is never sent again, on any choice and whatever the generation, and a request whose subjects include a blocked chapter.
+- **Blocks belong to the text.** Notes that are not clean record the text's sha256 in `blocked_texts` when they land, and every other raw chapter with that text is flagged in the same transaction. Clean notes for a blocked text are saved flagged.
+- **align --set.** A changed alignment is saved, and the counter raised, before `--verify` builds anything to send.
+- **Schema 4** adds `refused_prompts` and backfills `blocked_texts` from existing flags, raising the counter only when a clean copy was flagged.
+
+Declined (A28): a translate refusal flags only the target chapter, not its context (examples, the previous tail, summaries). A request-level refusal cannot be pinned on one context source, and flagging all of them would block chapters that passed their own check. This is an owner decision, recorded in ARCHITECTURE section 10.

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Workspace } from "../core/store.ts";
-import type { Chapter, Side } from "../core/types.ts";
+import type { Chapter, GlossaryEntry, Side } from "../core/types.ts";
 import { EngineError, type EngineRequest } from "../engines/engine.ts";
 import type { FakeReply } from "../engines/fake.ts";
 import { align, BudgetReached, budgetGuard, NOTES_SCHEMA, SAME_SCHEMA } from "./index.ts";
@@ -17,7 +17,14 @@ const humanLength = (n: number, share = 1) => Math.round(rawLength(n) * 1.3 * sh
 
 function chapter(side: Side, index: number, title: string, length: number): Chapter {
 	const sentence = side === "raw" ? "王明在山上修炼。" : "Wang Ming trained on the mountain. ";
-	return { side, index, title, text: filler(sentence, length), sourceRef: "", sha256: "" };
+	return {
+		side,
+		index,
+		title,
+		text: filler(sentence, length),
+		sourceRef: "",
+		sha256: `${side}-${index}`,
+	};
 }
 
 // Raw 3 is split into human 3-4, raw 5-6 are merged into human 6; raw 8 is untranslated.
@@ -148,7 +155,26 @@ describe("align", () => {
 		});
 		expect(fake.calls).toHaveLength(0);
 		expect(result.unverified).toBe(3);
+		expect(result.stoppedBy).toBeInstanceOf(BudgetReached);
 		expect(workspace.store.getAlignment()).toEqual(result.groups);
+	});
+
+	test("verify stopped by a clearance change says so, not that the budget ran out", async () => {
+		const runId = workspace.store.startRun("align");
+		const changed = new EngineError("clearance-changed", "raw chapter 3 was flagged", {
+			engine: "claude-api",
+		});
+		const engines = () =>
+			({
+				kind: "ready",
+				engine: { id: "claude-api", complete: () => Promise.reject(changed) },
+			}) as const;
+		const result = await align(workspace, {
+			verify: { engines, runId, signal: new AbortController().signal },
+			overrides: [],
+		});
+		expect(result.unverified).toBe(3);
+		expect(result.stoppedBy).toBe(changed);
 	});
 
 	test("verify never sends a group whose raw chapter is flagged for minors", async () => {
@@ -273,6 +299,45 @@ describe("align", () => {
 				overrides: [{ raw: { from: 7, to: 9 }, human: { from: 7, to: 7 } }],
 			}),
 		).rejects.toThrow(/outside/);
+	});
+
+	test("A29: --set with --verify commits the new ranges before it sends anything", async () => {
+		await align(workspace, { verify: null, overrides: [] });
+		const entry: GlossaryEntry = {
+			source: "王明",
+			rendering: "Wang Ming",
+			type: "character",
+			gender: "male",
+			aliases: [],
+			status: "locked",
+			origin: "human",
+			acceptedRenderings: [],
+			reading: null,
+			allowShort: false,
+			chapterCount: 3,
+			firstSeen: 3,
+			note: null,
+		};
+		const before = workspace.store.clearance();
+		workspace.saveLearned({ glossary: { version: 1, sourceLang: "zh", entries: [entry] } }, before);
+		const runId = workspace.store.startRun("align");
+		const { fake, engines } = fakeProvider({ respond: answering() }, workspace.store);
+		const signal = new AbortController().signal;
+		const result = await align(workspace, {
+			verify: { engines, runId, signal },
+			overrides: [{ raw: { from: 3, to: 4 }, human: { from: 3, to: 5 } }],
+		});
+		const after = workspace.store.clearance();
+		expect(after).toBe(before + 1);
+		expect(fake.calls.length).toBeGreaterThan(0);
+		for (const call of fake.calls) {
+			expect(call.generation).toBe(after);
+			// The glossary was learned through the old pairing, so the content check goes without it.
+			expect(call.prefix).not.toContain("Wang Ming");
+		}
+		expect(result.groups.at(-1)?.method).toBe("verified");
+		expect(workspace.store.getAlignment()).toEqual(result.groups);
+		expect(workspace.store.clearance()).toBe(after);
 	});
 
 	test("a manual group survives a later plain align, and two --set runs keep both", async () => {

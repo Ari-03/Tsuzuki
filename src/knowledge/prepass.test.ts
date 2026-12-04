@@ -181,9 +181,15 @@ describe("prepassStep", () => {
 	});
 
 	test("a refusal that names minors sets the minors flag", async () => {
-		const { engines } = fakeProvider({
-			respond: (): FakeReply => ({ kind: "refusal", category: "sexual content involving minors" }),
-		});
+		const { engines } = fakeProvider(
+			{
+				respond: (): FakeReply => ({
+					kind: "refusal",
+					category: "sexual content involving minors",
+				}),
+			},
+			workspace.store,
+		);
 		const step = prepassStep(workspace, engines, workspace.store.startRun("prepass"), {
 			from: 12,
 			to: 12,

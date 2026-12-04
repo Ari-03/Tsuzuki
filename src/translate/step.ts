@@ -22,6 +22,7 @@ import {
 	type EngineProvider,
 	type EngineResult,
 } from "../engines/engine.ts";
+import { recordMinorsRefusal } from "../engines/gate.ts";
 import { writeChapterFile } from "../ingest/index.ts";
 import {
 	currentLearned,
@@ -238,7 +239,14 @@ export function translateStep(
 		});
 		const expectedChars = [...stripRuby(chapter.text).trim()].length * lengthRatio;
 
-		// One call. Retries, and the clearance check before each attempt, live in the gate.
+		// A refusal that names minors is final: no fallback, and the chapter is saved as blocked.
+		const minorsRefusal = (r: EngineResult) => {
+			const refusal = refusalOf(r, expectedChars);
+			return refusal !== null && MINORS_REFUSAL.test(r.kind === "ok" ? r.text : refusal);
+		};
+
+		// One call. Retries, the clearance check before each attempt and the flag a refusal naming
+		// minors sets live in the gate; a refusal written as plain text is flagged here, the same way.
 		const call = async (engineChoice: ModelChoice, engine: Engine) => {
 			try {
 				const request = requestFor(engineChoice, {
@@ -249,9 +257,11 @@ export function translateStep(
 					maxOutputTokens: config.maxOutputTokens,
 					cacheTtl: config.cacheTtl,
 					generation,
+					subjects: [{ from: chapter.index, to: chapter.index }],
 				});
 				const result = await engine.complete(request, signal);
 				results.push(result);
+				if (minorsRefusal(result)) recordMinorsRefusal(store, request, result);
 				return result;
 			} catch (error) {
 				// Calls already answered were billed; keep them in the ledger even though nothing is saved.
@@ -264,11 +274,6 @@ export function translateStep(
 			}
 		};
 
-		// A refusal that names minors is final: no fallback, and the chapter is saved as blocked.
-		const minorsRefusal = (r: EngineResult) => {
-			const refusal = refusalOf(r, expectedChars);
-			return refusal !== null && MINORS_REFUSAL.test(r.kind === "ok" ? r.text : refusal);
-		};
 		const primary = await call(choice, readyEngine(engines, choice.engine));
 		let result = primary;
 		const fallbackChoice = config.fallback;
@@ -282,18 +287,9 @@ export function translateStep(
 			if (fallback.kind === "ready") result = await call(fallbackChoice, fallback.engine);
 		}
 
-		if (results.some(minorsRefusal)) {
-			// Flag the notes like the prepass would, which raises the clearance generation, so
-			// nothing built before this reaches another request until learn and prepass rebuild.
-			const now = store.getNotes(chapter.index);
-			if (now && !now.contentFlags.minorsInSexualContent) {
-				store.saveNotes({
-					...now,
-					contentFlags: { ...now.contentFlags, minorsInSexualContent: true },
-				});
-			}
-			return saveBlocked("minors-in-sexual-content", result);
-		}
+		// `call` flagged the chapter, which raised the clearance generation, so nothing built
+		// before this reaches another request until learn and prepass rebuild.
+		if (results.some(minorsRefusal)) return saveBlocked("minors-in-sexual-content", result);
 
 		const totals = totalsOf(result);
 		if (result.kind === "refusal" || refusalOf(result, expectedChars) !== null) {

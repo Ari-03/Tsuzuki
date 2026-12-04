@@ -2,14 +2,16 @@
 // temp workspace, a fake engine behind an EngineProvider, and a way to run a
 // Step without the run controller. Used only by *.test.ts files.
 
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Job, Step } from "../core/run.ts";
-import type { Workspace } from "../core/store.ts";
+import type { Store, Workspace } from "../core/store.ts";
 import type { AlignmentGroup, Chapter, Side, SourceLang, Term } from "../core/types.ts";
 import type { EngineProvider } from "../engines/engine.ts";
 import { createFakeEngine, type FakeEngineOptions } from "../engines/fake.ts";
+import { clearanceGate } from "../engines/gate.ts";
 import { initWorkspace } from "../store/index.ts";
 
 /** A temp workspace and a cleanup function. */
@@ -28,15 +30,16 @@ export function tempWorkspace(sourceLang: SourceLang): {
 	};
 }
 
-/** A chapter with paragraphs joined by blank lines. */
+/** A chapter with paragraphs joined by blank lines, hashed like an import. */
 export function chapter(side: Side, index: number, title: string, paras: string[]): Chapter {
+	const text = paras.join("\n\n");
 	return {
 		side,
 		index,
 		title,
-		text: paras.join("\n\n"),
+		text,
 		sourceRef: `${side}-${index}`,
-		sha256: "",
+		sha256: createHash("sha256").update(text).digest("hex"),
 	};
 }
 
@@ -128,10 +131,15 @@ export function oneToOneBook(workspace: Workspace, count: number, extraRaw = 0):
 	workspace.store.saveAlignment(groups);
 }
 
-/** A fake engine and a provider that serves it for every engine id. */
-export function fakeProvider(options: FakeEngineOptions = {}) {
+/**
+ * A fake engine and a provider that serves it for every engine id. With
+ * `store`, the provider goes through the clearance gate (no backoff), as the
+ * CLI's does.
+ */
+export function fakeProvider(options: FakeEngineOptions = {}, store?: Store) {
 	const fake = createFakeEngine(options);
-	const engines: EngineProvider = () => ({ kind: "ready", engine: fake });
+	const ungated: EngineProvider = () => ({ kind: "ready", engine: fake });
+	const engines = store ? clearanceGate(ungated, store, 0) : ungated;
 	return { fake, engines };
 }
 

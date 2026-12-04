@@ -13,6 +13,7 @@ const request: EngineRequest = {
 	maxOutputTokens: 1_000,
 	cacheTtl: "short",
 	generation: 1,
+	subjects: [],
 };
 
 test("the first call writes the prefix to the cache and the next reads it", async () => {

@@ -11,7 +11,7 @@ import {
 } from "../context.ts";
 import { reportOutcome, runStep } from "../run-step.ts";
 
-/** Builds learned/ from the aligned pairs before the holdout. */
+/** Builds learned/ from the aligned pairs before the holdout. `--holdout` is saved to tsuzuki.json. */
 export const learnCommand: Command = {
 	name: "learn",
 	summary: "Build the glossary, style guide, examples and voices",
@@ -21,7 +21,8 @@ Learns from the aligned chapter pairs, leaving out the last <n> pairs for \`tsuz
 Writes learned/glossary.json, style-guide.md, examples.json, voices.json and stats.json.
 Shows the status line and accepts the key controls; run it again to resume.
 
-  --holdout <n>       Pairs held out for the eval (default: holdout in tsuzuki.json)`,
+  --holdout <n>       Pairs held out for the eval (default: holdout in tsuzuki.json); saved
+                      to tsuzuki.json, so later runs keep the same split`,
 	async run(args, cli) {
 		const { values } = parseFlags(args, { holdout: { type: "string" } });
 		const holdoutFlag = intFlag(values.holdout, "holdout", 0);
@@ -39,6 +40,10 @@ Shows the status line and accepts the key controls; run it again to resume.
 			const outcome = await runStep(
 				(runId, engines) => {
 					const step = learnStep(workspace, engines, runId, { holdout });
+					// The split is now recorded, so a bare `tsuzuki learn` (as a pause asks for) keeps it.
+					if (holdout !== workspace.config.holdout) {
+						workspace.saveConfig({ ...workspace.config, holdout });
+					}
 					built = step;
 					return step;
 				},

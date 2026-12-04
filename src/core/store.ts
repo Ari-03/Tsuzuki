@@ -73,12 +73,27 @@ export interface Store {
 	getAlignment(): AlignmentGroup[];
 
 	/**
-	 * Saves a chapter's notes. Raises the clearance generation when clean notes
-	 * are replaced by notes that are not clean (flagged or check refused). Throws
-	 * when clean notes would replace notes that are not: only a reimport with
-	 * text never flagged clears a flag.
+	 * Saves a chapter's notes. Notes that are not clean (flagged or check
+	 * refused) record the chapter's text hash as blocked and flag every other
+	 * raw chapter with the same text, in the same transaction; clean notes for
+	 * a text once blocked are saved with that text's flags instead. Raises the
+	 * clearance generation when any chapter's clean notes became not clean.
+	 * Throws when clean notes would replace notes that are not: only a reimport
+	 * with text never flagged clears a flag.
 	 */
 	saveNotes(notes: ChapterNotes): void;
+	/**
+	 * Records a refusal naming minors, in one transaction: flags every raw
+	 * chapter of `subjects` for minors (creating notes where there are none),
+	 * with the same text-hash spreading as `saveNotes`, records `refusalKey`
+	 * (the prompt's hash, `refusalKey` in engines/call.ts) as refused, and
+	 * raises the generation once when any chapter lost clean notes; flagging
+	 * only unchecked or already blocked chapters raises nothing. Called through
+	 * `recordMinorsRefusal` (engines/gate.ts).
+	 */
+	blockForMinors(subjects: ChapterRange[], refusalKey: string, model: string): void;
+	/** True when a prompt with this `refusalKey` was refused for naming minors. */
+	isRefusedPrompt(refusalKey: string): boolean;
 	getNotes(rawIndex: number): ChapterNotes | null;
 	listNotes(range?: ChapterRange): ChapterNotes[];
 

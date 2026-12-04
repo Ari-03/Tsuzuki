@@ -25,9 +25,10 @@ import {
 /**
  * Schema version this code writes. A database with a newer one is refused; an
  * older one is upgraded on open. 3 replaced the notes' basis with clearance
- * stamps (ADR 0001).
+ * stamps (ADR 0001). 4 added the refused prompts and records blocked texts
+ * when a flag lands.
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /** Meta keys only the store writes; `setMeta` refuses them. */
 const RESERVED_META = new Set(["clearance_generation", "clearance_reason", "holdout_raw_from"]);
@@ -50,9 +51,12 @@ CREATE TABLE IF NOT EXISTS chapter_notes (
   terms_json TEXT NOT NULL, flags_json TEXT NOT NULL,
   model TEXT NOT NULL, created_at TEXT NOT NULL,
   generation INTEGER, prompt_hash TEXT);
--- Raw texts once flagged or refused, so a reimport of the same text is blocked again.
+-- Raw texts once flagged or refused, so the same text at any index, now or reimported, is blocked too.
 CREATE TABLE IF NOT EXISTS blocked_texts (
   sha256 TEXT PRIMARY KEY, flags_json TEXT NOT NULL, model TEXT NOT NULL);
+-- Prompts (refusalKey: prefix and body) refused for naming minors; the clearance gate never sends one again.
+CREATE TABLE IF NOT EXISTS refused_prompts (
+  prompt_hash TEXT PRIMARY KEY, model TEXT NOT NULL, created_at TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL,
@@ -181,10 +185,23 @@ export function openStore(path: string): Store {
 			const setMeta = db.query<unknown, Bindings>(
 				"INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value)",
 			);
+			const from = found ? Number(found.value) : null;
 			db.transaction(() => {
 				db.run(SCHEMA);
-				if (found) upgrade(db);
-				setMeta.run({ key: "clearance_generation", value: "1" });
+				if (from !== null && from < 3) upgradeTo3(db);
+				// Schema 3 keeps its generation, raised when the upgrade flagged a clean chapter.
+				const flagged = from !== null && upgradeTo4(db);
+				if (from === null || from < 3) {
+					setMeta.run({ key: "clearance_generation", value: "1" });
+				} else if (flagged) {
+					db.run(
+						"UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'clearance_generation'",
+					);
+					setMeta.run({
+						key: "clearance_reason",
+						value: "raw chapters with the same text as a blocked chapter were flagged",
+					});
+				}
 				setMeta.run({ key: "schema_version", value: String(SCHEMA_VERSION) });
 			})();
 		}
@@ -200,7 +217,7 @@ export function openStore(path: string): Store {
  * terms keyed by group and the learned stamp dropped, and the reason recorded.
  * Every existing stamp is NULL, so every derived artifact is stale; flags are kept.
  */
-function upgrade(db: Database): void {
+function upgradeTo3(db: Database): void {
 	const columnsOf = (table: string) =>
 		db
 			.query<{ name: string }, Bindings>(`PRAGMA table_info(${table})`)
@@ -222,6 +239,36 @@ function upgrade(db: Database): void {
 	db.run(
 		"INSERT OR REPLACE INTO meta (key, value) VALUES ('clearance_reason', 'this novel folder was last used by an older Tsuzuki')",
 	);
+}
+
+// SQL true when a notes row (alias n) is not clean.
+const NOT_CLEAN =
+	"(IFNULL(json_extract(n.flags_json, '$.minorsInSexualContent'), 0) OR IFNULL(json_extract(n.flags_json, '$.checkRefused'), 0))";
+
+/**
+ * Any schema → 4 (`refused_prompts` comes with SCHEMA): blocked texts are now
+ * recorded when a flag lands, so the hash of every raw chapter whose notes are
+ * not clean is recorded, and every other raw chapter with that text gets its
+ * flags. Returns true when one of those had clean notes.
+ */
+function upgradeTo4(db: Database): boolean {
+	db.run(
+		`INSERT OR IGNORE INTO blocked_texts (sha256, flags_json, model)
+		 SELECT c.sha256, n.flags_json, n.model FROM chapter_notes n
+		 JOIN chapters c ON c.side = 'raw' AND c.idx = n.raw_idx WHERE ${NOT_CLEAN}`,
+	);
+	const { changes } = db.run(
+		`UPDATE chapter_notes AS n SET summary = '', terms_json = '[]', flags_json = b.flags_json,
+		   model = b.model, generation = NULL, prompt_hash = NULL
+		 FROM chapters c JOIN blocked_texts b ON b.sha256 = c.sha256
+		 WHERE c.side = 'raw' AND c.idx = n.raw_idx AND NOT ${NOT_CLEAN}`,
+	);
+	db.query<unknown, Bindings>(
+		`INSERT OR IGNORE INTO chapter_notes (raw_idx, summary, terms_json, flags_json, model, created_at)
+		 SELECT c.idx, '', '[]', b.flags_json, b.model, $now FROM chapters c
+		 JOIN blocked_texts b ON b.sha256 = c.sha256 WHERE c.side = 'raw'`,
+	).run({ now: new Date().toISOString() });
+	return changes > 0;
 }
 
 function createStore(db: Database): Store {
@@ -279,6 +326,94 @@ function createStore(db: Database): Store {
 		return row ? toNotes(row) : null;
 	};
 
+	const insertNotes = (notes: ChapterNotes) =>
+		exec(
+			`INSERT OR REPLACE INTO chapter_notes (raw_idx, summary, terms_json, flags_json, model, created_at, generation, prompt_hash)
+			 VALUES ($rawIdx, $summary, $terms, $flags, $model, $createdAt, $generation, $promptHash)`,
+			{
+				rawIdx: notes.rawIndex,
+				summary: notes.summary,
+				terms: JSON.stringify(notes.terms),
+				flags: JSON.stringify(notes.contentFlags),
+				model: notes.model,
+				createdAt: now(),
+				generation: notes.generation,
+				promptHash: notes.promptHash,
+			},
+		);
+	const rawHash = (rawIdx: number) =>
+		db
+			.query<{ sha256: string }, Bindings>(
+				"SELECT sha256 FROM chapters WHERE side = 'raw' AND idx = $rawIdx",
+			)
+			.get({ rawIdx })?.sha256 ?? null;
+	const blockedFlags = (sha256: string): ContentFlags | null => {
+		const row = db
+			.query<{ flags_json: string }, Bindings>(
+				"SELECT flags_json FROM blocked_texts WHERE sha256 = $sha256",
+			)
+			.get({ sha256 });
+		return row ? JSON.parse(row.flags_json) : null;
+	};
+
+	// Records `sha256` as blocked with `flags`; a minors record is never replaced by a refused check.
+	const recordBlocked = (sha256: string, flags: ContentFlags, model: string) =>
+		exec(
+			`INSERT INTO blocked_texts VALUES ($sha256, $flags, $model)
+			 ON CONFLICT (sha256) DO UPDATE SET flags_json = excluded.flags_json, model = excluded.model
+			 WHERE NOT IFNULL(json_extract(blocked_texts.flags_json, '$.minorsInSexualContent'), 0)`,
+			{ sha256, flags: JSON.stringify(flags), model },
+		);
+
+	// Saves notes inside the caller's transaction (A24). Clean notes for a text once blocked are
+	// saved with its flags. Notes that are not clean record the text as blocked (`recordBlocked`)
+	// and flag every other raw chapter with that text that is
+	// still clean or unchecked. Returns the raw chapters whose clean notes this replaced.
+	const writeNotes = (notes: ChapterNotes): number[] => {
+		const stored = getNotes(notes.rawIndex);
+		if (stored && !isClean(stored) && isClean(notes)) {
+			throw new Error(
+				`Raw chapter ${notes.rawIndex} is blocked; its notes clear only when its text is reimported changed`,
+			);
+		}
+		const sha256 = rawHash(notes.rawIndex);
+		const known = sha256 === null ? null : blockedFlags(sha256);
+		const saved =
+			isClean(notes) && known ? { ...notes, summary: "", terms: [], contentFlags: known } : notes;
+		insertNotes(saved);
+		const lost = isClean(stored) && !isClean(saved) ? [notes.rawIndex] : [];
+		if (sha256 === null || isClean(saved)) return lost;
+		recordBlocked(sha256, saved.contentFlags, saved.model);
+		const copies = db
+			.query<{ idx: number }, Bindings>(
+				"SELECT idx FROM chapters WHERE side = 'raw' AND sha256 = $sha256 AND idx != $rawIdx",
+			)
+			.all({ sha256, rawIdx: notes.rawIndex });
+		for (const { idx } of copies) {
+			const copy = getNotes(idx);
+			if (copy && !isClean(copy)) continue;
+			insertNotes({
+				rawIndex: idx,
+				summary: "",
+				terms: [],
+				contentFlags: saved.contentFlags,
+				model: saved.model,
+				generation: null,
+				promptHash: null,
+			});
+			if (copy) lost.push(idx);
+		}
+		return lost;
+	};
+	// The clause a raise for `lost` saves as its reason.
+	const lostReason = (lost: number[], minors: boolean) => {
+		const chapters =
+			lost.length === 1 ? `raw chapter ${lost[0]}` : `raw chapters ${lost.join(", ")}`;
+		return minors
+			? `${chapters} ${lost.length === 1 ? "was" : "were"} flagged for sexual content involving minors`
+			: `the content check of ${chapters} was refused`;
+	};
+
 	const getAlignment = (): AlignmentGroup[] =>
 		db
 			.query<AlignmentRow, Bindings>("SELECT * FROM alignment ORDER BY pos")
@@ -313,13 +448,7 @@ function createStore(db: Database): Store {
 			if (side === "raw") {
 				for (const { idx: rawIdx, sha256 } of changed) {
 					const notes = getNotes(rawIdx);
-					if (notes && !isClean(notes)) {
-						exec("INSERT OR REPLACE INTO blocked_texts VALUES ($sha256, $flags, $model)", {
-							sha256,
-							flags: JSON.stringify(notes.contentFlags),
-							model: notes.model,
-						});
-					}
+					if (notes && !isClean(notes)) recordBlocked(sha256, notes.contentFlags, notes.model);
 					exec("DELETE FROM chapter_notes WHERE raw_idx = $rawIdx", { rawIdx });
 					const stale =
 						"UPDATE translations SET is_current = 0 WHERE raw_idx = $rawIdx AND is_current = 1";
@@ -408,34 +537,52 @@ function createStore(db: Database): Store {
 
 		// A flag never clears here, and a chapter that loses its clearance raises the generation.
 		saveNotes: db.transaction((notes: ChapterNotes) => {
-			const stored = getNotes(notes.rawIndex);
-			if (stored && !isClean(stored) && isClean(notes)) {
-				throw new Error(
-					`Raw chapter ${notes.rawIndex} is blocked; its notes clear only when its text is reimported changed`,
-				);
+			const lost = writeNotes(notes);
+			if (lost.length > 0) {
+				const minors = getNotes(notes.rawIndex)?.contentFlags.minorsInSexualContent === true;
+				bump(lostReason(lost, minors));
 			}
-			if (isClean(stored) && !isClean(notes)) {
-				bump(
-					notes.contentFlags.minorsInSexualContent
-						? `raw chapter ${notes.rawIndex} was flagged for sexual content involving minors`
-						: `the content check of raw chapter ${notes.rawIndex} was refused`,
-				);
-			}
-			exec(
-				`INSERT OR REPLACE INTO chapter_notes (raw_idx, summary, terms_json, flags_json, model, created_at, generation, prompt_hash)
-				 VALUES ($rawIdx, $summary, $terms, $flags, $model, $createdAt, $generation, $promptHash)`,
-				{
-					rawIdx: notes.rawIndex,
-					summary: notes.summary,
-					terms: JSON.stringify(notes.terms),
-					flags: JSON.stringify(notes.contentFlags),
-					model: notes.model,
-					createdAt: now(),
-					generation: notes.generation,
-					promptHash: notes.promptHash,
-				},
-			);
 		}),
+
+		blockForMinors: db.transaction(
+			(subjects: ChapterRange[], refusalKey: string, model: string) => {
+				exec("INSERT OR IGNORE INTO refused_prompts VALUES ($refusalKey, $model, $at)", {
+					refusalKey,
+					model,
+					at: now(),
+				});
+				const lost = new Set<number>();
+				for (const { from, to } of subjects) {
+					for (let rawIndex = from; rawIndex <= to; rawIndex++) {
+						if (rawHash(rawIndex) === null) continue;
+						const stored = getNotes(rawIndex);
+						const flagged = writeNotes({
+							rawIndex,
+							summary: "",
+							terms: [],
+							contentFlags: {
+								sexualContent: stored?.contentFlags.sexualContent ?? "none",
+								minorsInSexualContent: true,
+								checkRefused: false,
+							},
+							model,
+							generation: null,
+							promptHash: null,
+						});
+						for (const index of flagged) lost.add(index);
+					}
+				}
+				const sorted = [...lost].sort((a, b) => a - b);
+				if (sorted.length > 0) bump(lostReason(sorted, true));
+			},
+		),
+
+		isRefusedPrompt: (refusalKey) =>
+			db
+				.query<{ found: number }, Bindings>(
+					"SELECT 1 AS found FROM refused_prompts WHERE prompt_hash = $refusalKey",
+				)
+				.get({ refusalKey })?.found === 1,
 
 		getNotes,
 

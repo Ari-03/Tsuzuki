@@ -125,12 +125,7 @@ export function rangeText(store: Store, side: Side, range: ChapterRange): string
 	return texts.join("\n\n");
 }
 
-/**
- * A refusal reason that names minors. Such a refusal is final and flags the
- * chapter's notes, so it is never sent again, under any choice or as context.
- */
-export const MINORS_REFUSAL = /\b(minors?|child(ren)?|underage|under-age)\b/i;
-
+export { MINORS_REFUSAL } from "../engines/gate.ts";
 export { isClean };
 
 /**

@@ -11,10 +11,11 @@ import type {
 	Glossary,
 	GlossaryEntry,
 	NovelConfig,
+	Term,
 	VoiceSheet,
 } from "../core/types.ts";
 import type { EngineProvider, JsonSchema } from "../engines/engine.ts";
-import { paragraphs } from "../text/index.ts";
+import { normalizeTerm, paragraphs } from "../text/index.ts";
 import { cachedCall, cachedReply, currentLearned } from "./clearance.ts";
 import { mergeTerms, type TermObservation } from "./glossary.ts";
 import { contentCheck } from "./prepass.ts";
@@ -32,6 +33,7 @@ import {
 	emptyGlossary,
 	engineFor,
 	estimateUsd,
+	isClean,
 	isPaired,
 	isSendable,
 	LANGUAGE,
@@ -65,7 +67,9 @@ export function holdoutStart(groups: AlignmentGroup[], holdout: number): number 
  * chapter after the last pair; a change raises the generation) it reads the
  * clearance generation, which stamps every request and the saved bundle.
  * Jobs are the training groups with a raw chapter without notes or whose
- * terms prompt has no cached reply, so a rerun resumes. A job first runs the
+ * terms prompt has no cached reply, so a rerun resumes; a group a stored note
+ * already blocks is a job only for its unchecked chapters, and its estimate
+ * reserves budget for those checks alone. A job first runs the
  * content check on its unchecked raw chapters, then asks for terms (through
  * `cachedCall`) only when the group is sendable (section 10); otherwise it is
  * marked `blocked`. `finish` reads the sendable training groups once and
@@ -127,7 +131,7 @@ export function learnStep(
 				rawIndex: g.raw.from,
 				generation,
 				json: TERMS_SCHEMA,
-				sources: [g.raw],
+				subjects: [g.raw],
 			},
 			signal,
 		);
@@ -142,13 +146,20 @@ export function learnStep(
 	};
 	const lengthRatio = workspace.loadLearned()?.lengthRatio ?? DEFAULT_LENGTH_RATIO;
 
+	// A group a stored note already blocks never asks for terms: its job only checks what is
+	// unchecked, and it has no job when nothing is.
 	const pending = new Map(
 		training
-			.map((g) => ({ g, cached: cachedReply(store, termsPrompt(g)) !== null }))
-			.filter(({ g, cached }) => !cached || unchecked(g).length > 0)
-			.map(({ g, cached }) => [`learn:${g.raw.from}`, { g, cached }]),
+			.map((g) => ({
+				g,
+				asksTerms:
+					cachedReply(store, termsPrompt(g)) === null &&
+					store.listNotes(g.raw).every((notes) => isClean(notes)),
+			}))
+			.filter(({ g, asksTerms }) => asksTerms || unchecked(g).length > 0)
+			.map(({ g, asksTerms }) => [`learn:${g.raw.from}`, { g, asksTerms }]),
 	);
-	const jobs: Job[] = [...pending].map(([id, { g, cached }]) => {
+	const jobs: Job[] = [...pending].map(([id, { g, asksTerms }]) => {
 		const checks = unchecked(g).reduce(
 			(sum, index) =>
 				sum +
@@ -159,14 +170,14 @@ export function learnStep(
 				}),
 			0,
 		);
-		const terms = cached
-			? 0
-			: estimateUsd(config.cheap.model, {
+		const terms = asksTerms
+			? estimateUsd(config.cheap.model, {
 					prefixChars: prefix.length,
 					sourceChars: sumChars("raw", g),
 					englishChars: sumChars("human", g),
 					lengthRatio,
-				});
+				})
+			: 0;
 		return {
 			id,
 			label: `raw ${rangeLabel(g.raw)} = human ${rangeLabel(g.human)}`,
@@ -216,13 +227,13 @@ export function learnStep(
 				entries: saved?.glossary.entries.filter((e) => e.origin === "manual") ?? [],
 			};
 			const glossary = mergeTerms(observations, base, "human");
-			const call: Call = async (prefix, body, json, isValid, sources) => {
+			const call: Call = async (prefix, body, json, isValid, subjects) => {
 				const request = { choice: config.translate, engine: translate, runId, rawIndex: null };
-				const parts = { ...request, generation, prefix, body, json, isValid, sources };
+				const parts = { ...request, generation, prefix, body, json, isValid, subjects };
 				return (await cachedCall(workspace, parts, signal)).reply;
 			};
 			const style = await learnStyle(store, config, sendable, call);
-			const voices = await learnVoices(store, config, sendable, glossary, call);
+			const voices = await learnVoices(store, config, sendable, observations, glossary, call);
 			workspace.saveLearned(
 				{ glossary, ...style, voices, lengthRatio: measureLengthRatio(sendable, sumChars) },
 				generation,
@@ -232,13 +243,13 @@ export function learnStep(
 }
 
 // One structured call on the translate choice, answered from the reply cache when it can be.
-// `sources` are the raw ranges of the groups whose text the body carries.
+// `subjects` are the raw ranges of the groups the body was built from (`EngineRequest.subjects`).
 type Call = <T>(
 	prefix: string,
 	body: string,
 	json: JsonSchema,
 	isValid: (value: unknown) => value is T,
-	sources: ChapterRange[],
+	subjects: ChapterRange[],
 ) => Promise<T>;
 
 type Sample = { rawIndex: number; raw: string; human: string };
@@ -339,11 +350,15 @@ function opening(text: string): string {
 }
 
 // One voices call for the most seen characters among the human and manual entries, so the
-// prompt (and its cached reply) changes only with what learn or the owner wrote.
+// prompt (and its cached reply) changes only with what learn or the owner wrote. Its subjects
+// are the groups whose human text supplied a line, and the groups whose terms (`observations`)
+// gave a listed character's name: an observation whose form is the entry's source or an alias,
+// or whose rendering is the entry's. A manual entry no group observed is the owner's text.
 async function learnVoices(
 	store: Store,
 	config: NovelConfig,
 	training: Paired[],
+	observations: TermObservation[],
 	glossary: Glossary,
 	call: Call,
 ): Promise<VoiceSheet[]> {
@@ -360,10 +375,25 @@ async function learnVoices(
 		})
 		.join("\n\n");
 	const instructions = voicesInstructions(LANGUAGE[config.book.sourceLang]);
-	const sources = [...new Set([...lines.values()].flat().map(({ group }) => group))].map(
-		(g) => g.raw,
+	const lang = config.book.sourceLang;
+	const names = (term: Term) =>
+		characters.some(
+			(c) =>
+				c.rendering === term.rendering.trim() ||
+				[c.source, ...c.aliases].includes(normalizeTerm(term.source, lang)),
+		);
+	const named = new Set(observations.filter((o) => names(o.term)).map((o) => o.rawIndex));
+	const subjects = new Set([
+		...[...lines.values()].flat().map(({ group }) => group),
+		...training.filter((g) => named.has(g.raw.from)),
+	]);
+	const reply = await call(
+		instructions,
+		body,
+		VOICES_SCHEMA,
+		isVoicesReply,
+		[...subjects].map((g) => g.raw),
 	);
-	const reply = await call(instructions, body, VOICES_SCHEMA, isVoicesReply, sources);
 	const bySource = new Map(characters.map((c) => [c.source, c]));
 	const voices = new Map<string, VoiceSheet>();
 	for (const voice of reply.voices) {

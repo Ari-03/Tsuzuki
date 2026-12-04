@@ -33,6 +33,7 @@ const request = (purpose: Purpose = "translate") => ({
 	maxOutputTokens: 100,
 	cacheTtl: "short" as const,
 	generation: store.clearance(),
+	subjects: [{ from: 1, to: 1 }],
 });
 
 // The gated engine over one fake, with no backoff.

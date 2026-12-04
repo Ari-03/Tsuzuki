@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { EngineId } from "../core/types.ts";
+import type { ChapterRange, EngineId } from "../core/types.ts";
 import {
 	isNotesReply,
 	isStyleReply,
@@ -13,6 +13,9 @@ import {
 } from "../knowledge/index.ts";
 import { EngineError, type JsonSchema } from "./engine.ts";
 import { createEngine, FAKE_ENGINE_WARNING, FAKE_TEXT, hasAntProfile } from "./factory.ts";
+
+// The requests below carry no chapter.
+const noSubjects: ChapterRange[] = [];
 
 // A temp folder for one test, removed afterwards.
 function withTempDir(run: (dir: string) => void | Promise<void>) {
@@ -93,6 +96,7 @@ describe("TSUZUKI_ENGINE=fake", () => {
 			maxOutputTokens: 100,
 			cacheTtl: "short",
 			generation: 1,
+			subjects: noSubjects,
 		}) as const;
 
 	// The only in-process fake-mode test, because the warning is once per process.
@@ -180,6 +184,7 @@ describe("bare adapters", () => {
 		maxOutputTokens: 100,
 		cacheTtl: "short",
 		generation: 1,
+		subjects: noSubjects,
 	} as const;
 
 	test("a 429 insufficient_quota surfaces after one request", async () => {

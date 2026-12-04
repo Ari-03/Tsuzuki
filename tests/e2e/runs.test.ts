@@ -581,6 +581,30 @@ describe("clearance generation (ADR 0001)", () => {
 		expect(reports).toEqual([]);
 	});
 
+	test("A32: a bare learn after a pause keeps the split an earlier --holdout chose", async () => {
+		const novel = await novelWithLearned();
+		const split = () => {
+			const db = new Database(join(novel, "tsuzuki.db"), { readonly: true });
+			try {
+				const read = (key: string) =>
+					db.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(key)
+						?.value;
+				return { from: read("holdout_raw_from"), generation: read("clearance_generation") };
+			} finally {
+				db.close();
+			}
+		};
+		const before = split();
+		const { engines } = fakeEngines("zh");
+		// The instruction a clearance pause prints.
+		expect((await tsuzuki(["learn", "-C", novel], engines)).code).toBe(0);
+		expect(split()).toEqual(before);
+		const config: { holdout: number } = JSON.parse(
+			readFileSync(join(novel, "tsuzuki.json"), "utf8"),
+		);
+		expect(config.holdout).toBe(HOLDOUT);
+	});
+
 	test("a prepass whose last re-asked chapter comes back flagged pauses and leaves the glossary alone", async () => {
 		const novel = await novelWithLearned();
 		// A manual entry changes the content check's prompt, so a rebuild asks every chapter again.

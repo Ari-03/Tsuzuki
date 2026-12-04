@@ -9,7 +9,7 @@
 // skipped on its own when its credentials are missing.
 
 import { describe, expect, test } from "bun:test";
-import type { ModelChoice } from "../../src/core/types.ts";
+import type { ChapterRange, ModelChoice } from "../../src/core/types.ts";
 import { parseJsonReply, requestFor } from "../../src/engines/call.ts";
 import type { Engine } from "../../src/engines/engine.ts";
 import { createEngine, hasAntProfile } from "../../src/engines/factory.ts";
@@ -46,12 +46,14 @@ function engineFor(choice: ModelChoice): Engine {
 // Translates the snippet as plain text, then asks for the same as JSON.
 async function smokeTest(choice: ModelChoice) {
 	const engine = engineFor(choice);
+	const noSubjects: ChapterRange[] = [];
 	const parts = {
 		purpose: "translate",
 		prefix: PREFIX,
 		maxOutputTokens: 2_000,
 		cacheTtl: "short",
 		generation: 1,
+		subjects: noSubjects,
 	} as const;
 
 	const plain = await engine.complete(

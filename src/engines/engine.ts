@@ -3,7 +3,7 @@
 // changes it.
 
 import type { ModelId } from "../core/pricing.ts";
-import type { Effort, EngineId, Purpose, Usage } from "../core/types.ts";
+import type { ChapterRange, Effort, EngineId, Purpose, Usage } from "../core/types.ts";
 
 /** A JSON Schema object for structured output. */
 export type JsonSchema = { [key: string]: unknown };
@@ -27,6 +27,11 @@ export type EngineRequest = {
 	cacheTtl: "short" | "long";
 	/** The clearance generation read before anything in this request was built. */
 	generation: number;
+	/**
+	 * The raw chapters a refusal of this request naming minors blocks: those
+	 * whose text, or whose paired human text, the prompt carries (section 10).
+	 */
+	subjects: ChapterRange[];
 };
 
 /** What every completed call reports, whatever its outcome. */

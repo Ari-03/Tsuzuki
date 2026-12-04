@@ -49,7 +49,9 @@ const MAX_ATTEMPTS = 2;
  * `paused` for `clearance-changed`, as when the gate stops it); its
  * paid calls go through `budgetGuard`, a call the budget cannot cover ends
  * the run `paused` with reason budget, and their spend is added to the
- * outcome's totals. Any other error from `finish` is rethrown after the
+ * outcome's totals. An error from `finish` after the generation moved (a
+ * refusal naming minors there flags chapters) ends the run `paused` for
+ * `clearance-changed`; any other error is rethrown after the
  * failed jobs are printed. Without a TTY nobody can resume, so a pause ends the run
  * as `paused`; so does a `clearance-changed` pause on a TTY, since nothing in this
  * process can fix it and learn needs the lock. A budget raised with `b` is saved to tsuzuki.json.
@@ -194,12 +196,18 @@ export async function runStep<J extends Job>(
 			try {
 				await step.finish(new AbortController().signal);
 			} catch (error) {
-				if (!(error instanceof BudgetReached)) {
+				if (store.clearance() !== generation) {
+					// A refusal naming minors flagged chapters (or another write moved the generation):
+					// what finish was building is stale, so the run pauses for a rebuild.
+					const message = store.clearanceReason() ?? "the clearance changed";
+					pausedFor = { kind: "engine", error: "clearance-changed", message };
+				} else if (error instanceof BudgetReached) {
+					pausedFor = { kind: "budget", spentUsd: error.spentUsd, budgetUsd: error.budgetUsd };
+				} else {
 					// The error ends the command before reportOutcome: name the failed jobs first.
 					printFailures(cli, [...failures.values()]);
 					throw error;
 				}
-				pausedFor = { kind: "budget", spentUsd: error.spentUsd, budgetUsd: error.budgetUsd };
 			}
 			const extra = store.totalSpendUsd() - before;
 			final = {

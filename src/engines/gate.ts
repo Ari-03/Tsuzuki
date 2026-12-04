@@ -1,17 +1,91 @@
 // The clearance gate (ADR 0001): the only place that retries a provider call,
-// and the last check before each physical attempt that what a request was
-// built from may still be sent.
+// the last check before each physical attempt that what a request was built
+// from may still be sent, and the one place a refusal naming minors blocks
+// what the request carried.
 
 import type { Store } from "../core/store.ts";
-import type { EngineId } from "../core/types.ts";
-import { EngineError, type EngineErrorKind, type EngineProvider } from "./engine.ts";
+import { type EngineId, isClean } from "../core/types.ts";
+import { refusalKey } from "./call.ts";
+import {
+	EngineError,
+	type EngineErrorKind,
+	type EngineProvider,
+	type EngineRequest,
+	type EngineResult,
+	type JsonSchema,
+} from "./engine.ts";
+
+/**
+ * A refusal reason that names minors. Such a refusal is final and flags the
+ * chapters the request carried, so none of them is sent again, under any
+ * choice or as context.
+ */
+export const MINORS_REFUSAL = /\b(minors?|child(ren)?|underage|under-age)\b/i;
+
+/**
+ * True when `result` refuses `request` for naming minors: a refusal whose
+ * detail or category matches MINORS_REFUSAL, or an `ok` reply to a JSON
+ * request that matches it and is not an object with the schema's required
+ * keys (a refusal written as plain text, or as JSON of another shape). A
+ * reply cut off at the token limit is never one.
+ */
+export function refusesForMinors(request: EngineRequest, result: EngineResult): boolean {
+	if (result.kind === "refusal") {
+		return MINORS_REFUSAL.test(`${result.detail} ${result.category ?? ""}`);
+	}
+	if (result.kind !== "ok" || request.json === null) return false;
+	return MINORS_REFUSAL.test(result.text) && !hasRequiredKeys(request.json, result.text);
+}
+
+// True when `text` is a JSON object with every top-level key `schema` requires.
+function hasRequiredKeys(schema: JsonSchema, text: string): boolean {
+	let value: unknown;
+	try {
+		value = JSON.parse(text);
+	} catch {
+		return false;
+	}
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const required: unknown[] = Array.isArray(schema.required) ? schema.required : [];
+	return required.every((key) => typeof key === "string" && key in value);
+}
+
+/**
+ * Records that `result` refused `request` for naming minors: blocks its
+ * `subjects` and its `refusalKey` (`Store.blockForMinors`). When that write
+ * fails, it throws `clearance-changed`, which pauses the run, so no retry in
+ * this run sends the refused prompt again. Used by the gate, and by
+ * translate for a refusal written as plain text.
+ */
+export function recordMinorsRefusal(
+	store: Store,
+	request: EngineRequest,
+	result: EngineResult,
+): void {
+	try {
+		store.blockForMinors(request.subjects, refusalKey(request), result.model);
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		throw new EngineError(
+			"clearance-changed",
+			`A refusal naming minors could not be recorded (${reason}); nothing more is sent in this run`,
+			{ engine: result.engine },
+			error,
+		);
+	}
+}
 
 /**
  * Wraps every engine of `engines`. Each call runs through `retrying`, and
- * before each attempt the store's clearance generation is compared with the
- * request's: when they differ the call rejects with `clearance-changed`,
- * naming why the generation moved, and the inner engine is not called. The
- * comparison and the call to the inner engine happen in one synchronous step.
+ * before each attempt it rejects with `clearance-changed`, without calling
+ * the inner engine, when the store's clearance generation differs from the
+ * request's, when its prompt (`refusalKey`) was refused for naming minors
+ * before, or when one of its `subjects` has notes that are not clean (a copy
+ * of a refused text is flagged without a raise when it was unchecked). These
+ * checks and the call to the inner engine happen in one synchronous step. A
+ * result that refuses for minors (`refusesForMinors`) goes through
+ * `recordMinorsRefusal` before it is returned unchanged; callers keep their own
+ * refusal handling.
  */
 export function clearanceGate(
 	engines: EngineProvider,
@@ -22,21 +96,34 @@ export function clearanceGate(
 		const availability = engines(id);
 		if (availability.kind === "unavailable") return availability;
 		const { engine } = availability;
+		const stop = (message: string) =>
+			new EngineError("clearance-changed", message, { engine: engine.id });
 		return {
 			kind: "ready",
 			engine: {
 				id: engine.id,
 				complete: (request, signal) =>
 					retrying(
-						() => {
+						async () => {
 							if (store.clearance() !== request.generation) {
-								throw new EngineError(
-									"clearance-changed",
-									store.clearanceReason() ?? "the clearance changed",
-									{ engine: engine.id },
+								throw stop(store.clearanceReason() ?? "the clearance changed");
+							}
+							if (store.isRefusedPrompt(refusalKey(request))) {
+								throw stop(
+									"this exact request was refused before for naming minors and is never sent again",
 								);
 							}
-							return engine.complete(request, signal);
+							const blocked = request.subjects
+								.flatMap((range) => store.listNotes(range))
+								.find((notes) => !isClean(notes));
+							if (blocked) {
+								throw stop(
+									`raw chapter ${blocked.rawIndex} is blocked, so no request that carries it is sent`,
+								);
+							}
+							const result = await engine.complete(request, signal);
+							if (refusesForMinors(request, result)) recordMinorsRefusal(store, request, result);
+							return result;
 						},
 						signal,
 						engine.id,

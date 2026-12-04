@@ -102,6 +102,7 @@ function request(overrides: Partial<EngineRequest> = {}): EngineRequest {
 		body: "제1장\n\n안녕.",
 		json: null,
 		generation: 1,
+		subjects: [],
 		maxOutputTokens: 8_000,
 		cacheTtl: "short",
 		...overrides,

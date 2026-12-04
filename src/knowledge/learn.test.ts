@@ -4,6 +4,7 @@ import type { Workspace } from "../core/store.ts";
 import type { SourceLang, Term } from "../core/types.ts";
 import { EngineError, type EngineProvider, type EngineRequest } from "../engines/engine.ts";
 import type { FakeReply } from "../engines/fake.ts";
+import { createRunController } from "../run/controller.ts";
 import { translateStep } from "../translate/step.ts";
 import {
 	currentLearned,
@@ -432,7 +433,7 @@ describe("learnStep", () => {
 			request.json === TERMS_SCHEMA && request.body.startsWith("Source chapters 3:")
 				? { kind: "refusal", category: "sexual content involving minors" }
 				: base(request);
-		const { fake, engines } = fakeProvider({ respond });
+		const { fake, engines } = fakeProvider({ respond }, workspace.store);
 		const before = workspace.store.clearance();
 		const first = learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 });
 		await runStep(first).catch(() => undefined);
@@ -463,7 +464,7 @@ describe("learnStep", () => {
 			}
 			return base(request);
 		};
-		const { fake, engines } = fakeProvider({ respond });
+		const { fake, engines } = fakeProvider({ respond }, workspace.store);
 		const first = learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 });
 		await expect(runStep(first)).rejects.toThrow(/naming minors/);
 		const styleCall = fake.calls.find((c) => c.json === STYLE_SCHEMA);
@@ -498,8 +499,8 @@ describe("learnStep", () => {
 		});
 		const { fake, engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
 		const step = learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 });
-		// Its terms prompt has no cached reply, so it is a job; the job marks it blocked without a call.
-		expect(step.jobs).toHaveLength(CHAPTERS);
+		// Its note already blocks it and nothing in it is unchecked, so it is no job at all.
+		expect(step.jobs).toHaveLength(CHAPTERS - 1);
 		await runStep(step);
 		expect(step.skipped).toBe(1);
 		const [rawOpening, humanOpening] = [LANGUAGES.zh.raw(3)[0], LANGUAGES.zh.human(3)[0]];
@@ -507,6 +508,25 @@ describe("learnStep", () => {
 			expect(call.body).not.toContain(rawOpening);
 			expect(call.body).not.toContain(humanOpening);
 		}
+	});
+
+	test("A31: a rerun reserves nothing for a blocked group, so an exact budget does not pause it", async () => {
+		const workspace = book("zh");
+		const { engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh"), [3]) });
+		await learn(workspace, engines);
+		const step = learnStep(workspace, engines, workspace.store.startRun("learn"), {
+			holdout: HOLDOUT,
+		});
+		expect(step.jobs).toEqual([]);
+		const spent = workspace.store.totalSpendUsd();
+		const controller = createRunController({
+			...step,
+			concurrency: 1,
+			budgetUsd: spent,
+			spentBeforeUsd: spent,
+			maxAttempts: 2,
+		});
+		expect((await controller.start()).state.kind).toBe("finished");
 	});
 
 	test("a prepass character seen only in a chapter flagged since reaches no request", async () => {
@@ -760,13 +780,17 @@ describe("learn under the clearance generation", () => {
 		const { workspace, cleanup } = tempWorkspace("zh");
 		cleanups.push(cleanup);
 		const ratios = [2, 3, 9];
-		const raw = ratios.map((_, i) => chapter("raw", i + 1, `第${i + 1}章`, ["王".repeat(100)]));
+		// Distinct texts: chapters with one text share its flags.
+		const hanzi = ["王", "李", "张"];
+		const raw = ratios.map((_, i) =>
+			chapter("raw", i + 1, `第${i + 1}章`, [(hanzi[i] ?? "").repeat(100)]),
+		);
 		const human = ratios.map((r, i) =>
 			chapter("human", i + 1, `Chapter ${i + 1}`, ["a".repeat(100 * r)]),
 		);
 		workspace.store.replaceChapters("raw", [
 			...raw,
-			chapter("raw", 4, "第4章", ["王".repeat(100)]),
+			chapter("raw", 4, "第4章", ["赵".repeat(100)]),
 		]);
 		workspace.store.replaceChapters("human", human);
 		workspace.store.saveAlignment(

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_CONFIG, type Usage } from "../core/types.ts";
+import { type ChapterRange, DEFAULT_CONFIG, type Usage } from "../core/types.ts";
 import { ledgerEntry, parseJsonReply, requestFor, toEngineError } from "./call.ts";
 import { EngineError, type EngineResult } from "./engine.ts";
 
@@ -48,6 +48,7 @@ function kindOf(run: () => unknown): string {
 
 describe("requestFor", () => {
 	test("takes model, effort and thinking from the choice and the rest from the parts", () => {
+		const noSubjects: ChapterRange[] = [];
 		const parts = {
 			purpose: "prepass",
 			prefix: "p",
@@ -56,6 +57,7 @@ describe("requestFor", () => {
 			maxOutputTokens: 2_000,
 			cacheTtl: "long",
 			generation: 1,
+			subjects: noSubjects,
 		} as const;
 		expect(requestFor(DEFAULT_CONFIG.cheap, parts)).toEqual({
 			...parts,

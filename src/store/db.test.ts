@@ -319,7 +319,7 @@ test("runs and meta", () => {
 		[second, "eval", null],
 	]);
 	expect(runs[0]?.endedAt).toBeString();
-	expect(store.getMeta("schema_version")).toBe("3");
+	expect(store.getMeta("schema_version")).toBe("4");
 	expect(store.getMeta("missing")).toBeNull();
 	store.setMeta("learn:reply:x", "301");
 	store.setMeta("learn:reply:x", "302");
@@ -339,9 +339,9 @@ test("a database file uses WAL, reopens with its data, and a newer schema is ref
 
 		const again = openStore(path);
 		expect(again.getMeta("k")).toBe("v");
-		again.setMeta("schema_version", "4");
+		again.setMeta("schema_version", "5");
 		again.close();
-		expect(() => openStore(path)).toThrow(/schema version 4/);
+		expect(() => openStore(path)).toThrow(/schema version 5/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -366,7 +366,7 @@ test("a schema 1 database is upgraded on open, and its notes read back unstamped
 		old.close();
 
 		const upgraded = openStore(path);
-		expect(upgraded.getMeta("schema_version")).toBe("3");
+		expect(upgraded.getMeta("schema_version")).toBe("4");
 		expect(upgraded.getNotes(1)).toMatchObject({
 			summary: "Old summary.",
 			generation: null,
@@ -517,7 +517,7 @@ describe("clearance generation", () => {
 		expect(store.getMeta("holdout_raw_from")).toBeNull();
 	});
 
-	test("a schema 2 database opens as schema 3 with every stamp NULL and its flags intact", () => {
+	test("a schema 2 database opens as schema 4 with every stamp NULL and its flags intact", () => {
 		const dir = mkdtempSync(join(tmpdir(), "tsuzuki-db-"));
 		try {
 			const path = join(dir, "tsuzuki.db");
@@ -569,7 +569,7 @@ describe("clearance generation", () => {
 			old.close();
 
 			const upgraded = openStore(path);
-			expect(upgraded.getMeta("schema_version")).toBe("3");
+			expect(upgraded.getMeta("schema_version")).toBe("4");
 			expect(upgraded.clearance()).toBe(1);
 			expect(upgraded.clearanceReason()).toBe(
 				"this novel folder was last used by an older Tsuzuki",
@@ -629,7 +629,7 @@ describe("while another process writes", () => {
 		const path = join(dir, "tsuzuki.db");
 		const { exited } = await holdWriteLock(path);
 		const opened = openStore(path);
-		expect(opened.getMeta("schema_version")).toBe("3");
+		expect(opened.getMeta("schema_version")).toBe("4");
 		opened.close();
 		await exited;
 	});
@@ -640,7 +640,7 @@ describe("while another process writes", () => {
 		const { exited } = await holdWriteLock(path);
 		const started = Date.now();
 		const opened = openStore(path);
-		expect(opened.getMeta("schema_version")).toBe("3");
+		expect(opened.getMeta("schema_version")).toBe("4");
 		opened.close();
 		expect(Date.now() - started).toBeLessThan(400);
 		await exited;

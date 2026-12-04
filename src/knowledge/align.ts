@@ -4,7 +4,7 @@
 import type { Workspace } from "../core/store.ts";
 import type { AlignmentGroup, ChapterRange } from "../core/types.ts";
 import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
-import type { EngineProvider, EngineResult } from "../engines/engine.ts";
+import { EngineError, type EngineProvider, type EngineResult } from "../engines/engine.ts";
 import { alignChapters } from "../text/index.ts";
 import { contentCheck } from "./prepass.ts";
 import { isSameReply, SAME_SCHEMA } from "./schemas.ts";
@@ -45,16 +45,21 @@ export type AlignOptions = {
  * alignment; each winner then replaces every automatic group it overlaps and
  * is marked `manual`. A
  * recomputed group with the same ranges as a saved `verified` one stays
- * verified, so `--verify` does not pay for it again. With `verify`, the cheap model
+ * verified, so `--verify` does not pay for it again. The alignment is saved
+ * before `verify` builds anything to send, so changed ranges raise the
+ * generation first and the checks carry nothing learned through the old
+ * pairing; the verified marks are saved after. With `verify`, the cheap model
  * checks the weakest groups (at most 30) and the last paired group: a yes
  * marks a group `verified` with confidence at least 0.9; a no leaves it, and
  * it stays in `weak`. `firstUntranslatedRaw` is the raw chapter after the last
  * group that has a human side, where translation starts. A check the
  * budget cannot cover (BudgetReached from a `budgetGuard` provider) ends
  * verifying: the rest stay unchecked, counted in `unverified`, and the
- * alignment is still saved. Before its call, a group's raw chapters without
- * notes get the content check; a group that is not sendable then (section
- * 10) is never sent, is counted in `skipped` and stays as it is.
+ * alignment is still saved; so does a `clearance-changed` error, which
+ * follows a refusal naming minors (the gate flagged that group's raw
+ * chapters); `stoppedBy` is the error that ended it. Before its call, a group's raw chapters without notes get the
+ * content check; a group that is not sendable then (section 10) is never
+ * sent, is counted in `skipped` and stays as it is.
  */
 export async function align(
 	workspace: Workspace,
@@ -64,6 +69,7 @@ export async function align(
 	weak: AlignmentGroup[];
 	firstUntranslatedRaw: number;
 	unverified: number;
+	stoppedBy: BudgetReached | EngineError | null;
 	skipped: number;
 }> {
 	const { store, config } = workspace;
@@ -95,8 +101,12 @@ export async function align(
 			: g,
 	);
 
+	// Changed ranges are committed (raising the generation) before anything is built to send,
+	// so nothing learned through the old pairing goes out with a verify call.
+	store.saveAlignment(groups);
 	const rejected = new Set<AlignmentGroup>();
 	let unverified = 0;
+	let stoppedBy: BudgetReached | EngineError | null = null;
 	let skipped = 0;
 	if (options.verify && engine) {
 		const { runId, signal } = options.verify;
@@ -145,11 +155,18 @@ export async function align(
 						maxOutputTokens: config.maxOutputTokens,
 						cacheTtl: config.cacheTtl,
 						generation,
+						// The human excerpt is cleared by the whole raw range, so it is all a subject.
+						subjects: [group.raw],
 					}),
 					signal,
 				);
 			} catch (error) {
-				if (!(error instanceof BudgetReached)) throw error;
+				// A minors refusal raised the generation: nothing more is sent, the alignment is saved.
+				const stopped =
+					error instanceof BudgetReached ||
+					(error instanceof EngineError && error.kind === "clearance-changed");
+				if (!stopped) throw error;
+				stoppedBy = error;
 				unverified = toCheck.length - i;
 				break;
 			}
@@ -165,14 +182,15 @@ export async function align(
 				rejected.add(group);
 			}
 		}
+		// Same ranges, so this save only records the verified marks and raises nothing.
+		store.saveAlignment(groups);
 	}
 
-	store.saveAlignment(groups);
 	const weak = groups.filter(
 		(g) => g.method === "auto" && (g.confidence < WEAK_CONFIDENCE || rejected.has(g)),
 	);
 	const lastRaw = Math.max(0, ...groups.filter(isPaired).map((g) => g.raw.to));
-	return { groups, weak, firstUntranslatedRaw: lastRaw + 1, unverified, skipped };
+	return { groups, weak, firstUntranslatedRaw: lastRaw + 1, unverified, stoppedBy, skipped };
 }
 
 // A reply that is not a clean `{ same }` counts as "not confirmed"; the call is already in the ledger.

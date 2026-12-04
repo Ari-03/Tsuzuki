@@ -1,10 +1,11 @@
 // Helpers shared by every caller of an Engine: build a request from a model
-// choice, turn a result into a ledger row, read a JSON reply, and map either
-// SDK's errors to an EngineError.
+// choice, hash a prompt, turn a result into a ledger row, read a JSON reply,
+// and map either SDK's errors to an EngineError.
 
+import { createHash } from "node:crypto";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
-import type { EngineId, LedgerEntry, ModelChoice, Purpose } from "../core/types.ts";
+import type { ChapterRange, EngineId, LedgerEntry, ModelChoice, Purpose } from "../core/types.ts";
 import {
 	EngineError,
 	type EngineErrorKind,
@@ -24,9 +25,30 @@ export function requestFor(
 		maxOutputTokens: number;
 		cacheTtl: "short" | "long";
 		generation: number;
+		subjects: ChapterRange[];
 	},
 ): EngineRequest {
 	return { model: choice.model, effort: choice.effort, thinking: choice.thinking, ...parts };
+}
+
+/**
+ * sha256 of the model choice (engine, model, effort, thinking) and the full
+ * prompt. Keys the reply caches and notes' `promptHash`.
+ */
+export function promptHash(choice: ModelChoice, prefix: string, body: string): string {
+	const { engine, model, effort, thinking } = choice;
+	return createHash("sha256")
+		.update(`${engine}\n${model}\n${effort}\n${thinking}\n${prefix}\n${body}`)
+		.digest("hex");
+}
+
+/**
+ * sha256 of a request's prompt alone (prefix and body). Keys the refused
+ * prompts: one refused for naming minors is never sent again, on any engine,
+ * model, effort or thinking mode.
+ */
+export function refusalKey({ prefix, body }: Pick<EngineRequest, "prefix" | "body">): string {
+	return createHash("sha256").update(`${prefix}\n${body}`).digest("hex");
 }
 
 /** The ledger row for one answered call. Every result is billed, so every result gets one. */

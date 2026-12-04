@@ -5,19 +5,13 @@
 import type { Job, JobResult, Step } from "../core/run.ts";
 import type { Store, Workspace } from "../core/store.ts";
 import type { Chapter, ChapterRange, Glossary } from "../core/types.ts";
-import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
+import { ledgerEntry, parseJsonReply, promptHash, requestFor } from "../engines/call.ts";
 import type { Engine, EngineProvider } from "../engines/engine.ts";
-import { currentLearned, notesCurrent, promptHash, staleLearned } from "./clearance.ts";
+import { refusesForMinors } from "../engines/gate.ts";
+import { currentLearned, notesCurrent, staleLearned } from "./clearance.ts";
 import { mergeTerms, type TermObservation } from "./glossary.ts";
 import { isNotesReply, NOTES_SCHEMA } from "./schemas.ts";
-import {
-	emptyGlossary,
-	engineFor,
-	estimateUsd,
-	isClean,
-	LANGUAGE,
-	MINORS_REFUSAL,
-} from "./shared.ts";
+import { emptyGlossary, engineFor, estimateUsd, isClean, LANGUAGE } from "./shared.ts";
 
 /** The content check (section 10) for single raw chapters, on one engine. */
 export type ContentCheck = {
@@ -32,9 +26,13 @@ export type ContentCheck = {
 	reuses: (chapter: Chapter, hash: string | null) => boolean;
 	/**
 	 * Checks one raw chapter: one notes call, its ledger row, then its notes.
-	 * A refusal saves notes without summary or terms that block the chapter:
-	 * `minorsInSexualContent` when the reason names minors, else `checkRefused`.
-	 * Marks the job `refused` then, otherwise `done`.
+	 * A chapter already blocked when the job starts (a copy of its text was
+	 * flagged) is not sent and the job is `blocked`. A refusal naming minors, in a refusal or as plain text, was already
+	 * flagged by the clearance gate (its subject is the chapter): nothing more
+	 * is saved and the job is `refused`. A chapter blocked meanwhile (a copy
+	 * of its text was flagged) drops the reply and the job is `blocked`. Any
+	 * other refusal saves notes without summary or terms marked `checkRefused`,
+	 * and the job is `refused`; otherwise it is `done`.
 	 */
 	checkChapter: (rawIndex: number, signal: AbortSignal) => Promise<JobResult>;
 	/**
@@ -78,32 +76,36 @@ export function contentCheck(
 	const checkChapter = async (rawIndex: number, signal: AbortSignal): Promise<JobResult> => {
 		const chapter = store.getChapter("raw", rawIndex);
 		if (!chapter) throw new Error(`Raw chapter ${rawIndex} is not in the database`);
-		const result = await engine.complete(
-			requestFor(config.cheap, {
-				purpose: "prepass",
-				prefix,
-				body: bodyOf(chapter),
-				json: NOTES_SCHEMA,
-				maxOutputTokens: config.maxOutputTokens,
-				cacheTtl: config.cacheTtl,
-				generation,
-			}),
-			signal,
-		);
+		// Blocked while the job waited (a copy of its text was flagged): never sent.
+		const stored = store.getNotes(rawIndex);
+		if (stored !== null && !isClean(stored)) return { costUsd: 0, mark: "blocked" };
+		const request = requestFor(config.cheap, {
+			purpose: "prepass",
+			prefix,
+			body: bodyOf(chapter),
+			json: NOTES_SCHEMA,
+			maxOutputTokens: config.maxOutputTokens,
+			cacheTtl: config.cacheTtl,
+			generation,
+			subjects: [{ from: chapter.index, to: chapter.index }],
+		});
+		const result = await engine.complete(request, signal);
 		store.addLedger([ledgerEntry(result, { runId, purpose: "prepass", rawIndex: chapter.index })]);
+		// Blocked by now (the gate flagged a minors refusal, or a copy of the text was flagged):
+		// the reply is dropped, and the chapter is never asked again.
+		const now = store.getNotes(chapter.index);
+		if (now !== null && !isClean(now)) {
+			const mark = refusesForMinors(request, result) ? "refused" : "blocked";
+			return { costUsd: result.costUsd, mark };
+		}
 		if (result.kind === "refusal") {
 			// Never asked again (that would pay again and fail again): the chapter stays blocked.
-			const minors = MINORS_REFUSAL.test(`${result.detail} ${result.category ?? ""}`);
 			store.saveNotes({
 				rawIndex: chapter.index,
 				summary: "",
 				terms: [],
-				// sexualContent is unknown; both other flags block the chapter regardless.
-				contentFlags: {
-					sexualContent: "none",
-					minorsInSexualContent: minors,
-					checkRefused: !minors,
-				},
+				// sexualContent is unknown; the flag blocks the chapter regardless.
+				contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: true },
 				model: result.model,
 				generation,
 				promptHash: hashOf(chapter),
