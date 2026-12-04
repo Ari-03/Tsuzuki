@@ -1,0 +1,104 @@
+# Tsuzuki
+
+Tsuzuki (続き, "continuation") picks up an English translation of a Chinese, Korean or Japanese web novel where the fan translation stopped. It learns names, style and character voices from the chapters the human translator finished, then translates the remaining raw chapters with Claude or OpenAI. You get one markdown file per chapter and an EPUB that is rebuilt as chapters arrive.
+
+`docs/BRIEF.md` has the requirements and `docs/ARCHITECTURE.md` has the design.
+
+## Setup
+
+```sh
+bun install
+```
+
+Set up at least one provider. Neither is required, and you do not need both:
+
+- **Claude (`claude-api`)**: run `ant auth login`, or set `ANTHROPIC_API_KEY` from the Console organization linked to your Claude plan.
+- **OpenAI (`openai-api`)**: set `OPENAI_API_KEY` from the API organization linked to your ChatGPT plan.
+
+The defaults translate with Claude and retry a refused chapter once on OpenAI. If OpenAI is not set up, refusals are simply not retried. To run on OpenAI only, change the `engine` and `model` fields in `tsuzuki.json`. `tsuzuki status` shows which engines are usable.
+
+Run the CLI as `bun run tsuzuki <command>`, or as `tsuzuki <command>` after `bun link`. Every command takes `-C <novel folder>` (default: the current folder) and `--help`.
+
+## A new novel, start to finish
+
+```sh
+tsuzuki init my-novel --lang zh --title "My Novel"          # creates my-novel/tsuzuki.json
+cd my-novel
+tsuzuki import --raw ~/novel/raw.epub --human ~/novel/fan-tl/  # an EPUB or a folder of .txt/.md/.html
+tsuzuki align                    # pairs raw and human chapters; --show lists them, --set fixes one
+tsuzuki learn                    # glossary, style guide, examples, voices (last 8 pairs held out)
+tsuzuki prepass                  # summary, terms and content flags for each raw chapter
+tsuzuki eval                     # translates the held-out chapters blind; writes eval/report-<run>.md
+tsuzuki translate --dry-run      # job count, estimated cost and the first prompt; no calls
+tsuzuki translate --budget 60    # translates everything after the human translation
+tsuzuki export --with-human      # rewrites out/chapters/*.md and the EPUB
+tsuzuki status                   # counts, spend, flagged chapters, engines
+```
+
+Read the eval report before translating the whole book. It shows the measured cost per chapter, the projected cost of the rest, QC findings, and how close the output is to the human translation. Run `eval` again with `--model` or `--effort` to compare settings.
+
+To resume after a pause, a stop or a crash, run the same command again. Finished chapters are saved the moment they finish and are skipped next time. `translate --retry-flagged` retranslates only the chapters QC flagged.
+
+## Status line and keys
+
+learn, prepass, translate and eval show a live status line on stderr: progress, engine and model, cache hit share, spend against the budget, cost per chapter, projected total, and flagged/refused/blocked/failed counts. A `~` before a dollar amount means part of the spend is an estimate.
+
+| Key | Action |
+|---|---|
+| `p` | Pause: no new chapters start; chapters in flight finish and are saved |
+| `r` | Resume |
+| `s` | Stop: abort chapters in flight (asks for a second `s` when any are running). The provider may still bill an aborted call |
+| `b` | Set a new budget: type the amount, Enter to apply, Esc to cancel |
+| `+` / `-` | More or fewer chapters in flight |
+| Ctrl-C | Once pauses, twice stops |
+
+Pause drains in-flight calls instead of aborting them, because an aborted request can still be billed. Without a terminal (in a script or a pipe), there are no keys: one plain line is printed every 10 chapters and on every state change, a pause ends the command, and SIGINT once pauses and twice stops.
+
+## Budget
+
+The budget caps the novel's total recorded spend across every command and run, not just the current run. Set it with `--budget <usd>` on `translate` or `eval`. It is saved in `tsuzuki.json`, so later runs keep it. Before starting a chapter, Tsuzuki reserves 1.5 times its expected cost for it and for every chapter in flight. If that would cross the budget, it stops starting chapters and pauses with "budget reached". Raise the budget (`b`, or `--budget` on the next run) to continue.
+
+The meter counts only what the providers report back with each response. Provider spend limits are the backstop, and they are not exact to the cent.
+
+## Editing the glossary
+
+`learned/glossary.json` is meant to be edited by hand. Each entry is keyed by its source-language form:
+
+```json
+{
+  "source": "王明",
+  "rendering": "Wang Ming",
+  "type": "character",
+  "gender": "male",
+  "aliases": ["小明"],
+  "status": "locked",
+  "origin": "manual",
+  "acceptedRenderings": ["Ming"],
+  "reading": null,
+  "allowShort": false,
+  "chapterCount": 42,
+  "firstSeen": 1,
+  "note": null
+}
+```
+
+- Change `rendering` to fix a name everywhere from the next chapter on.
+- Set `status` to `locked` and QC flags any chapter that does not use the rendering. `provisional` entries only produce a warning.
+- Set `origin` to `manual` so that `learn` and `prepass` never overwrite the entry.
+- Add other spellings QC should accept to `acceptedRenderings`, and other source forms to `aliases`.
+- `allowShort` lets a one-character name (or a one-syllable Korean name) match.
+
+`learned/style-guide.md` is plain markdown and can be edited too. Edits apply to chapters translated afterwards. Chapters already saved keep their text, except that `translate --retry-flagged` retranslates the flagged ones.
+
+## Tests
+
+```sh
+bun test           # unit and end-to-end tests on a fake engine; no keys, no network
+bun run check      # lint, typecheck and tests
+```
+
+The opt-in smoke test makes one tiny real call per provider, costs a fraction of a cent, and skips each provider whose credentials are missing:
+
+```sh
+TSUZUKI_SMOKE=1 bun test tests/smoke
+```

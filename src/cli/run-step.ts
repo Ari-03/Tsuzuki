@@ -1,0 +1,193 @@
+// Runs one pipeline Step through the run controller with the status line and
+// key controls attached, and records the run in the store.
+
+import type { Job, PauseReason, RunSnapshot, Step } from "../core/run.ts";
+import type { Workspace } from "../core/store.ts";
+import type { ModelChoice } from "../core/types.ts";
+import type { EngineProvider } from "../engines/engine.ts";
+import { createRunController } from "../run/controller.ts";
+import { type CliContext, formatUsd, print, warn } from "./context.ts";
+import { attachControls } from "./controls.ts";
+import { countsText, createStatusWriter, describePause } from "./status-line.ts";
+
+/** Everything `runStep` needs besides the step. */
+export type StepContext = {
+	cli: CliContext;
+	workspace: Workspace;
+	/** Command name, recorded in `runs` and shown on the status line. */
+	command: string;
+	/** Model choice shown on the status line. */
+	choice: ModelChoice;
+	concurrency: number;
+	/** Rebuilds the EPUB: every 25 saved chapters and at pause, stop and finish. */
+	rebuildEpub?: () => Promise<void>;
+};
+
+/** How a run ended. Without a TTY a pause ends the process, so `paused` is an outcome. */
+export type StepOutcome =
+	| { kind: "finished"; runId: number; snapshot: RunSnapshot }
+	| { kind: "stopped"; runId: number; snapshot: RunSnapshot }
+	| { kind: "paused"; runId: number; snapshot: RunSnapshot; reason: PauseReason };
+
+const REBUILD_EVERY = 25;
+const MAX_ATTEMPTS = 2;
+
+/**
+ * Records a run, builds the step for it (`build` gets the run id and an engine
+ * provider that meters cache use), and drives it with the controller, the
+ * status line and the controls. Budget is the novel's total: spend before
+ * this run counts. `step.finish` runs only when the controller finishes.
+ * Without a TTY nobody can resume, so a pause ends the run as `paused`. A
+ * budget raised with `b` is saved to tsuzuki.json.
+ */
+export async function runStep<J extends Job>(
+	build: (runId: number, engines: EngineProvider) => Step<J>,
+	context: StepContext,
+): Promise<StepOutcome> {
+	const { cli, workspace, command } = context;
+	const { store } = workspace;
+	const runId = store.startRun(command);
+	let outcome: StepOutcome | null = null;
+	try {
+		const meter = { cacheRead: 0, prompt: 0, estimate: false };
+		const engines: EngineProvider = (id) => {
+			const availability = cli.engines(id);
+			if (availability.kind === "unavailable") return availability;
+			const { engine } = availability;
+			return {
+				kind: "ready",
+				engine: {
+					id: engine.id,
+					async complete(request, signal) {
+						const result = await engine.complete(request, signal);
+						const u = result.usage;
+						meter.cacheRead += u.cacheRead;
+						meter.prompt += u.inputUncached + u.cacheRead + u.cacheWriteShort + u.cacheWriteLong;
+						meter.estimate ||= result.costIsEstimate;
+						return result;
+					},
+				},
+			};
+		};
+
+		const step = build(runId, engines);
+		const estimateBefore = store.spendByPurpose().some((row) => row.hasEstimate);
+		const controller = createRunController({
+			jobs: step.jobs,
+			worker: step.worker,
+			concurrency: context.concurrency,
+			budgetUsd: workspace.config.budgetUsd,
+			spentBeforeUsd: store.totalSpendUsd(),
+			primeFirst: step.primeFirst,
+			maxAttempts: MAX_ATTEMPTS,
+		});
+
+		const writer = createStatusWriter({
+			write: cli.stderr,
+			isTty: cli.isTty,
+			columns: cli.columns,
+			view: (snapshot) => ({
+				command,
+				snapshot,
+				engine: context.choice.engine,
+				model: context.choice.model,
+				effort: context.choice.effort,
+				cacheShare: meter.prompt > 0 ? meter.cacheRead / meter.prompt : null,
+				hasEstimate: estimateBefore || meter.estimate,
+			}),
+		});
+		const detach = attachControls(controller, cli.stdin, {
+			isTty: cli.isTty,
+			onMessage: writer.setMessage,
+		});
+
+		// EPUB rebuilds run one at a time, in order.
+		let rebuilds = Promise.resolve();
+		const rebuild = () => {
+			const fn = context.rebuildEpub;
+			if (!fn) return;
+			rebuilds = rebuilds.then(fn).catch((error: unknown) => {
+				warn(cli, `Could not rebuild the EPUB: ${error instanceof Error ? error.message : error}`);
+			});
+		};
+
+		let pausedFor: PauseReason | null = null;
+		let lastState = "idle";
+		let lastBatch = 0;
+		const unsubscribe = controller.subscribe((snapshot) => {
+			if (pausedFor) return;
+			writer.update(snapshot);
+			const saved = snapshot.done + snapshot.flagged + snapshot.refused + snapshot.blocked;
+			const batch = Math.floor(saved / REBUILD_EVERY);
+			if (batch > lastBatch) rebuild();
+			lastBatch = batch;
+			const { state } = snapshot;
+			if (state.kind === "paused" && lastState !== "paused") {
+				if (cli.isTty) rebuild();
+				else {
+					// Nobody can press r: end the run here (the EPUB is rebuilt at the end); the next invocation resumes.
+					pausedFor = state.reason;
+					queueMicrotask(() => controller.stop());
+				}
+			}
+			lastState = state.kind;
+		});
+
+		let final: RunSnapshot;
+		try {
+			final = await controller.start();
+		} finally {
+			unsubscribe();
+			detach();
+			writer.close();
+		}
+
+		if (final.budgetUsd !== workspace.config.budgetUsd) {
+			workspace.saveConfig({ ...workspace.config, budgetUsd: final.budgetUsd });
+		}
+		if (final.state.kind === "finished") await step.finish?.(new AbortController().signal);
+		rebuild();
+		await rebuilds;
+
+		outcome = pausedFor
+			? { kind: "paused", runId, snapshot: final, reason: pausedFor }
+			: final.state.kind === "finished"
+				? { kind: "finished", runId, snapshot: final }
+				: { kind: "stopped", runId, snapshot: final };
+		return outcome;
+	} finally {
+		store.endRun(runId, outcome?.kind ?? "error");
+	}
+}
+
+/**
+ * Prints how a run ended in one or two plain sentences and returns the exit
+ * code: 0 for every outcome, since a pause or stop is the owner's to resolve.
+ */
+export function reportOutcome(cli: CliContext, command: string, outcome: StepOutcome): number {
+	const s = outcome.snapshot;
+	const done = `${s.done} done · ${countsText(s)}`;
+	const spend = `spent ${formatUsd(s.runSpentUsd)} this run, ${formatUsd(s.spentUsd)} in total`;
+	switch (outcome.kind) {
+		case "finished":
+			print(cli, `${command} finished: ${done}; ${spend}.`);
+			if (s.failed > 0) {
+				print(
+					cli,
+					`${s.failed} failed jobs stay pending. Run \`tsuzuki ${command}\` again to retry them.`,
+				);
+			}
+			break;
+		case "paused":
+			print(cli, `${command} ${describePause(outcome.reason, false)}`);
+			print(cli, `So far: ${done}; ${spend}.`);
+			break;
+		case "stopped":
+			print(
+				cli,
+				`${command} stopped: ${done}; ${spend}. Saved work is kept; run \`tsuzuki ${command}\` again to resume.`,
+			);
+			break;
+	}
+	return 0;
+}

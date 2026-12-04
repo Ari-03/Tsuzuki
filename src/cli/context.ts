@@ -1,0 +1,175 @@
+// What every command gets: where to print, which engines exist, the terminal,
+// plus the small parsing and error helpers the commands share.
+
+import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
+import type { Workspace } from "../core/store.ts";
+import type { EngineId, ModelChoice, NovelConfig } from "../core/types.ts";
+import type { EngineProvider } from "../engines/engine.ts";
+import { openWorkspace, parseConfig } from "../store/index.ts";
+
+/** Everything a command needs from the outside world. Tests build one with fakes. */
+export type CliContext = {
+	engines: EngineProvider;
+	/** Writes raw text to stdout. */
+	stdout: (text: string) => void;
+	/** Writes raw text to stderr. The status line draws here. */
+	stderr: (text: string) => void;
+	stdin: NodeJS.ReadStream;
+	/** True when keys can be read and the status line can redraw in place. */
+	isTty: boolean;
+	/** Terminal width for the status line. */
+	columns: () => number;
+};
+
+/** One `tsuzuki <name>` command. `run` returns the exit code. */
+export type Command = {
+	name: string;
+	summary: string;
+	/** Full `--help` text. */
+	usage: string;
+	run: (args: string[], cli: CliContext) => Promise<number>;
+};
+
+/** Bad arguments: main prints the message and the command's usage, and exits 2. */
+export class UsageError extends Error {
+	override name = "UsageError";
+}
+
+/** Prints one line to stdout. */
+export function print(cli: CliContext, line = ""): void {
+	cli.stdout(`${line}\n`);
+}
+
+/** Prints one line to stderr. */
+export function warn(cli: CliContext, line: string): void {
+	cli.stderr(`${line}\n`);
+}
+
+/** `-C, --dir` is accepted by every command. */
+const COMMON = { dir: { type: "string", short: "C" } } as const satisfies ParseArgsOptionsConfig;
+
+/**
+ * Parses a command's flags strictly with `node:util` parseArgs, adding
+ * `-C/--dir`. Unknown flags, missing values and more than `maxPositionals`
+ * positionals become a UsageError.
+ */
+export function parseFlags<const O extends ParseArgsOptionsConfig>(
+	args: string[],
+	options: O,
+	maxPositionals = 0,
+) {
+	const parse = () => {
+		try {
+			return parseArgs({
+				args,
+				options: { ...COMMON, ...options },
+				strict: true,
+				allowPositionals: true,
+			});
+		} catch (error) {
+			throw new UsageError(error instanceof Error ? error.message : String(error));
+		}
+	};
+	const parsed = parse();
+	if (parsed.positionals.length > maxPositionals) {
+		throw new UsageError(`Unexpected argument "${parsed.positionals[maxPositionals]}".`);
+	}
+	return parsed;
+}
+
+/** A whole-number flag value, or undefined when the flag was not given. */
+export function intFlag(value: string | undefined, flag: string, min = 1): number | undefined {
+	if (value === undefined) return undefined;
+	const n = Number(value);
+	if (!Number.isInteger(n) || n < min) {
+		throw new UsageError(`--${flag} must be a whole number of at least ${min}, not "${value}".`);
+	}
+	return n;
+}
+
+/** A dollar amount flag (`--budget 60` or `--budget 60.50`), or undefined. */
+export function usdFlag(value: string | undefined, flag: string): number | undefined {
+	if (value === undefined) return undefined;
+	const n = Number(value.replace(/^\$/, ""));
+	if (!Number.isFinite(n) || n < 0 || value.trim() === "") {
+		throw new UsageError(`--${flag} must be a dollar amount such as 60 or 12.50, not "${value}".`);
+	}
+	return n;
+}
+
+/** `--from/--to` as an inclusive raw range, or null when neither was given. */
+export function rangeFlags(
+	values: { from?: string; to?: string },
+	lastIndex: number,
+): { from: number; to: number } | null {
+	const from = intFlag(values.from, "from");
+	const to = intFlag(values.to, "to");
+	if (from === undefined && to === undefined) return null;
+	const range = { from: from ?? 1, to: to ?? lastIndex };
+	if (range.to < range.from) throw new UsageError("--to must not be before --from.");
+	return range;
+}
+
+/** Opens the workspace named by `-C` (default: the current folder), runs `fn`, and closes it. */
+export async function withWorkspace<T>(
+	values: { dir?: string },
+	fn: (workspace: Workspace) => Promise<T>,
+): Promise<T> {
+	const workspace = openWorkspace(values.dir ?? ".");
+	try {
+		return await fn(workspace);
+	} finally {
+		workspace.close();
+	}
+}
+
+/**
+ * The translate choice with `--engine/--model/--effort` applied, validated by
+ * the same rules as tsuzuki.json. Nothing is saved.
+ */
+export function overrideChoice(
+	config: NovelConfig,
+	values: { engine?: string; model?: string; effort?: string },
+): ModelChoice {
+	const candidate = {
+		...config,
+		translate: {
+			...config.translate,
+			...(values.engine !== undefined && { engine: values.engine }),
+			...(values.model !== undefined && { model: values.model }),
+			...(values.effort !== undefined && { effort: values.effort }),
+		},
+	};
+	try {
+		return parseConfig(candidate).translate;
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		throw new UsageError(
+			`Invalid --engine, --model or --effort: ${message.replace(/^Invalid tsuzuki\.json: translate\./, "")}.`,
+		);
+	}
+}
+
+/** What to do when an engine is missing, by engine. */
+export const ENGINE_SETUP: Record<EngineId, string> = {
+	"claude-api": "Set ANTHROPIC_API_KEY or run `ant auth login`.",
+	"openai-api": "Set OPENAI_API_KEY.",
+	"claude-plan": "The claude-plan engine is not part of v1.",
+};
+
+/** Throws a plain sentence when the engine for `choice` is unavailable. */
+export function requireEngine(cli: CliContext, choice: ModelChoice): void {
+	const availability = cli.engines(choice.engine);
+	if (availability.kind === "unavailable") {
+		throw new Error(
+			`Engine ${choice.engine} is unavailable (${availability.reason}). ${ENGINE_SETUP[choice.engine]}`,
+		);
+	}
+}
+
+/** `$14.82`, `$0.036`, `$0.0012`: enough digits to see small per-chapter costs. */
+export function formatUsd(value: number): string {
+	const abs = Math.abs(value);
+	const digits = abs >= 1 || abs === 0 ? 2 : abs >= 0.01 ? 3 : 4;
+	return `$${value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+}

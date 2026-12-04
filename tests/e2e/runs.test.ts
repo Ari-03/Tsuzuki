@@ -1,0 +1,178 @@
+// Run behavior through the CLI: resume, budget, pausing errors, dry run,
+// eval, preconditions, status without keys, and help.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { COMMANDS } from "../../src/cli/main.ts";
+import { EngineError } from "../../src/engines/engine.ts";
+import { fakeEngines, makeFixtures, prepareNovel, reply, statusJson, tsuzuki } from "./helpers.ts";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+	for (const cleanup of cleanups.splice(0)) cleanup();
+});
+
+async function novelWithLearned() {
+	const { engines } = fakeEngines("zh");
+	const fixtures = await prepareNovel("zh", engines);
+	cleanups.push(fixtures.cleanup);
+	return fixtures.novel;
+}
+
+describe("translate runs", () => {
+	test("a second run makes no engine calls", async () => {
+		const novel = await novelWithLearned();
+		const first = fakeEngines("zh");
+		expect((await tsuzuki(["translate", "-C", novel], first.engines)).code).toBe(0);
+		expect(first.fake.calls.length).toBe(3);
+		const second = fakeEngines("zh");
+		const again = await tsuzuki(["translate", "-C", novel], second.engines);
+		expect(again.code).toBe(0);
+		expect(second.fake.calls).toHaveLength(0);
+	});
+
+	test("a budget below the estimate pauses with reason budget; a higher --budget finishes", async () => {
+		const novel = await novelWithLearned();
+		const spent = (await statusJson(novel)).spend.totalUsd;
+		const { engines, fake } = fakeEngines("zh");
+		const low = await tsuzuki(
+			["translate", "-C", novel, "--budget", String(spent + 0.000001)],
+			engines,
+		);
+		expect(low.code).toBe(0);
+		expect(low.stdout).toContain("translate paused: budget reached");
+		expect(fake.calls).toHaveLength(0);
+		expect((await statusJson(novel)).chapters.translate.pending).toBe(3);
+
+		const high = await tsuzuki(["translate", "-C", novel, "--budget", "100"], engines);
+		expect(high.code).toBe(0);
+		expect(high.stdout).toContain("translate finished: 3 done");
+		expect((await statusJson(novel)).chapters.translate.pending).toBe(0);
+	});
+
+	test("credit exhausted mid-run pauses in plain words, keeps saved chapters, fails nothing", async () => {
+		const novel = await novelWithLearned();
+		const { engines } = fakeEngines("zh", (request, call) =>
+			call === 0
+				? reply("zh", request)
+				: {
+						kind: "error",
+						error: new EngineError("credit-exhausted", "Your credit balance is too low", {
+							engine: "claude-api",
+						}),
+					},
+		);
+		const run = await tsuzuki(["translate", "-C", novel], engines);
+		expect(run.code).toBe(0);
+		expect(run.stdout).toContain("paused: the provider says the API credit is used up");
+		expect(run.stdout).toContain("Your credit balance is too low");
+		expect(run.stdout).toContain("failed 0");
+		const status = await statusJson(novel);
+		expect(status.chapters.translate.done).toBe(1);
+		expect(status.chapters.translate.pending).toBe(2);
+		expect(readdirSync(join(novel, "out", "chapters"))).toEqual(["0011.md"]);
+	});
+
+	test("--dry-run calls nothing and prints an estimated cost", async () => {
+		const novel = await novelWithLearned();
+		const { engines, fake } = fakeEngines("zh");
+		const dry = await tsuzuki(["translate", "-C", novel, "--dry-run"], engines);
+		expect(dry.code).toBe(0);
+		expect(dry.stdout).toContain("3 chapters to translate");
+		expect(dry.stdout).toMatch(/Estimated cost: \$\d/);
+		expect(dry.stdout).toContain("## Chapter to translate");
+		expect(fake.calls).toHaveLength(0);
+	});
+
+	test("an invalid --model is a usage error", async () => {
+		const novel = await novelWithLearned();
+		const { engines } = fakeEngines("zh");
+		const bad = await tsuzuki(["translate", "-C", novel, "--model", "gpt-6.2-sol"], engines);
+		expect(bad.code).toBe(2);
+		expect(bad.stderr).toContain("cannot run on engine claude-api");
+	});
+});
+
+describe("eval", () => {
+	test("writes eval/report-<runId>.md and nothing in out/chapters", async () => {
+		const novel = await novelWithLearned();
+		const { engines, fake } = fakeEngines("zh");
+		const run = await tsuzuki(["eval", "-C", novel], engines);
+		expect(run.code).toBe(0);
+		const reportPath = /Report: (\S+)/.exec(run.stdout)?.[1] ?? "";
+		expect(reportPath).toMatch(/eval\/report-\d+\.md$/);
+		expect(existsSync(reportPath)).toBe(true);
+		expect(fake.calls.every((c) => c.purpose === "eval")).toBe(true);
+		expect(readdirSync(join(novel, "out", "chapters"))).toEqual([]);
+	});
+});
+
+describe("preconditions", () => {
+	test("commands in the wrong order exit 1 and name the command to run first", async () => {
+		const { root, novel, cleanup } = await makeFixtures("zh");
+		cleanups.push(cleanup);
+		const { engines } = fakeEngines("zh");
+		const expectFirst = async (args: string[], first: string) => {
+			const result = await tsuzuki(args, engines);
+			expect(result.code).toBe(1);
+			expect(result.stderr).toContain(first);
+		};
+		await expectFirst(["status", "-C", novel], "tsuzuki init");
+		expect((await tsuzuki(["init", novel, "--lang", "zh"], engines)).code).toBe(0);
+		await expectFirst(["align", "-C", novel], "tsuzuki import");
+		await expectFirst(["learn", "-C", novel], "tsuzuki align");
+		await expectFirst(["prepass", "-C", novel], "tsuzuki learn");
+		await expectFirst(["translate", "-C", novel], "tsuzuki learn");
+		await expectFirst(["eval", "-C", novel], "tsuzuki learn");
+		await expectFirst(["export", "-C", novel], "tsuzuki translate");
+		const raw = await tsuzuki(["import", "-C", novel, "--raw", join(root, "raw")], engines);
+		expect(raw.code).toBe(0);
+		await expectFirst(["align", "-C", novel], "tsuzuki import");
+	});
+});
+
+describe("status", () => {
+	test("with no API keys reports openai-api unavailable and returns 0", async () => {
+		const { novel, cleanup } = await makeFixtures("ko");
+		cleanups.push(cleanup);
+		expect((await tsuzuki(["init", novel, "--lang", "ko"])).code).toBe(0);
+		const saved = process.env.OPENAI_API_KEY;
+		delete process.env.OPENAI_API_KEY;
+		try {
+			const report = await statusJson(novel);
+			const openai = report.engines.find((e) => e.id === "openai-api");
+			expect(openai?.available).toBe(false);
+			expect(openai?.reason).toContain("OPENAI_API_KEY");
+			const text = await tsuzuki(["status", "-C", novel]);
+			expect(text.code).toBe(0);
+			expect(text.stdout).toContain("openai-api: unavailable");
+		} finally {
+			if (saved !== undefined) process.env.OPENAI_API_KEY = saved;
+		}
+	});
+});
+
+describe("help and usage", () => {
+	test("--help lists all nine commands", async () => {
+		const help = await tsuzuki(["--help"]);
+		expect(help.code).toBe(0);
+		expect(COMMANDS).toHaveLength(9);
+		for (const command of COMMANDS) expect(help.stdout).toContain(`  ${command.name}`);
+	});
+
+	test("every command has --help", async () => {
+		for (const command of COMMANDS) {
+			const help = await tsuzuki([command.name, "--help"]);
+			expect(help.code).toBe(0);
+			expect(help.stdout).toStartWith(`Usage: tsuzuki ${command.name}`);
+		}
+	});
+
+	test("an unknown command or flag exits 2", async () => {
+		expect((await tsuzuki(["frobnicate"])).code).toBe(2);
+		const flag = await tsuzuki(["status", "--nope"]);
+		expect(flag.code).toBe(2);
+		expect(flag.stderr).toContain("Usage: tsuzuki status");
+	});
+});
