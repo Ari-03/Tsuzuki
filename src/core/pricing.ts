@@ -40,7 +40,7 @@ export const PRICES = {
 		input: 2,
 		output: 10,
 		cacheRead: 0.1,
-		cacheWriteShort: 2.5, // derived
+		cacheWriteShort: 2.5,
 		cacheWriteLong: 4,
 	},
 	"claude-haiku-5-5": {
@@ -48,7 +48,7 @@ export const PRICES = {
 		input: 0.1,
 		output: 0.5,
 		cacheRead: 0.01,
-		cacheWriteShort: 0.125, // derived
+		cacheWriteShort: 0.125,
 		cacheWriteLong: 0.2, // derived
 		longContext: { aboveInputTokens: 100_000, input: 0.5, output: 2.5 },
 	},
