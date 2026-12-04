@@ -4,6 +4,7 @@
 // The CLI and the web UI both call these; the run itself goes through
 // `driveStep`, so the safety rules apply whoever started it.
 
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Job } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
@@ -49,8 +50,10 @@ export type RunRequest =
 			/** Only flagged chapters go, none untranslated in the range (the UI's Redo). Implies `retryFlagged`. */
 			onlyFlagged?: boolean;
 			run: RunOverrides;
+			/** The `revision` of the plan the owner confirmed; `prepareRun` refuses with `PlanChanged` when the plan moved since. */
+			confirmed?: string;
 	  }
-	| { command: "eval"; judge: boolean; run: RunOverrides };
+	| { command: "eval"; judge: boolean; run: RunOverrides; confirmed?: string };
 
 /** A translate or eval request: the ones `planTranslate` can plan. */
 export type TranslateRequest = Extract<RunRequest, { command: "translate" | "eval" }>;
@@ -82,7 +85,27 @@ export type TranslatePlan = {
 	judge: JudgePlan | null;
 	/** The first prompt the run would send, or null when it sends none. */
 	prompt: { rawIndex: number; prefix: string; body: string } | null;
+	/** Stale translated chapters the run keeps for free: their prompt is unchanged (ADR 0002). */
+	restamped: number;
+	/** Stale translated chapters among the jobs: their prompt changed, so they are bought again. */
+	retranslated: number;
+	/**
+	 * sha256 of everything above plus the job list and the clearance
+	 * generation. A start request carries it as `confirmed`, so a run whose
+	 * jobs, cost or prompt moved since the owner looked is refused.
+	 */
+	revision: string;
 };
+
+/** A start whose `confirmed` revision is no longer the plan's: what would be sent changed. */
+export class PlanChanged extends Error {
+	override name = "PlanChanged";
+	constructor() {
+		super(
+			"What this run would send has changed since you confirmed it. Look at the numbers again, then start.",
+		);
+	}
+}
 
 /** An engine, model or effort override the tsuzuki.json rules refuse. `detail` says which rule. */
 export class InvalidOverride extends Error {
@@ -117,16 +140,18 @@ export function prepareRun(
  * The job count, estimated cost and first prompt of a translate or eval run,
  * after the same preconditions `prepareRun` checks except the engine's
  * availability, and for an eval with `judge` the judge calls it would add.
- * Saves nothing, not even the budget.
+ * Counts the stale rows the run would restamp and those it buys again, and
+ * hashes it all into `revision`. Saves nothing, not even the budget or a
+ * restamp.
  */
 export function planTranslate(
 	workspace: Workspace,
 	engines: EngineProvider,
 	request: TranslateRequest,
 ): TranslatePlan {
-	const { store, config } = workspace;
+	const { store } = workspace;
 	const { choice, options } = translateSetup(workspace, request);
-	const step = translateStep(workspace, engines, 0, options);
+	const step = translateStep(workspace, engines, 0, { ...options, planOnly: true });
 	const refusedBefore = step.jobs
 		.filter((job) => store.latestTranslation(job.rawIndex, options.purpose)?.status === "refused")
 		.map((job) => job.rawIndex);
@@ -135,7 +160,6 @@ export function planTranslate(
 			? planJudge(workspace, {
 					choice,
 					judge: judgeChoiceOf(workspace.config, engines, choice),
-					generation: step.generation,
 					translating: new Set(step.jobs.map((job) => job.rawIndex)),
 				})
 			: null;
@@ -146,13 +170,30 @@ export function planTranslate(
 		needsPrepass: step.needsPrepass,
 		choice,
 		judge,
+		prompt: firstPrompt(workspace, step, options),
+		restamped: step.restamped.length,
+		retranslated: step.retranslated.length,
 	};
+	const jobs = step.jobs.map((job) => [job.id, job.estimateUsd]);
+	const revision = createHash("sha256")
+		.update(JSON.stringify({ generation: step.generation, jobs, plan }))
+		.digest("hex");
+	return { ...plan, revision };
+}
+
+/** The first prompt a translate or eval step would send, as its worker builds it, or null. */
+function firstPrompt(
+	workspace: Workspace,
+	step: ReturnType<typeof translateStep>,
+	options: TranslateStepOptions,
+): TranslatePlan["prompt"] {
+	const { store, config } = workspace;
 	// The first job that is sent: a blocked chapter is saved as blocked, never sent or shown.
 	const first = step.jobs.find((job) => isClean(store.getNotes(job.rawIndex)));
 	const { generation } = step;
 	const learned = currentLearned(workspace, generation);
 	const chapter = first ? store.getChapter("raw", first.rawIndex) : null;
-	if (!learned || !chapter) return { ...plan, prompt: null };
+	if (!learned || !chapter) return null;
 
 	// The same inputs the worker uses for its prompt.
 	const { prefix, prefixHash } = buildPrefix(learned, config);
@@ -166,7 +207,7 @@ export function planTranslate(
 		...contextOf(workspace, chapter.index, generation),
 		retryFindings: retryFindingsOf(previousRow, options.retryFlagged, generation),
 	});
-	return { ...plan, prompt: { rawIndex: chapter.index, prefix: prompt.prefix, body: prompt.body } };
+	return { rawIndex: chapter.index, prefix: prompt.prefix, body: prompt.body };
 }
 
 /**
@@ -320,7 +361,10 @@ function translateSetup(workspace: Workspace, request: TranslateRequest) {
 /**
  * Translate saves each chapter and rebuilds the EPUB as it goes; eval
  * translates the holdout blind, then writes its report in `finish`, with an
- * optional judge on the fallback model when that engine is ready.
+ * optional judge on the fallback model when that engine is ready. With
+ * `confirmed`, plans again first and throws `PlanChanged` unless the revision
+ * is the same; the caller holds the novel's lock, so nothing moves between
+ * this check and the run.
  */
 function prepareTranslate(
 	workspace: Workspace,
@@ -330,6 +374,12 @@ function prepareTranslate(
 	const { choice, options } = translateSetup(workspace, request);
 	const concurrency = request.run.concurrency ?? workspace.config.concurrency;
 	requireEngine(engines, choice, "translate");
+	if (
+		request.confirmed !== undefined &&
+		planTranslate(workspace, engines, request).revision !== request.confirmed
+	) {
+		throw new PlanChanged();
+	}
 	const { budgetUsd } = request.run;
 	if (budgetUsd !== undefined) workspace.saveConfig({ ...workspace.config, budgetUsd });
 	const { command } = request;

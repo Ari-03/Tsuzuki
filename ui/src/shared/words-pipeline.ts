@@ -127,7 +127,9 @@ export function spentText(spend: {
 	budgetUsd: number | null;
 }): string {
 	const spent = `Spent ${usd(spend.totalUsd, spend.hasEstimate)}`;
-	return spend.budgetUsd === null ? `${spent}, no budget` : `${spent} of ${usd(spend.budgetUsd)}`;
+	return spend.budgetUsd === null
+		? `${spent}, no budget`
+		: `${spent} of ${usd(spend.budgetUsd, false)}`;
 }
 
 /** A run's model, budget and spend so far, for the learn and prepass dialogs. */
@@ -143,7 +145,7 @@ export const budgetHint = (spend: { totalUsd: number; hasEstimate: boolean }) =>
 export const budgetLine = (budgetUsd: number | null) =>
 	budgetUsd === null
 		? "No budget: this run can spend without a cap. Set one in Settings."
-		: `The run pauses when this novel's spend reaches the budget of ${usd(budgetUsd)}.`;
+		: `The run pauses when this novel's spend reaches the budget of ${usd(budgetUsd, false)}.`;
 
 /** The warning of a translate or eval dialog when no budget is set and none is entered. */
 export const NO_BUDGET_TEXT = "No budget: this run can spend without a cap.";
@@ -166,7 +168,49 @@ export function planText(plan: {
 		return "No chapter to translate: every one is already done.";
 	}
 	if (plan.jobs === 0) return "Nothing to send: every chapter in this range is already done.";
-	return `${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd)}. A rough estimate until the first chapters finish.`;
+	return `${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd, false)}. A rough estimate until the first chapters finish.`;
+}
+
+/**
+ * Under the plan line once translations were set aside: how many of them the
+ * run keeps at no cost (`restamped`: the prompt it would send is the one they
+ * were made with) and how many it buys again (`retranslated`, already in the
+ * job count). Empty when there are none.
+ */
+export function restampLines(plan: { restamped: number; retranslated: number }): string[] {
+	const lines: string[] = [];
+	const { restamped: kept, retranslated: again } = plan;
+	if (kept > 0) {
+		const one = kept === 1;
+		lines.push(
+			`${plural(kept, "chapter")} translated before ${one ? "is" : "are"} kept as ${one ? "it is" : "they are"}, at no cost: what would be sent for ${one ? "it" : "them"} has not changed.`,
+		);
+	}
+	if (again > 0) {
+		const one = again === 1;
+		lines.push(
+			`${plural(again, "chapter")} translated before ${one ? "is" : "are"} translated again, because what would be sent for ${one ? "it" : "them"} changed. ${one ? "It is" : "They are"} in the count above.`,
+		);
+	}
+	return lines;
+}
+
+/**
+ * Why Start was refused: the plan the dialog showed is no longer what the
+ * run would send (`PlanChanged` in src/app/runs.ts says the same). The dialog
+ * plans again, so the owner sees the new numbers before starting.
+ */
+export const planChangedText =
+	"What this run would send has changed since you confirmed it. Look at the numbers again, then start.";
+
+/**
+ * The clearance card's line for translated chapters that are set aside (not
+ * released) until translate runs again, or null when there are none.
+ */
+export function setAsideText(chapters: number): string | null {
+	if (chapters === 0) return null;
+	const one = chapters === 1;
+	return `${plural(chapters, "translated chapter")} ${one ? "is" : "are"} set aside until Translate runs again. ${one ? "Its" : "Their"} text is not shown or put in the EPUB until then.`;
 }
 
 /** The dialog's warning for chapters left out because they have no current notes. */

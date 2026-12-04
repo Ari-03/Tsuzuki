@@ -5,6 +5,7 @@
 // Read-only helpers the web UI's views use, so ui/ reaches the pipeline only through src/app.
 export {
 	type AlignOverride,
+	assertClearance,
 	BudgetReached,
 	notesCurrent,
 	prepassFrom,
@@ -14,11 +15,13 @@ export { type LockStatus, lockStatus, novelRevision } from "../store/index.ts";
 export { HOLDOUT_META_KEY, rangeOf } from "../translate/chapters.ts";
 export {
 	describeFinding,
+	type EvalChapterNumbers,
+	type EvalFacts,
 	evalStampPath,
 	holdoutRawIndexes,
+	type PublishedEval,
+	releasedEvalRun,
 	type SavedEvalChapter,
-	type SavedEvalRun,
-	savedEvalRun,
 	translateStart,
 } from "../translate/index.ts";
 export {
@@ -54,7 +57,6 @@ export {
 	epubState,
 	exportBook,
 	exportNovel,
-	writeChapterOutput,
 } from "./export.ts";
 export {
 	type AlignNovelOptions,
@@ -74,6 +76,7 @@ export { type ReleasedLearned, releasedLearned } from "./release.ts";
 export {
 	InvalidOverride,
 	needsPrepassWarning,
+	PlanChanged,
 	type PreparedRun,
 	planTranslate,
 	prepareRun,

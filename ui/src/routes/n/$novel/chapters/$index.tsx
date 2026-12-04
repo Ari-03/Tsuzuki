@@ -2,7 +2,8 @@
 // fan translation side by side, with what the checks found, who declined the
 // chapter, or, for a blocked chapter, only the explanation and no text at all.
 // `?purpose=eval` shows the eval translation of a held-out chapter; `&run=<id>`
-// shows what that eval run saved instead of the latest one.
+// shows what that eval run saved instead of the latest one. Paging and the
+// translation tabs keep both, so the owner stays on the eval run they opened.
 
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
@@ -34,19 +35,26 @@ import {
 	redoOneWords,
 	STATE_LABELS,
 	sendToWords,
+	staleChapterText,
 	WARNINGS_HEADING,
 } from "../../../../shared/words-chapters.ts";
 
-/** The reader of one raw chapter. */
+/**
+ * The reader of one raw chapter. `run` is kept on the Translation tab too, so
+ * going back to the eval translation returns to the same eval run; it only
+ * reaches the server with `purpose=eval`.
+ */
 export const Route = createFileRoute("/n/$novel/chapters/$index")({
 	validateSearch: (search: Record<string, unknown>): { purpose?: "eval"; run?: number } => {
-		if (search.purpose !== "eval") return {};
 		const run = Number(search.run);
-		return Number.isSafeInteger(run) && run > 0 ? { purpose: "eval", run } : { purpose: "eval" };
+		return {
+			...(search.purpose === "eval" && { purpose: "eval" }),
+			...(Number.isSafeInteger(run) && run > 0 && { run }),
+		};
 	},
 	loaderDeps: ({ search }) => ({
 		purpose: search.purpose ?? ("translate" as const),
-		run: search.run,
+		run: search.purpose === "eval" ? search.run : undefined,
 	}),
 	// A path that is not a whole number asks for chapter 0, which the server answers with its sentence.
 	loader: ({ params, deps }) => {
@@ -71,6 +79,7 @@ const STATE_TONES: Record<ReaderChapter["state"], BadgeTone> = {
 	refused: "declined",
 	blocked: "danger",
 	pending: "neutral",
+	stale: "warn",
 };
 
 function ReaderPage() {
@@ -94,10 +103,11 @@ function ReaderPage() {
 			const to = event.key === "ArrowLeft" ? previous : event.key === "ArrowRight" ? next : null;
 			if (to === null) return;
 			event.preventDefault();
+			// The search goes along: an eval run's reader pages through that run (U34).
 			void navigate({
 				to: "/n/$novel/chapters/$index",
 				params: { novel, index: String(to) },
-				search: {},
+				search: (prev) => prev,
 			});
 		};
 		window.addEventListener("keydown", onKey);
@@ -136,7 +146,10 @@ function ReaderPage() {
 									key={purpose}
 									to="/n/$novel/chapters/$index"
 									params={{ novel, index: String(index) }}
-									search={purpose === "eval" ? { purpose } : {}}
+									search={(prev) => ({
+										...prev,
+										purpose: purpose === "eval" ? purpose : undefined,
+									})}
 									aria-current={chapter.purpose === purpose ? "page" : undefined}
 									className={`rounded px-3 py-1 ${chapter.purpose === purpose ? "bg-indigo-soft text-indigo" : "text-ink-soft hover:text-ink"}`}
 								>
@@ -179,6 +192,15 @@ function ReaderPage() {
 					)}
 					{chapter.state === "done" && chapter.machine.warnings.length > 0 && (
 						<Warnings items={chapter.machine.warnings} />
+					)}
+					{chapter.state === "stale" && (
+						<Notice
+							tone="quiet"
+							label="Why this translation is not shown"
+							title={staleChapterText.title}
+						>
+							<p>{staleChapterText.body}</p>
+						</Notice>
 					)}
 					{chapter.state === "refused" && (
 						<Notice
@@ -227,7 +249,7 @@ function ReaderPage() {
 	);
 }
 
-// The previous and next chapter, as links.
+// The previous and next chapter, as links that keep the search (`purpose`, `run`).
 function Pager({
 	novel,
 	previous,
@@ -243,6 +265,7 @@ function Pager({
 				<Link
 					to="/n/$novel/chapters/$index"
 					params={{ novel, index: String(previous) }}
+					search={(prev) => prev}
 					rel="prev"
 					className="text-ink-soft hover:text-indigo"
 				>
@@ -253,6 +276,7 @@ function Pager({
 				<Link
 					to="/n/$novel/chapters/$index"
 					params={{ novel, index: String(next) }}
+					search={(prev) => prev}
 					rel="next"
 					className="text-ink-soft hover:text-indigo"
 				>

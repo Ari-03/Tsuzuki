@@ -80,6 +80,12 @@ function printDryRun(cli: CliContext, plan: TranslatePlan): number {
 		cli,
 		`Estimated cost: ${formatUsd(plan.estimateUsd)} (a rough estimate; measured costs replace it once chapters finish).`,
 	);
+	if (plan.restamped + plan.retranslated > 0) {
+		print(
+			cli,
+			`Set aside since the last clearance change: ${plan.restamped} chapters are kept as they are, free; ${plan.retranslated} are translated again.`,
+		);
+	}
 	if (plan.refusedBefore.length > 0) {
 		print(
 			cli,

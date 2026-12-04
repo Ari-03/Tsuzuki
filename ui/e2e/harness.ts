@@ -15,6 +15,7 @@ import {
 	prepareRun,
 	type RunRequest,
 } from "../../src/app/index.ts";
+import type { EngineId } from "../../src/core/types.ts";
 import type { EngineProvider, EngineRequest } from "../../src/engines/engine.ts";
 import { createFakeEngine, type FakeEngine } from "../../src/engines/fake.ts";
 import {
@@ -69,6 +70,11 @@ export type App = {
 export type AppOptions = {
 	/** Milliseconds each engine call takes (default 200), so a run can be watched and steered. */
 	delayMs?: number;
+	/**
+	 * The id the server's engine reports (default `claude-api`). `claude-plan`
+	 * prices every call by estimate, so amounts show with `~`.
+	 */
+	engineId?: EngineId;
 };
 
 // The zh test book with HARNESS_RAW raw chapters, as two fixture folders.
@@ -139,6 +145,7 @@ export async function startApp(options: AppOptions = {}): Promise<App> {
 	const library = mkdtempSync(join(tmpdir(), "tsuzuki-ui-e2e-"));
 	const fixtures = writeFixtures(mkdtempSync(join(tmpdir(), "tsuzuki-ui-fixtures-")));
 	const fake = createFakeEngine({
+		id: options.engineId ?? "claude-api",
 		delayMs: options.delayMs ?? 200,
 		respond: replyZh,
 	});

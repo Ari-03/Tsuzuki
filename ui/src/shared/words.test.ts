@@ -58,12 +58,17 @@ const CLI = /tsuzuki (learn|prepass|translate|eval|import|align|export|init|stat
 
 describe("usd", () => {
 	test("formats like the CLI, with ~ for an estimate", () => {
-		expect(usd(14.82)).toBe("$14.82");
-		expect(usd(0)).toBe("$0.00");
-		expect(usd(0.0364)).toBe("$0.036");
-		expect(usd(0.00412)).toBe("$0.0041");
-		expect(usd(1234.5)).toBe("$1,234.50");
+		expect(usd(14.82, false)).toBe("$14.82");
+		expect(usd(0, false)).toBe("$0.00");
+		expect(usd(0.0364, false)).toBe("$0.036");
+		expect(usd(0.00412, false)).toBe("$0.0041");
+		expect(usd(1234.5, false)).toBe("$1,234.50");
 		expect(usd(14.82, true)).toBe("~$14.82");
+	});
+
+	test("every call says whether the amount is an estimate (U35)", () => {
+		// @ts-expect-error: the estimate flag has no default.
+		expect(usd(1)).toBe("$1.00");
 	});
 });
 
@@ -92,6 +97,10 @@ describe("pauseText", () => {
 	test("the budget, with both amounts", () => {
 		expect(pauseText({ kind: "budget", spentUsd: 59.98, budgetUsd: 60 })).toBe(
 			"Paused: the budget is reached ($59.98 spent of $60.00). Raise it to continue.",
+		);
+		// Spend priced in part by estimate carries the ~; the budget the owner typed never does.
+		expect(pauseText({ kind: "budget", spentUsd: 59.98, budgetUsd: 60 }, "translate", true)).toBe(
+			"Paused: the budget is reached (~$59.98 spent of $60.00). Raise it to continue.",
 		);
 	});
 
@@ -147,10 +156,30 @@ describe("stateText", () => {
 		expect(stateText(snapshot({ kind: "idle" }))).toBe("Starting");
 		expect(stateText(snapshot({ kind: "running" }))).toBe("Running, 2 chapters in progress");
 		expect(stateText(snapshot({ kind: "running" }, { inFlight: 0 }))).toBe("Running");
-		// Every job settled, the run not ended: learn's style and voices or the eval judge.
+		// The controller says when the step's paid finishing calls go: learn's style and voices, the eval judge.
+		expect(
+			stateText(
+				snapshot({ kind: "running" }, { inFlight: 0, pending: 0, finishing: true }),
+				"eval",
+			),
+		).toBe("Finishing");
+	});
+
+	test("Finishing comes from the snapshot, not from the counts (U26)", () => {
+		// Every job settled but no finishing call is going yet: still running.
 		expect(stateText(snapshot({ kind: "running" }, { inFlight: 0, pending: 0 }), "eval")).toBe(
-			"Finishing",
+			"Running",
 		);
+		// A finishing call that outlives a pause press: the panel still says so.
+		expect(
+			stateText(
+				snapshot(
+					{ kind: "draining", reason: { kind: "user" } },
+					{ inFlight: 0, pending: 0, finishing: true },
+				),
+				"learn",
+			),
+		).toBe("Finishing");
 		expect(stateText(snapshot({ kind: "draining", reason: { kind: "user" } }))).toBe(
 			"Pausing: 2 chapters are finishing",
 		);
@@ -175,15 +204,28 @@ describe("countsText and jobText", () => {
 	});
 
 	test("each job outcome", () => {
-		expect(jobText({ kind: "saved", mark: "done", costUsd: 0.034 })).toBe("done, $0.034");
-		expect(jobText({ kind: "saved", mark: "flagged", costUsd: 0.036 })).toBe(
+		expect(jobText({ kind: "saved", mark: "done", costUsd: 0.034, costIsEstimate: false })).toBe(
+			"done, $0.034",
+		);
+		expect(jobText({ kind: "saved", mark: "flagged", costUsd: 0.036, costIsEstimate: false })).toBe(
 			"flagged by the checks, $0.036",
 		);
-		expect(jobText({ kind: "saved", mark: "refused", costUsd: 0.01 })).toBe(
+		expect(jobText({ kind: "saved", mark: "refused", costUsd: 0.01, costIsEstimate: false })).toBe(
 			"declined by the provider",
 		);
-		expect(jobText({ kind: "saved", mark: "blocked", costUsd: 0 })).toBe("blocked, never sent");
+		expect(jobText({ kind: "saved", mark: "blocked", costUsd: 0, costIsEstimate: false })).toBe(
+			"blocked, never sent",
+		);
 		expect(jobText({ kind: "failed", message: "timeout" })).toBe("failed: timeout");
+	});
+
+	test("a job priced by estimate shows ~ (U35)", () => {
+		expect(jobText({ kind: "saved", mark: "done", costUsd: 0.034, costIsEstimate: true })).toBe(
+			"done, ~$0.034",
+		);
+		expect(jobText({ kind: "saved", mark: "flagged", costUsd: 0.036, costIsEstimate: true })).toBe(
+			"flagged by the checks, ~$0.036",
+		);
 	});
 });
 
@@ -440,9 +482,11 @@ describe("run panel lines", () => {
 		// Jobs still queued, none in flight: Stop goes at once.
 		expect(stopConfirmText(snapshot(running, { inFlight: 0 }))).toBeNull();
 		// The finishing calls are paid work in progress, so Stop still asks.
-		expect(stopConfirmText(snapshot(running, { inFlight: 0, pending: 0 }), "learn")).toStartWith(
-			"The run's last paid calls are in progress.",
-		);
+		expect(
+			stopConfirmText(snapshot(running, { inFlight: 0, pending: 0, finishing: true }), "learn"),
+		).toStartWith("The run's last paid calls are in progress.");
+		// Nothing queued, nothing in flight and no finishing call: Stop goes at once.
+		expect(stopConfirmText(snapshot(running, { inFlight: 0, pending: 0 }), "learn")).toBeNull();
 	});
 
 	test("the budget field", () => {

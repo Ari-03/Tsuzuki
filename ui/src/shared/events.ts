@@ -175,6 +175,7 @@ const jobOutcome: z.ZodType<JobOutcome> = z.union([
 		kind: z.literal("saved"),
 		mark: z.enum(["done", "flagged", "refused", "blocked"]),
 		costUsd: z.number(),
+		costIsEstimate: z.boolean(),
 	}),
 	z.object({ kind: z.literal("failed"), message: z.string() }),
 ]);

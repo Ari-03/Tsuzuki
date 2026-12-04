@@ -6,8 +6,8 @@
 import { existsSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { extname, join } from "node:path";
+import { staysInside } from "../../../src/core/fs.ts";
 import type { ImportResult, Side } from "../../../src/core/types.ts";
-import { staysInside } from "./library.ts";
 
 /** The most files one side may have in one upload. */
 export const MAX_UPLOAD_FILES = 20_000;

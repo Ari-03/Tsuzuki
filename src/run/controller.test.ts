@@ -411,3 +411,18 @@ test("a failed attempt is retried before untouched jobs start", async () => {
 	expect(controller.snapshot().pending).toBe(2);
 	controller.stop();
 });
+
+test("finishing is true while the finisher runs, and false once the run ends", async () => {
+	const seen: boolean[] = [];
+	const controller = createRunController({
+		...options({ jobs: jobs(1), worker: async () => ok() }),
+		finisher: async () => {
+			seen.push(controller.snapshot().finishing);
+			return null;
+		},
+	});
+	expect(controller.snapshot().finishing).toBe(false);
+	const final = await controller.start();
+	expect(seen).toEqual([true]);
+	expect(final.finishing).toBe(false);
+});

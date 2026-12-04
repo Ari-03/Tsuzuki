@@ -4,7 +4,8 @@
 // is refused.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Workspace } from "../../../src/core/store.ts";
 import type { GlossaryEntry } from "../../../src/core/types.ts";
 import { createFakeEngine } from "../../../src/engines/fake.ts";
@@ -24,6 +25,7 @@ import {
 } from "./glossary.ts";
 import { novelDir } from "./library.ts";
 import { createRunManager, type RunManager } from "./runs.ts";
+import { learnedView } from "./views.ts";
 
 const { engines } = fakeEngines("zh");
 
@@ -242,6 +244,87 @@ describe("saving an entry", () => {
 		await expect(refusal(newTerm({ source: " " }))).rejects.toThrow(GLOSSARY_REFUSALS.noSource);
 		expect(bundle(novel).entries).toHaveLength(3);
 	});
+});
+
+test("U29: a clash with a learned entry hidden by a stale bundle names nothing from it", async () => {
+	const { novel } = await learnedNovel();
+	const before = bundle(novel);
+	const sect = before.entry("青云宗");
+	if (!sect) throw new Error("the fixture has no 青云宗");
+	// Give the learned entry another form, as learn would from the chapters, then make the bundle stale.
+	const withAlias = { ...sect, aliases: ["青云"] };
+	writeFileSync(
+		`${novel}/learned/glossary.json`,
+		`${JSON.stringify({ version: 1, sourceLang: "zh", entries: before.entries.map((e) => (e === sect ? withAlias : e)) }, null, 2)}\n`,
+	);
+	expect((await tsuzuki(["translate", "-C", novel, "--concurrency", "1"], refusing)).code).toBe(0);
+	expect(bundle(novel).stamp).not.toBe(bundle(novel).clearance);
+
+	const clashes = [
+		newTerm({ source: "青云" }), // the hidden entry's other form
+		newTerm({ source: "青云宗" }), // the hidden entry itself
+		newTerm({ source: "大师", aliases: ["青云宗"] }), // the hidden entry as one of the other forms
+	];
+	for (const edit of clashes) {
+		const error = await locked(novel, (workspace) => saveGlossaryEntry(workspace, edit)).catch(
+			(e: unknown) => e,
+		);
+		expect(error).toBeInstanceOf(Error);
+		const text = error instanceof Error ? error.message : "";
+		expect(text).toBe(GLOSSARY_REFUSALS.hiddenClash);
+		for (const leaked of [sect.source, sect.rendering, "青云"]) expect(text).not.toContain(leaked);
+	}
+	expect(bundle(novel).entries).toEqual(before.entries.map((e) => (e === sect ? withAlias : e)));
+});
+
+test("U23: a glossary file linked out of the novel is refused and none of its text is read", async () => {
+	const { root, novel } = await learnedNovel();
+	const secret = "外面的秘密";
+	const outside = join(root, "outside.json");
+	writeFileSync(
+		outside,
+		JSON.stringify({ version: 1, sourceLang: "zh", entries: [{ ...newTerm(), source: secret }] }),
+	);
+	rmSync(`${novel}/learned/glossary.json`);
+	symlinkSync(outside, `${novel}/learned/glossary.json`);
+	const workspace = openWorkspace(novel);
+	try {
+		const error = (() => {
+			try {
+				checkGlossaryChange(workspace, { save: newTerm() });
+			} catch (e) {
+				return e;
+			}
+			return null;
+		})();
+		expect(error).toBeInstanceOf(Error);
+		const text = error instanceof Error ? error.message : "";
+		expect(text).toContain("leads out of the novel folder");
+		expect(text).not.toContain(secret);
+	} finally {
+		workspace.close();
+	}
+});
+
+test("U23: the glossary page refuses a learned file linked out of the novel, and shows none of it", async () => {
+	const { root, novel } = await learnedNovel();
+	const secret = "A style guide that lives outside the novel folder.";
+	writeFileSync(join(root, "outside.md"), secret);
+	rmSync(`${novel}/learned/style-guide.md`);
+	symlinkSync(join(root, "outside.md"), `${novel}/learned/style-guide.md`);
+	const workspace = openWorkspace(novel);
+	try {
+		expect(() => learnedView(workspace)).toThrow("leads out of the novel folder");
+		let text = "";
+		try {
+			learnedView(workspace);
+		} catch (error) {
+			text = error instanceof Error ? error.message : "";
+		}
+		expect(text).not.toContain(secret);
+	} finally {
+		workspace.close();
+	}
 });
 
 test("the check before the lock refuses as the save would, and never writes", async () => {

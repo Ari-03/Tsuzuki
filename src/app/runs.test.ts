@@ -13,11 +13,15 @@ import {
 	reply,
 	tsuzuki,
 } from "../../tests/e2e/helpers.ts";
+import type { Workspace } from "../core/store.ts";
 import type { EngineProvider } from "../engines/engine.ts";
+import { createFakeEngine } from "../engines/fake.ts";
 import { NOTES_SCHEMA } from "../knowledge/index.ts";
 import { openWorkspace } from "../store/index.ts";
+import type { JobOutcome } from "./drive.ts";
 import {
 	InvalidOverride,
+	PlanChanged,
 	planTranslate,
 	prepareRun,
 	type RunHooks,
@@ -332,5 +336,102 @@ describe("runs", () => {
 		expect(plan.jobs).toBe(RAW - HUMAN);
 		expect(plan.prompt?.rawIndex).toBe(HUMAN + 2);
 		expect(plan.prompt?.body).not.toContain(`第${HUMAN + 1}章`);
+	});
+});
+
+describe("round 3", () => {
+	const SCORES = JSON.stringify({ accuracy: 4, fluency: 4, styleMatch: 4, mistranslations: [] });
+
+	// Flags raw chapter `n`'s clean notes for minors, which raises the generation.
+	function flag(workspace: Workspace, n: number) {
+		const notes = workspace.store.getNotes(n);
+		if (!notes) throw new Error(`no notes for raw chapter ${n}`);
+		workspace.store.saveNotes({
+			...notes,
+			contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+		});
+	}
+
+	test("U28: a start confirmed before a flag is refused and records nothing; the plan as it is now starts", async () => {
+		const workspace = open(await learnedNovel());
+		const { engines, fake } = fakeEngines("zh");
+		const request = translateRequest();
+		const before = planTranslate(workspace, engines, request);
+		expect(before.revision).toMatch(/^[0-9a-f]{64}$/);
+		expect(planTranslate(workspace, engines, request).revision).toBe(before.revision);
+
+		flag(workspace, HUMAN + 2);
+		await prepareRun(workspace, engines, { command: "learn", holdout: null }).run(quietHooks());
+		await prepareRun(workspace, engines, { command: "prepass", range: null }).run(quietHooks());
+		const runs = workspace.store.listRuns().length;
+		const calls = fake.calls.length;
+		const stale = { ...request, confirmed: before.revision };
+		expect(() => prepareRun(workspace, engines, stale)).toThrow(PlanChanged);
+		expect(() => prepareRun(workspace, engines, stale)).toThrow(
+			"What this run would send has changed since you confirmed it. Look at the numbers again, then start.",
+		);
+		expect(workspace.store.listRuns()).toHaveLength(runs);
+		expect(fake.calls).toHaveLength(calls);
+
+		const now = planTranslate(workspace, engines, request);
+		expect(now.revision).not.toBe(before.revision);
+		const { outcome } = await prepareRun(workspace, engines, {
+			...request,
+			confirmed: now.revision,
+		}).run(quietHooks());
+		expect(outcome.kind).toBe("finished");
+	});
+
+	test("U25: a judge refusal naming minors on the last call pauses the eval and publishes no report", async () => {
+		const last = BOOKS.zh.raw(HUMAN)[0] ?? "-";
+		const { engines, fake } = fakeEngines("zh", (request) =>
+			request.purpose !== "eval-judge"
+				? reply("zh", request)
+				: request.body.includes(last)
+					? { kind: "refusal", category: "involves a minor" }
+					: { kind: "ok", text: SCORES },
+		);
+		const workspace = open(await learnedNovel());
+		const { outcome } = await prepareRun(workspace, engines, {
+			command: "eval",
+			judge: true,
+			run: {},
+		}).run(quietHooks());
+		expect(outcome).toMatchObject({
+			kind: "paused",
+			reason: { kind: "engine", error: "clearance-changed" },
+		});
+		expect(fake.calls.filter((c) => c.purpose === "eval-judge")).toHaveLength(HOLDOUT);
+		for (const name of [`report-${outcome.runId}.md`, `report-${outcome.runId}.json`]) {
+			expect(existsSync(join(workspace.paths.evalDir, name))).toBe(false);
+		}
+	});
+
+	test("U35: a job priced by estimate says so through onJob", async () => {
+		const workspace = open(await learnedNovel());
+		const fake = createFakeEngine({
+			id: "claude-plan",
+			respond: (request) => reply("zh", request),
+		});
+		const engines: EngineProvider = () => ({ kind: "ready", engine: fake });
+		const jobs: JobOutcome[] = [];
+		await prepareRun(workspace, engines, translateRequest()).run({
+			...quietHooks(),
+			onJob: (_, result) => jobs.push(result),
+		});
+		expect(jobs).toHaveLength(RAW - HUMAN);
+		for (const job of jobs) expect(job).toMatchObject({ kind: "saved", costIsEstimate: true });
+	});
+
+	test("U20: the plan counts restamped and retranslated chapters", async () => {
+		const workspace = open(await learnedNovel());
+		const { engines } = fakeEngines("zh");
+		await prepareRun(workspace, engines, translateRequest()).run(quietHooks());
+		flag(workspace, 2);
+		await prepareRun(workspace, engines, { command: "learn", holdout: null }).run(quietHooks());
+		await prepareRun(workspace, engines, { command: "prepass", range: null }).run(quietHooks());
+		const plan = planTranslate(workspace, engines, translateRequest());
+		expect(plan.restamped + plan.retranslated).toBe(RAW - HUMAN);
+		expect(plan.jobs).toBe(plan.retranslated);
 	});
 });

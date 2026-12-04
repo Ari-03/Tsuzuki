@@ -10,6 +10,13 @@ import { escapeXml, markdownToXhtml } from "./markdown.ts";
 /** One translated chapter ready for output. `markdown` starts with `# <title>`. */
 export type OutputChapter = { index: number; title: string; markdown: string };
 
+const HEADING = /^\s*#\s+([^\n]+)/;
+
+/** A translation's title: its leading `# ` heading, or `Chapter <index>` when it has none. */
+export function chapterTitle(markdown: string, index: number): string {
+	return HEADING.exec(markdown)?.[1]?.trim() ?? `Chapter ${index}`;
+}
+
 const padIndex = (index: number, total: number) =>
 	String(index).padStart(Math.max(4, String(total).length), "0");
 

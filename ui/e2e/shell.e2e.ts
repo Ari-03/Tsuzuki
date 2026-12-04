@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { RunRequest } from "../../src/app/index.ts";
-import { type App, HARNESS_RAW, startApp } from "./harness.ts";
+import { type App, HARNESS_RAW, startApp, until } from "./harness.ts";
 
 const TO_TRANSLATE = HARNESS_RAW - 10;
 
@@ -17,10 +17,10 @@ afterAll(async () => {
 	await app?.close();
 });
 
-const translate = (concurrency: number): RunRequest => ({
+const translate = (concurrency: number, limit: number | null = null): RunRequest => ({
 	command: "translate",
 	range: null,
-	limit: null,
+	limit,
 	retryFlagged: false,
 	retryRefused: false,
 	run: { concurrency },
@@ -109,6 +109,66 @@ describe("shell", () => {
 		expect(runs.activity(id)).toBeNull();
 		await end.getByRole("button", { name: "Dismiss" }).click();
 		await end.waitFor({ state: "detached" });
+		expect(app.errors).toEqual([]);
+	});
+
+	test("a Stop confirmation opened on one run never stops the next one (U33)", async () => {
+		const id = await app.makeNovel("prepassed", "two-runs", "Two Runs");
+		const { page, runs } = app;
+		const eventsPath = `/api/novels/${id}/events`;
+		const hello = (activity: ReturnType<typeof runs.activity>) =>
+			`retry: 100\nevent: hello\ndata: ${JSON.stringify({ type: "hello", serverId: "test", activity, last: null })}\n\n`;
+
+		// Run 1: two chapters, one at a time, so one is in flight when Stop is pressed.
+		await runs.start(id, translate(1, 2));
+		const first = runs.activity(id);
+		// The page's event stream is served from here: run 1 as it is now, then, on the
+		// reconnect, run 2 directly, as a page that missed run 1's end would hear it.
+		let second: (body: string) => void = () => {};
+		const secondBody = new Promise<string>((resolve) => {
+			second = resolve;
+		});
+		let connections = 0;
+		await page.route(
+			(url) => url.pathname === eventsPath,
+			async (route) => {
+				connections += 1;
+				if (connections === 1)
+					return route.fulfill({ contentType: "text/event-stream", body: hello(first) });
+				if (connections === 2) {
+					return route.fulfill({ contentType: "text/event-stream", body: await secondBody });
+				}
+				return route.continue();
+			},
+		);
+		try {
+			await page.goto(`${app.url}/n/${id}`);
+			const panel = page.getByRole("region", { name: "Run in progress" });
+			await panel.getByText(/^Running, 1 chapter in progress$/).waitFor();
+			await panel.getByRole("button", { name: "Stop" }).click();
+			const dialog = page.getByRole("dialog", { name: "Stop this run?" });
+			await dialog.waitFor();
+
+			// Run 1 ends and run 2 starts while the page hears nothing.
+			await until(() => runs.activity(id) === null, 15_000);
+			await runs.start(id, translate(1, 12));
+			const next = runs.activity(id);
+			expect(next?.kind === "run" && first?.kind === "run" && next.runId !== first.runId).toBe(
+				true,
+			);
+			second(hello(next));
+			await panel.getByText(/^\d+ of 12 chapters$/).waitFor();
+			await page.waitForTimeout(300);
+
+			// Whatever the dialog shows now, pressing it must not stop run 2.
+			if (await dialog.isVisible()) {
+				await dialog.getByRole("button", { name: "Stop now" }).click();
+			}
+			const end = page.getByRole("region", { name: "Last run" });
+			await end.getByText(/^Translate finished\./).waitFor({ timeout: 30_000 });
+		} finally {
+			await page.unrouteAll();
+		}
 		expect(app.errors).toEqual([]);
 	});
 });

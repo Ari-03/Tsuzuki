@@ -1,10 +1,12 @@
 // Reading derived data under the clearance generation (ADR 0001): what is
-// current, the error a stale bundle gives, and the reply cache keyed by prompt.
+// current, the error a stale bundle gives, the check a step makes before it
+// publishes, and the reply cache keyed by prompt.
 
 import type { Store, Workspace } from "../core/store.ts";
 import {
 	type ChapterNotes,
 	type ChapterRange,
+	type EngineId,
 	isClean,
 	type Learned,
 	type ModelChoice,
@@ -35,6 +37,18 @@ export function staleLearned(store: Store): Error {
 	return new Error(
 		`What was learned is out of date: ${reason}. Run "tsuzuki learn", then "tsuzuki prepass".`,
 	);
+}
+
+/**
+ * Throws `clearance-changed` when the store's generation is no longer
+ * `generation`, the one the step read first. A step calls it where the gate
+ * cannot: after a response it is about to use, and before it publishes what
+ * it built. `engine` is the one whose work is checked, for the error's detail.
+ */
+export function assertClearance(store: Store, generation: number, engine: EngineId): void {
+	if (store.clearance() === generation) return;
+	const reason = store.clearanceReason() ?? "the clearance changed";
+	throw new EngineError("clearance-changed", reason, { engine });
 }
 
 // A learn prompt on `choice`, and the check its reply must pass.
@@ -71,7 +85,8 @@ export function cachedReply<T>(store: Store, prompt: CachedPrompt<T>): T | null 
  * One request through `engine`, answered from `meta` when this exact choice and
  * prompt was answered before. A reply is a function of its prompt alone, so it
  * needs no stamp. A new reply is booked in the ledger under purpose `learn`,
- * then saved; `costUsd` is 0 for a cached one. A reply that does not parse
+ * then saved; `costUsd` is 0 for a cached one, and `costIsEstimate` says
+ * whether the provider's price was estimated. A reply that does not parse
  * throws `invalid-request`. A prompt the clearance gate recorded as refused
  * for naming minors (it flagged `subjects` then) throws `invalid-request`
  * whose message says so, without a call when it was refused before; when it
@@ -82,11 +97,11 @@ export async function cachedCall<T>(
 	workspace: Workspace,
 	request: CachedRequest<T>,
 	signal: AbortSignal,
-): Promise<{ reply: T; costUsd: number }> {
+): Promise<{ reply: T; costUsd: number; costIsEstimate: boolean }> {
 	const { store, config } = workspace;
 	const { choice, prefix, body, isValid } = request;
 	const cached = cachedReply(store, request);
-	if (cached !== null) return { reply: cached, costUsd: 0 };
+	if (cached !== null) return { reply: cached, costUsd: 0, costIsEstimate: false };
 	const refused = () =>
 		store.isRefusedPrompt(refusalKey(request))
 			? new EngineError(
@@ -121,5 +136,5 @@ export async function cachedCall<T>(
 	if (after) throw after;
 	const reply = parseJsonReply(result, isValid);
 	store.setMeta(replyKey(request), JSON.stringify(reply));
-	return { reply, costUsd: result.costUsd };
+	return { reply, costUsd: result.costUsd, costIsEstimate: result.costIsEstimate };
 }

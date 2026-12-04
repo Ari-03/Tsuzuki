@@ -37,10 +37,8 @@ export type StepOutcome = { runId: number; snapshot: RunSnapshot; failures: JobF
 /** What the status line or run panel shows besides the snapshot: cache use and the `~` flag. */
 export type RunMeter = { cacheShare: number | null; hasEstimate: boolean };
 
-/** One job's result as `onJob` reports it. */
-export type JobOutcome =
-	| { kind: "saved"; mark: JobResult["mark"]; costUsd: number }
-	| { kind: "failed"; message: string };
+/** One job's result as `onJob` reports it. `costIsEstimate` is true when part of `costUsd` was priced by estimate. */
+export type JobOutcome = ({ kind: "saved" } & JobResult) | { kind: "failed"; message: string };
 
 /** Everything `driveStep` needs besides the step builder. */
 export type DriveOptions<J extends Job> = {
@@ -95,15 +93,17 @@ const savedOf = (s: RunSnapshot) => s.done + s.flagged + s.refused + s.blocked;
  * provider that meters cache use), and drives it with the controller. Budget
  * is the novel's total: spend before this run counts. `step.finish` runs
  * inside the controller once every job is through, and only with the
- * clearance generation where the step was built (else the run ends `paused`
- * for `clearance-changed`, as when the gate stops it). While it runs the run
- * stays `running`: stop aborts its signal and ends the run `stopped`, pause
- * lets it complete, and each of its paid calls publishes a snapshot first.
- * Its calls go through `budgetGuard` with the controller's live budget; a call
- * the budget cannot cover pauses the run with reason budget, and resume runs
- * `finish` again. An error from `finish` after the generation moved (a refusal
- * naming minors there flags chapters) ends the run `paused` for
- * `clearance-changed`; any other error is rethrown as `FinishFailed`.
+ * clearance generation where the step was built. The generation is compared
+ * before `finish` and again once it resolves or throws: when it moved (a
+ * refusal naming minors there flags chapters) the run ends `paused` for
+ * `clearance-changed`, as when the gate stops it. While `finish` runs the run
+ * stays `running` with `snapshot.finishing` set: stop aborts its signal and
+ * ends the run `stopped`, pause lets it complete, and each of its paid calls
+ * publishes a snapshot first. Its calls go through `budgetGuard` with the
+ * controller's live budget; a call the budget cannot cover pauses the run with
+ * reason budget, and an engine error that pauses runs (credit, spend limit,
+ * auth) pauses it with that reason. Resume runs `finish` again. Any other
+ * error is rethrown as `FinishFailed`.
  * A pause the caller keeps in the process (`endOnPause` false) rebuilds the
  * EPUB and waits for resume or stop; a `clearance-changed` pause always ends
  * the run, since nothing in this process can fix it and learn needs the lock.
@@ -177,7 +177,7 @@ export async function driveStep<J extends Job>(
 				const result = await step.worker(job, signal);
 				failures.delete(job.id);
 				finished.push({ job, error: null });
-				report(job, { kind: "saved", mark: result.mark, costUsd: result.costUsd });
+				report(job, { kind: "saved", ...result });
 				return result;
 			} catch (error) {
 				const failure =
@@ -212,13 +212,18 @@ export async function driveStep<J extends Job>(
 			finishing = changed;
 			try {
 				await step.finish(signal);
-				return null;
+				// What finish built may be published already; the next run builds it again.
+				return store.clearance() !== generation ? clearancePause() : null;
 			} catch (error) {
 				// A refusal naming minors flagged chapters (or another write moved the generation):
 				// what finish was building is stale, so the run pauses for a rebuild.
 				if (store.clearance() !== generation) return clearancePause();
 				if (error instanceof BudgetReached) {
 					return { kind: "budget", spentUsd: error.spentUsd, budgetUsd: error.budgetUsd };
+				}
+				// Credit, spend limit or auth: the owner acts, then resume runs finish again.
+				if (error instanceof EngineError && pausesRun(error) && !signal.aborted) {
+					return { kind: "engine", error: error.kind, message: error.message };
 				}
 				// A stop aborted it; the controller ends the run as stopped.
 				if (!signal.aborted) finishErrors.push({ error });

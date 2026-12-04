@@ -38,12 +38,16 @@ export const translateRequest = z.discriminatedUnion("command", [
 	evalRun,
 ]) satisfies z.ZodType<TranslateRequest>;
 
-/** Any run the manager can start. */
+// The plan's `revision` the start dialog showed. `prepareRun` plans again under
+// the novel's lock and refuses the start (`PlanChanged`) when it differs (U28).
+const confirmed = { confirmed: z.string().min(1) };
+
+/** Any run the manager can start. A paid translate or eval start carries the revision the owner confirmed. */
 export const runRequest = z.discriminatedUnion("command", [
 	z.object({ command: z.literal("learn"), holdout: z.number().int().min(0).nullable() }),
 	z.object({ command: z.literal("prepass"), range: range.nullable() }),
-	translate,
-	evalRun,
+	translate.extend(confirmed),
+	evalRun.extend(confirmed),
 ]) satisfies z.ZodType<RunRequest>;
 
 /** A run-panel button. */

@@ -5,11 +5,13 @@
 // touches the bundle's stamp (meta.learned_generation) or calls saveLearned,
 // so an edit can never make a stale bundle look current. While the bundle is
 // stale, a learned entry cannot be saved: that would keep its fields, built
-// from data that lost clearance, through the next learn. The callers run them
-// inside `RunManager.task(novel, "glossary", ...)`, which holds the lock.
+// from data that lost clearance, through the next learn. What the owner can
+// see is `releasedLearned` (ADR 0002); a clash with an entry it hides is
+// refused with one sentence that names nothing from that entry. The callers
+// run them inside `RunManager.task(novel, "glossary", ...)`, which holds the lock.
 
-import { existsSync } from "node:fs";
 import { z } from "zod";
+import { releasedLearned } from "../../../src/app/index.ts";
 import { readInside, writeFileAtomic } from "../../../src/core/fs.ts";
 import type { Workspace } from "../../../src/core/store.ts";
 import type { Glossary, GlossaryEntry } from "../../../src/core/types.ts";
@@ -21,7 +23,6 @@ import {
 	ownEntryText,
 	unreadableText,
 } from "../shared/words-glossary-edit.ts";
-import { staysInside } from "./library.ts";
 
 /** What the edit dialog sends: the fields the owner can change, and whether this is a new term. */
 export type GlossaryEdit = Pick<
@@ -89,27 +90,35 @@ const tidyList = (items: string[], except: string) =>
 
 const issueText = (error: z.ZodError) => error.issues[0]?.message ?? "";
 
-// The glossary on disk, checked. Refuses before learn and when the file does not pass the check.
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+// The glossary on disk, checked. Refuses before learn, for a link that leads
+// out of the novel folder, and when the file does not pass the check.
 function readGlossary(workspace: Workspace): Glossary {
-	const path = workspace.paths.glossary;
-	if (!existsSync(path)) throw new Error(GLOSSARY_REFUSALS.notLearned);
-	if (!staysInside(workspace.paths.root, path)) {
-		throw new Error(unreadableText("It is a link that leads outside the novel folder."));
+	let bytes: Buffer | null;
+	try {
+		bytes = readInside(workspace.paths.root, workspace.paths.glossary);
+	} catch (error) {
+		throw new Error(unreadableText(messageOf(error)));
 	}
+	if (bytes === null) throw new Error(GLOSSARY_REFUSALS.notLearned);
 	let json: unknown;
 	try {
-		json = JSON.parse(readInside(workspace.paths.root, path)?.toString("utf8") ?? "");
+		json = JSON.parse(bytes.toString("utf8"));
 	} catch (error) {
-		throw new Error(unreadableText(error instanceof Error ? error.message : String(error)));
+		throw new Error(unreadableText(messageOf(error)));
 	}
 	const parsed = glossarySchema.safeParse(json);
 	if (!parsed.success) throw new Error(unreadableText(issueText(parsed.error)));
 	return parsed.data;
 }
 
-// True when learned/ carries the current clearance generation's stamp.
-const bundleCurrent = (workspace: Workspace) =>
-	workspace.loadLearned()?.generation === workspace.store.clearance();
+// Whether the bundle is current, and which entries `releasedLearned` hides from the owner.
+function released(workspace: Workspace) {
+	const { current, glossary } = releasedLearned(workspace);
+	const shown = new Set(glossary.map((entry) => entry.source));
+	return { current, hidden: (entry: GlossaryEntry) => !shown.has(entry.source) };
+}
 
 // The changed glossary, sorted and checked as a whole.
 function checked(glossary: Glossary): Glossary {
@@ -134,18 +143,23 @@ function edited(workspace: Workspace, edit: GlossaryEdit) {
 	if (source === "") throw new Error(GLOSSARY_REFUSALS.noSource);
 	if (rendering === "") throw new Error(GLOSSARY_REFUSALS.noRendering);
 
+	const bundle = released(workspace);
+	// A refusal that would name an entry the owner cannot see names nothing.
+	const clash = (entry: GlossaryEntry, text: string) =>
+		new Error(bundle.hidden(entry) ? GLOSSARY_REFUSALS.hiddenClash : text);
+
 	const current = glossary.entries.find((entry) => entry.source === source);
 	const others = glossary.entries.filter((entry) => entry !== current);
-	if (edit.adding && current) throw new Error(alreadyThereText(source));
+	if (edit.adding && current) throw clash(current, alreadyThereText(source));
 	if (!edit.adding && !current) throw new Error(goneText(source));
-	if (current && current.origin !== "manual" && !bundleCurrent(workspace)) {
+	if (current && current.origin !== "manual" && !bundle.current) {
 		throw new Error(GLOSSARY_REFUSALS.staleLearned);
 	}
 	const owner = others.find((entry) => entry.aliases.includes(source));
-	if (edit.adding && owner) throw new Error(aliasOfText(source, owner.source));
+	if (edit.adding && owner) throw clash(owner, aliasOfText(source, owner.source));
 	const aliases = tidyList(edit.aliases, source);
-	const taken = aliases.find((alias) => others.some((entry) => entry.source === alias));
-	if (taken !== undefined) throw new Error(ownEntryText(taken));
+	const taken = others.find((entry) => aliases.includes(entry.source));
+	if (taken !== undefined) throw clash(taken, ownEntryText(taken.source));
 
 	const note = edit.note?.trim() ?? "";
 	const entry: GlossaryEntry = {

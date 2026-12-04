@@ -5,7 +5,9 @@ import {
 	chapterHeading,
 	chaptersSummary,
 	columnName,
+	fanWithheldText,
 	filterHint,
+	inFilter,
 	isChapterFilter,
 	madeByText,
 	missingText,
@@ -17,6 +19,7 @@ import {
 	rowNote,
 	STATE_LABELS,
 	sendToWords,
+	staleChapterText,
 } from "./words-chapters.ts";
 
 const row = (state: keyof typeof STATE_LABELS, extra = {}) => ({
@@ -28,9 +31,9 @@ const row = (state: keyof typeof STATE_LABELS, extra = {}) => ({
 });
 
 describe("words for the chapter table", () => {
-	test("every state is a filter, plus All", () => {
+	test("every state is a filter, plus All; Pending also holds set-aside chapters", () => {
 		expect(CHAPTER_FILTERS.map((f): string => f.id).sort()).toEqual(
-			["all", ...Object.keys(STATE_LABELS)].sort(),
+			["all", ...Object.keys(STATE_LABELS).filter((state) => state !== "stale")].sort(),
 		);
 		expect(isChapterFilter("flagged")).toBe(true);
 		expect(isChapterFilter("all")).toBe(true);
@@ -125,6 +128,31 @@ describe("words for the start dialogs", () => {
 		);
 		expect(budgetLine({ totalUsd: 14.82, hasEstimate: true, budgetUsd: 60 })).toBe(
 			"Budget $60.00 for this novel in total. ~$14.82 spent so far.",
+		);
+	});
+});
+
+describe("set-aside chapters and withheld fan text (U20, U21)", () => {
+	test("a set-aside chapter is labelled, counted as pending and explained", () => {
+		expect(STATE_LABELS.stale).toBe("set aside");
+		expect(inFilter("stale", "pending")).toBe(true);
+		expect(inFilter("pending", "pending")).toBe(true);
+		expect(inFilter("stale", "done")).toBe(false);
+		expect(inFilter("stale", "all")).toBe(true);
+		expect(inFilter("done", "done")).toBe(true);
+		expect(filterHint("pending")).toContain("set aside");
+		expect(staleChapterText).toEqual({
+			title: "Set aside until Translate runs again.",
+			body: "This chapter was translated before the clearance changed, so its translation is not shown or put in the EPUB for now. The next translate run keeps it at no cost when what would be sent for it has not changed, and translates it again otherwise.",
+		});
+	});
+
+	test("the fan text says why it is withheld: a blocked chapter, or a pair not checked yet", () => {
+		expect(fanWithheldText("blocked")).toBe(
+			"The fan translation is not shown here: its chapters also cover a raw chapter that is blocked, so they may hold that chapter's text.",
+		);
+		expect(fanWithheldText("unchecked")).toBe(
+			"The fan translation shows once this chapter is checked. The prepass checks it.",
 		);
 	});
 });

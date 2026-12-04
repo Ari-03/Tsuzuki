@@ -3,9 +3,9 @@
 // into a path and refuses anything that could reach outside the library,
 // including through a symbolic link (DESIGN section 7, point 6).
 
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
-import { evalStampPath, type SavedEvalRun, savedEvalRun } from "../../../src/app/index.ts";
+import { lstatSync, readdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { staysInside } from "../../../src/core/fs.ts";
 import type { Workspace } from "../../../src/core/store.ts";
 import { openWorkspace } from "../../../src/store/index.ts";
 import { runtime } from "./runtime.ts";
@@ -40,28 +40,6 @@ const MANAGED = [
 	join("out", "chapters"),
 	"eval",
 ];
-
-/**
- * True when `path` stays inside `folder` once links are followed: the path
- * itself when something is there, else the nearest existing folder above it,
- * which is where a write would land. Call it before reading a file in a novel
- * folder, or writing one the server did not just create.
- */
-export function staysInside(folder: string, path: string): boolean {
-	let probe = resolve(path);
-	while (entry(probe) === undefined) {
-		const up = dirname(probe);
-		if (up === probe) return false;
-		probe = up;
-	}
-	try {
-		const real = realpathSync(probe);
-		const base = realpathSync(folder);
-		return real === base || real.startsWith(`${base}${sep}`);
-	} catch {
-		return false; // a link to nothing
-	}
-}
 
 /**
  * The folder of novel `id` inside the library. Throws a plain sentence for a
@@ -108,14 +86,4 @@ export function readNovel<T>(id: string, read: (workspace: Workspace) => T): T {
 	} finally {
 		workspace.close();
 	}
-}
-
-/**
- * Eval run `runId`'s stamp (eval-stamp.ts), or null when it is missing,
- * unreadable, or a link that leads out of the novel folder. Every read of a
- * stamp in the server goes through here.
- */
-export function evalStamp(workspace: Workspace, runId: number): SavedEvalRun | null {
-	const { root, evalDir } = workspace.paths;
-	return staysInside(root, evalStampPath(evalDir, runId)) ? savedEvalRun(evalDir, runId) : null;
 }

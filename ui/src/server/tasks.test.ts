@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { createNovel, exportBook, lockStatus } from "../../../src/app/index.ts";
+import { createNovel, epubState, exportBook, lockStatus } from "../../../src/app/index.ts";
 import type { Workspace } from "../../../src/core/store.ts";
 import { ZERO_USAGE } from "../../../src/core/types.ts";
 import type { EngineProvider } from "../../../src/engines/engine.ts";
@@ -77,6 +77,12 @@ function read<T>(dir: string, view: (workspace: Workspace) => T): T {
 	}
 }
 
+/** Resolves once `ready` holds, checking every 20 ms for up to 5 s. */
+async function waitFor(ready: () => boolean): Promise<void> {
+	for (let i = 0; i < 250 && !ready(); i++) await Bun.sleep(20);
+	if (!ready()) throw new Error("timed out");
+}
+
 const ends = (events: NovelEvent[]) =>
 	events.flatMap((event) => (event.type === "end" ? [event.end] : []));
 
@@ -116,6 +122,38 @@ describe("import by upload", () => {
 			ok: true,
 			sides,
 		});
+	});
+
+	test("U24: the reply names no title of a blocked chapter", async () => {
+		const { root, novel } = await emptyNovel();
+		const { tasks } = over(root);
+		const upload = () =>
+			tasks.importUploads(NOVEL, { raw: folderFiles(root, "raw"), human: [], minChars: null });
+		await upload();
+		// The last raw chapter's content check finds minors: its text is recorded as blocked.
+		const workspace = openWorkspace(novel, { exclusive: "test" });
+		try {
+			workspace.store.saveNotes({
+				rawIndex: RAW,
+				summary: "",
+				terms: [],
+				contentFlags: {
+					sexualContent: "explicit",
+					minorsInSexualContent: true,
+					checkRefused: false,
+				},
+				model: "claude-haiku-5-5",
+				generation: workspace.store.clearance(),
+				promptHash: null,
+			});
+		} finally {
+			workspace.close();
+		}
+		const sides = await upload();
+		expect(sides).toMatchObject([{ side: "raw", chapters: RAW, first: "第1章", last: null }]);
+		const reply = JSON.stringify({ ok: true, sides });
+		expect(reply).not.toContain(`第${RAW}章`);
+		expect(decodeImportReply(JSON.parse(reply))).toEqual({ ok: true, sides });
 	});
 
 	test("a bad upload is refused before the lock is taken", async () => {
@@ -227,21 +265,22 @@ describe("export", () => {
 		expect(readdirSync(dirname(epub)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
 	});
 
-	test("Build is refused while a translate run rebuilds the EPUB itself", async () => {
-		const { root: other } = await preparedNovel();
+	test("Build works while a translate run rebuilds the EPUB too; an overlap is caught, not prevented", async () => {
+		const { root: other, novel: dir } = await preparedNovel();
 		const slow = createFakeEngine({ delayMs: 200, respond: (r) => reply("zh", r) });
 		const { runs, tasks } = over(other, () => ({ kind: "ready", engine: slow }));
 		await runs.start(NOVEL, {
 			command: "translate",
 			range: null,
-			limit: null,
+			limit: 2,
 			retryFlagged: false,
 			retryRefused: false,
 			run: { concurrency: 1 },
 		});
-		await expect(tasks.buildEpub(NOVEL, false)).rejects.toThrow(
-			"A translate run is going and rebuilds the EPUB as it goes.",
-		);
+		await waitFor(() => read(dir, ({ store }) => store.listTranslations("translate").length > 0));
+		expect((await tasks.buildEpub(NOVEL, false)).chapters).toBeGreaterThan(0);
+		// Whatever the order of the two builds, the file is one a manifest vouches for, or invalid.
+		expect(["valid", "invalid"]).toContain(read(dir, (w) => epubState(w).kind));
 	});
 
 	test("with nothing translated there is no book to build", async () => {
@@ -363,7 +402,7 @@ describe.skipIf(!built)("upload and download routes", () => {
 		writeFileSync(epub, "PK\u0003\u0004 not really a book");
 		const unstamped = await fetch(url);
 		expect(unstamped.status).toBe(409);
-		expect(await unstamped.text()).toContain("Build it again on the Export page.");
+		expect(await unstamped.text()).toContain("Build it again to download it.");
 		// A real build (one placeholder, for a chapter a provider declined) stamps it.
 		const workspace = openWorkspace(novel);
 		try {

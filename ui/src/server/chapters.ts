@@ -1,17 +1,21 @@
 // Read models for the chapter table and the reader. Plain functions of an open
 // workspace: they read the store and never write, so the CLI can run alongside.
-// The hard rule lives here too: a chapter whose content check is not clean is
-// `blocked`, and its view carries no chapter text at all.
+// Text reaches a view only through the store's release reads (ADR 0002): a
+// chapter whose content check is not clean is `blocked` and its view carries
+// no chapter text at all, and a translation built before the clearance last
+// changed is `stale` and shows no machine text.
 
 import {
 	describeFinding,
 	HOLDOUT_META_KEY,
 	holdoutRawIndexes,
 	rangeOf,
+	releasedEvalRun,
 	translateStart,
 } from "../../../src/app/index.ts";
-import type { Workspace } from "../../../src/core/store.ts";
+import type { TranslationInfo, Workspace } from "../../../src/core/store.ts";
 import {
+	type AlignmentGroup,
 	type ChapterNotes,
 	type EngineId,
 	isClean,
@@ -19,10 +23,13 @@ import {
 	type Translation,
 	type TranslationStatus,
 } from "../../../src/core/types.ts";
-import { evalStamp } from "./library.ts";
 
-/** Where a raw chapter stands: covered by the fan translation, a translate outcome, or not yet sent. */
-export type ChapterState = TranslationStatus | "fan" | "pending";
+/**
+ * Where a raw chapter stands: covered by the fan translation, a translate
+ * outcome, not yet sent, or `stale`: its row has text saved before the clearance
+ * last changed, so nothing of it is shown until translate runs again.
+ */
+export type ChapterState = TranslationStatus | "fan" | "pending" | "stale";
 
 /** Which stored translation the reader shows in its machine column. */
 export type ReaderPurpose = Extract<Translation["purpose"], "translate" | "eval">;
@@ -41,7 +48,7 @@ export type ChapterRow = {
 	needsNotes: boolean;
 	/** Part of the eval holdout. */
 	holdout: boolean;
-	/** From the current translate row; null without one. */
+	/** From the latest translate row, stale or not; null without one. */
 	costUsd: number | null;
 	/** True when part of `costUsd` was priced by estimate, so it shows with "~". */
 	costIsEstimate: boolean;
@@ -75,16 +82,21 @@ type ViewBase = {
 	holdout: boolean;
 };
 
+/**
+ * Why the fan translation of a chapter's aligned pair is not shown: another
+ * raw chapter of the pair is `blocked` (the fan text renders it too), or a raw
+ * chapter of the pair has no content check yet (`unchecked`), so nothing has
+ * cleared the fan text (H7).
+ */
+export type FanWithheld = "blocked" | "unchecked";
+
 /** Raw text, the fan translation of its aligned pair, and the machine row for the purpose. */
 type ReadableView = ViewBase & {
 	raw: { title: string; text: string };
 	/** The fan-translated chapters of the aligned pair; empty outside a pair, and when `fanWithheld`. */
 	fan: { index: number; title: string; text: string }[];
-	/**
-	 * True when another raw chapter of the aligned pair is blocked: the pair's
-	 * fan translation renders that chapter too, so none of it is shown.
-	 */
-	fanWithheld: boolean;
+	/** Why the pair's fan translation is withheld, or null when it is shown (or there is no pair). */
+	fanWithheld: FanWithheld | null;
 	/** Number of fan-translated chapters, so the reader can say where they stop. */
 	fanChapters: number;
 };
@@ -95,12 +107,13 @@ type ReadableView = ViewBase & {
  */
 export type ChapterView =
 	| (ViewBase & { state: "blocked"; reason: BlockedReason })
-	| (ReadableView & { state: "fan" | "pending"; machine: null })
+	| (ReadableView & { state: "fan" | "pending" | "stale"; machine: null })
 	| (ReadableView & { state: "done" | "flagged"; machine: MachineSide })
 	| (ReadableView & {
 			state: "refused";
 			machine: null;
 			refusedBy: EngineId[];
+			/** What the provider said; empty for a row saved before the clearance changed. */
 			detail: string;
 			/** Configured translate engines (primary, then fallback) that have not refused it. */
 			untried: EngineId[];
@@ -114,14 +127,22 @@ function blockedBy(notes: ChapterNotes | null): BlockedReason | null {
 		: "content-check-refused";
 }
 
-/** Why raw chapter `index` is blocked, by its notes or its translate row, or null when it is not. */
-function blockedAt(workspace: Workspace, index: number): BlockedReason | null {
+/**
+ * Why alignment group `group`'s fan translation may not be shown, or null when
+ * it may: a raw chapter of the pair is blocked, or one of its fan chapters is
+ * not released (a raw chapter of the pair has no content check yet).
+ */
+function fanWithheldOf(workspace: Workspace, group: AlignmentGroup): FanWithheld | null {
 	const { store } = workspace;
-	const translated = store.releasedTranslation(index, "translate");
-	return (
-		blockedBy(store.getNotes(index)) ??
-		(translated?.status === "blocked" ? translated.reason : null)
+	const { raw, human } = group;
+	if (raw === null || human === null) return null;
+	if (rangeOf(raw.from, raw.to).some((i) => blockedBy(store.getNotes(i)) !== null)) {
+		return "blocked";
+	}
+	const released = rangeOf(human.from, human.to).every(
+		(i) => store.releasedChapter("human", i) !== null,
 	);
+	return released ? null : "unchecked";
 }
 
 /** Raw chapters of the eval holdout; empty until learn has recorded one. */
@@ -133,17 +154,20 @@ function holdoutSet(workspace: Workspace): Set<number> {
 /**
  * The state of raw chapter `index`. Notes that are not clean win over
  * everything, so a chapter shows as blocked as soon as its check says so. Then
- * a stored row for the purpose, then the fan translation, then pending; the
- * same split `tsuzuki status` counts by.
+ * the latest row for the purpose: `stale` when it has text that is not
+ * released, its own status otherwise (a refused row stays refused after a
+ * raise, since only `--retry-refused` sends it again); then the fan
+ * translation, then pending. The split `tsuzuki status` counts by.
  */
 function stateOf(
 	index: number,
 	start: number,
 	notes: ChapterNotes | null,
-	status: TranslationStatus | null,
+	row: TranslationInfo | null,
 ): ChapterState {
 	if (blockedBy(notes) !== null) return "blocked";
-	if (status !== null) return status;
+	const withText = row?.status === "done" || row?.status === "flagged";
+	if (row !== null) return withText && !row.released ? "stale" : row.status;
 	return index < start ? "fan" : "pending";
 }
 
@@ -161,8 +185,9 @@ export function chapterRows(workspace: Workspace): ChapterRow[] {
 	return store.listChapters("raw").map((chapter): ChapterRow => {
 		const notes = notesOf.get(chapter.index) ?? null;
 		const row = rowOf.get(chapter.index) ?? null;
-		const state = stateOf(chapter.index, start, notes, row?.status ?? null);
-		const sendable = state === "pending" || state === "flagged" || state === "refused";
+		const state = stateOf(chapter.index, start, notes, row);
+		const sendable =
+			state === "pending" || state === "stale" || state === "flagged" || state === "refused";
 		// Only flagged rows have flag findings, so only they are read in full.
 		const current =
 			state === "flagged" ? store.releasedTranslation(chapter.index, "translate") : null;
@@ -183,11 +208,12 @@ export function chapterRows(workspace: Workspace): ChapterRow[] {
 
 /**
  * The reader's data for raw chapter `index`, with the machine column taken
- * from the current row for `purpose`, or with `runId`, from that eval run's
- * saved translation (eval-stamp.ts). The block check comes first either way;
- * a run whose stamp is not current is refused, since what it saved may come
- * from data that lost clearance since. Throws a plain sentence for an index
- * that is not a raw chapter and for such a run.
+ * from the released row for `purpose`, or with `runId`, from that eval run's
+ * published record (`releasedEvalRun`). The block check comes first either
+ * way; a run whose record is not current is refused, since what it saved may
+ * come from data that lost clearance since. Throws a plain sentence for an
+ * index that is not a raw chapter, for a run without a record, for such a
+ * run, and for a record that is a link leading out of the novel folder.
  */
 export function chapterView(
 	workspace: Workspace,
@@ -214,19 +240,16 @@ export function chapterView(
 		holdout: holdoutSet(workspace).has(index),
 	};
 
-	const row = store.releasedTranslation(index, purpose);
-	// Notes or any stored row may block the chapter; then no text is read at all.
-	const reason = blockedAt(workspace, index) ?? (row?.status === "blocked" ? row.reason : null);
+	// Notes that are not clean block the chapter; then no text is read at all.
+	const reason = blockedBy(store.getNotes(index));
 	if (reason !== null) return { ...base, state: "blocked", reason };
 
 	const raw = store.releasedChapter("raw", index);
 	if (raw === null) throw new Error(`Raw chapter ${index} is missing from the database.`);
 	const alignment = store.getAlignment();
 	const group = alignment.find((g) => g.raw && g.raw.from <= index && index <= g.raw.to);
-	const pair = group?.raw ?? null;
-	const fanWithheld =
-		pair !== null && rangeOf(pair.from, pair.to).some((i) => blockedAt(workspace, i) !== null);
-	const human = fanWithheld ? null : group?.human;
+	const fanWithheld = group ? fanWithheldOf(workspace, group) : null;
+	const human = fanWithheld === null ? group?.human : null;
 	const fan = (human ? rangeOf(human.from, human.to) : []).flatMap((i) => {
 		const chapter = store.releasedChapter("human", i);
 		return chapter ? [{ index: i, title: chapter.title, text: chapter.text }] : [];
@@ -240,8 +263,29 @@ export function chapterView(
 	};
 
 	if (base.runId !== null) return savedEvalView(workspace, readable, base.runId);
+	// The same route `translate --retry-refused` takes: the primary, then a fallback on another engine.
+	const untriedBy = (refusedBy: EngineId[]) =>
+		[...new Set([config.translate.engine, config.fallback?.engine ?? null])].filter(
+			(id): id is EngineId => id !== null && !refusedBy.includes(id),
+		);
+	const row = store.releasedTranslation(index, purpose);
 	if (row === null) {
-		const state = index < translateStart(alignment) ? "fan" : "pending";
+		// A row that is not released was saved before the clearance changed: nothing of it is
+		// shown. A refused one is still refused (translate does not send it again on its own),
+		// so it says who refused, without the provider's words.
+		const info = store.translationInfo(index, purpose);
+		if (info?.status === "refused") {
+			const { refusedBy } = info;
+			return {
+				...readable,
+				state: "refused",
+				machine: null,
+				refusedBy,
+				detail: "",
+				untried: untriedBy(refusedBy),
+			};
+		}
+		const state = info ? "stale" : index < translateStart(alignment) ? "fan" : "pending";
 		return { ...readable, state, machine: null };
 	}
 	switch (row.status) {
@@ -260,38 +304,32 @@ export function chapterView(
 					warnings: row.findings.filter((f) => f.severity === "warn").map(describeFinding),
 				},
 			};
-		case "refused": {
-			// The same route `translate --retry-refused` takes: the primary, then a fallback on another engine.
-			const route = [config.translate.engine, config.fallback?.engine ?? null];
-			const untried = [...new Set(route)].filter(
-				(id): id is EngineId => id !== null && !row.refusedBy.includes(id),
-			);
+		case "refused":
 			return {
 				...readable,
 				state: "refused",
 				machine: null,
 				refusedBy: row.refusedBy,
 				detail: row.detail,
-				untried,
+				untried: untriedBy(row.refusedBy),
 			};
-		}
 		case "blocked":
 			// Handled above; kept so the switch covers every status.
 			return { ...base, state: "blocked", reason: row.reason };
 	}
 }
 
-// The reader's machine column from eval run `runId`'s stamp. The caller has made sure the chapter is not blocked.
+// The reader's machine column from eval run `runId`'s record. The caller has made sure the chapter is not blocked.
 function savedEvalView(workspace: Workspace, readable: ReadableView, runId: number): ChapterView {
 	const { store } = workspace;
-	// A stamp that is a link out of the novel reads as missing, so it is refused like a stale one.
-	const saved = evalStamp(workspace, runId);
-	if (saved === null || saved.generation !== store.clearance()) {
+	const released = releasedEvalRun(workspace, runId);
+	if (released === null) throw new Error(`There is no eval report for run ${runId}.`);
+	if (!released.current) {
 		throw new Error(
 			`The eval of run ${runId} was made before the clearance changed, so its translations are not shown. Run the eval again to read them.`,
 		);
 	}
-	const chapter = saved.chapters.find((c) => c.rawIndex === readable.index);
+	const chapter = released.report.chapters.find((c) => c.rawIndex === readable.index);
 	if (
 		!chapter ||
 		chapter.text === null ||

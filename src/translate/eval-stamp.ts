@@ -1,16 +1,20 @@
-// The eval report's stamp (ADR 0001): `eval/report-<runId>.json`, written by
-// `writeEvalReport` after the report itself. It holds the clearance generation
-// the eval step read first and each held-out chapter's eval translation as the
-// run saw it. A report without a readable stamp, or with an older generation,
-// may quote a chapter that is blocked now, so readers withhold its text.
+// The published eval report (ADR 0002). `eval/report-<runId>.json` holds the
+// clearance generation the eval step read first, the report's markdown, its
+// cost facts and each held-out chapter's eval translation, in one atomic
+// write, so the report and its record can never come from two writes.
+// `report-<runId>.md` and the side-by-side files under `eval/<runId>/` are
+// copies for reading in an editor; the UI reads only the record, through
+// `releasedEvalRun`. A record older than the counter may quote a chapter
+// blocked since, so only its numbers are released.
 
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { readInside, writeFileAtomic } from "../core/fs.ts";
-import type { EngineId, Translation, TranslationStatus } from "../core/types.ts";
+import type { SavedTranslation, Workspace } from "../core/store.ts";
+import type { EngineId, TranslationStatus } from "../core/types.ts";
 import { describeFinding } from "./prompt.ts";
 
-/** One held-out chapter's eval translation in a saved run. `text` is null without one, or when the chapter was blocked. */
+/** One held-out chapter's released eval translation in a published run. `text` is null for a row without text. */
 export type SavedEvalChapter = {
 	rawIndex: number;
 	status: TranslationStatus;
@@ -24,15 +28,37 @@ export type SavedEvalChapter = {
 	warnings: string[];
 };
 
-/** A saved eval run: the generation its report was built at, and its chapters. */
-export type SavedEvalRun = { generation: number; chapters: SavedEvalChapter[] };
+/** The numbers of an eval report's cost section. `hasEstimate` is true when any measured cost was priced by estimate. */
+export type EvalFacts = {
+	chapters: number;
+	/** The engines and models that answered, joined for display; null when no chapter has a row. */
+	models: string | null;
+	measuredUsd: number;
+	perChapterUsd: number | null;
+	per1kUsd: number | null;
+	cacheShare: number | null;
+	leftChapters: number;
+	projectedUsd: number | null;
+	hasEstimate: boolean;
+};
 
-/** Where run `runId`'s stamp lives. A server checks it stays inside the novel before `savedEvalRun`. */
+/** A published eval report: the generation it was built at, its markdown, its numbers and its chapters. */
+export type PublishedEval = {
+	generation: number;
+	markdown: string;
+	facts: EvalFacts;
+	chapters: SavedEvalChapter[];
+};
+
+/** A chapter of a record that is not released: its numbers, without text or findings. */
+export type EvalChapterNumbers = Omit<SavedEvalChapter, "text" | "problems" | "warnings">;
+
+/** Where run `runId`'s record lives. */
 export const evalStampPath = (evalDir: string, runId: number) =>
 	join(evalDir, `report-${runId}.json`);
 
-/** The saved form of `translation`. `clean` false drops its text: the chapter's notes block it. */
-export function savedEvalChapter(translation: Translation, clean: boolean): SavedEvalChapter {
+/** The record's form of a released eval row. */
+export function savedEvalChapter(translation: SavedTranslation): SavedEvalChapter {
 	const withText = translation.status === "done" || translation.status === "flagged";
 	const findings = withText ? translation.findings : [];
 	return {
@@ -42,28 +68,47 @@ export function savedEvalChapter(translation: Translation, clean: boolean): Save
 		model: translation.model,
 		costUsd: translation.costUsd,
 		costIsEstimate: translation.costIsEstimate,
-		text: withText && clean ? translation.text : null,
+		text: withText ? translation.text : null,
 		problems: findings.filter((f) => f.severity === "flag").map(describeFinding),
 		warnings: findings.filter((f) => f.severity === "warn").map(describeFinding),
 	};
 }
 
-/** Removes a run's stamp, so a report rewritten in place is unstamped until it is complete. */
-export const clearEvalStamp = (evalDir: string, runId: number) =>
-	rm(evalStampPath(evalDir, runId), { force: true });
-
-/** Writes a run's stamp. Called last, after the report and its side-by-side files. */
-export const writeEvalStamp = (evalDir: string, runId: number, run: SavedEvalRun) =>
-	writeFileAtomic(evalStampPath(evalDir, runId), `${JSON.stringify(run)}\n`);
+/**
+ * Publishes run `runId`'s report: the record first, in one atomic write, then
+ * the markdown copy and the side-by-side files (the folder is replaced as a
+ * whole, so a report rewritten in place drops the files of groups blocked
+ * since). `sideFiles` are file names under `eval/<runId>/` with their content.
+ * Returns the markdown copy's path.
+ */
+export async function publishEval(
+	workspace: Workspace,
+	runId: number,
+	report: PublishedEval,
+	sideFiles: { name: string; content: string }[],
+): Promise<string> {
+	const { evalDir } = workspace.paths;
+	await writeFileAtomic(evalStampPath(evalDir, runId), `${JSON.stringify(report)}\n`);
+	const sideDir = join(evalDir, String(runId));
+	await rm(sideDir, { recursive: true, force: true });
+	for (const { name, content } of sideFiles) {
+		await writeFileAtomic(join(sideDir, name), content);
+	}
+	const markdownPath = join(evalDir, `report-${runId}.md`);
+	await writeFileAtomic(markdownPath, report.markdown);
+	return markdownPath;
+}
 
 const ENGINES: readonly EngineId[] = ["claude-api", "openai-api", "claude-plan"];
 const STATUSES: readonly TranslationStatus[] = ["done", "flagged", "refused", "blocked"];
 
+const isRecord = (value: unknown): value is object => typeof value === "object" && value !== null;
 const isStrings = (value: unknown): value is string[] =>
 	Array.isArray(value) && value.every((item) => typeof item === "string");
+const isNumberOrNull = (value: unknown) => value === null || typeof value === "number";
 
 function isSavedChapter(value: unknown): value is SavedEvalChapter {
-	if (typeof value !== "object" || value === null) return false;
+	if (!isRecord(value)) return false;
 	const field = (key: keyof SavedEvalChapter): unknown => Reflect.get(value, key);
 	const text = field("text");
 	return (
@@ -79,21 +124,88 @@ function isSavedChapter(value: unknown): value is SavedEvalChapter {
 	);
 }
 
-/**
- * A run's stamp, or null when it is missing or unreadable (an older report:
- * treat it as stale). Synchronous, so a read-only view can call it.
- */
-export function savedEvalRun(evalDir: string, runId: number): SavedEvalRun | null {
+function isFacts(value: unknown): value is EvalFacts {
+	if (!isRecord(value)) return false;
+	const field = (key: keyof EvalFacts): unknown => Reflect.get(value, key);
+	const models = field("models");
+	return (
+		typeof field("chapters") === "number" &&
+		(models === null || typeof models === "string") &&
+		typeof field("measuredUsd") === "number" &&
+		isNumberOrNull(field("perChapterUsd")) &&
+		isNumberOrNull(field("per1kUsd")) &&
+		isNumberOrNull(field("cacheShare")) &&
+		typeof field("leftChapters") === "number" &&
+		isNumberOrNull(field("projectedUsd")) &&
+		typeof field("hasEstimate") === "boolean"
+	);
+}
+
+/** The record as saved: a published report, or a round-2 stamp (generation and chapters only). */
+function readRecord(
+	workspace: Workspace,
+	runId: number,
+):
+	| { kind: "published"; report: PublishedEval }
+	| { kind: "older"; chapters: SavedEvalChapter[] }
+	| null {
+	const { root, evalDir } = workspace.paths;
+	const bytes = readInside(root, evalStampPath(evalDir, runId));
+	if (bytes === null) return null;
 	let value: unknown;
 	try {
-		value = JSON.parse(readInside(evalDir, evalStampPath(evalDir, runId))?.toString("utf8") ?? "");
+		value = JSON.parse(bytes.toString("utf8"));
 	} catch {
 		return null;
 	}
-	if (typeof value !== "object" || value === null) return null;
+	if (!isRecord(value)) return null;
 	const generation: unknown = Reflect.get(value, "generation");
+	const markdown: unknown = Reflect.get(value, "markdown");
+	const facts: unknown = Reflect.get(value, "facts");
 	const chapters: unknown = Reflect.get(value, "chapters");
-	return typeof generation === "number" && Array.isArray(chapters) && chapters.every(isSavedChapter)
-		? { generation, chapters }
-		: null;
+	if (!Array.isArray(chapters) || !chapters.every(isSavedChapter)) return null;
+	if (typeof generation === "number" && typeof markdown === "string" && isFacts(facts)) {
+		return { kind: "published", report: { generation, markdown, facts, chapters } };
+	}
+	return { kind: "older", chapters };
+}
+
+const numbersOf = ({ text, problems, warnings, ...numbers }: SavedEvalChapter) => numbers;
+
+/**
+ * Run `runId`'s published report, read through `readInside`, when its
+ * generation is the store's: `current` true with the whole record. A record
+ * built at an older generation gives its numbers alone, with the reason the
+ * generation moved. A stamp written before reports were published as one
+ * record gives its chapters' numbers and no facts. Null when there is no
+ * record or it cannot be read. Throws a plain sentence when the record is a
+ * link that leads out of the novel folder. Synchronous, so a read-only view
+ * can call it.
+ */
+export function releasedEvalRun(
+	workspace: Workspace,
+	runId: number,
+):
+	| { current: true; report: PublishedEval }
+	| { current: false; reason: string; facts: EvalFacts | null; chapters: EvalChapterNumbers[] }
+	| null {
+	const record = readRecord(workspace, runId);
+	if (record === null) return null;
+	if (record.kind === "older") {
+		return {
+			current: false,
+			reason: "it was made by an older Tsuzuki",
+			facts: null,
+			chapters: record.chapters.map(numbersOf),
+		};
+	}
+	const { store } = workspace;
+	const { report } = record;
+	if (report.generation === store.clearance()) return { current: true, report };
+	return {
+		current: false,
+		reason: store.clearanceReason() ?? "the clearance changed",
+		facts: report.facts,
+		chapters: report.chapters.map(numbersOf),
+	};
 }

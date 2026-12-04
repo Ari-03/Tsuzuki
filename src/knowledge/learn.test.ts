@@ -306,6 +306,21 @@ describe("learnStep", () => {
 		]);
 	});
 
+	test("U35: a job priced by estimate says so", async () => {
+		const workspace = book("zh");
+		const { engines } = fakeProvider({
+			id: "claude-plan",
+			respond: responder("zh", verbatimExamples("zh")),
+		});
+		const step = learnStep(workspace, engines, workspace.store.startRun("learn"), {
+			holdout: HOLDOUT,
+		});
+		const [job] = step.jobs;
+		if (!job) throw new Error("no jobs");
+		const result = await step.worker(job, new AbortController().signal);
+		expect(result).toMatchObject({ mark: "done", costIsEstimate: true });
+	});
+
 	test("a worker propagates credit-exhausted and saves nothing", async () => {
 		const workspace = book("ja");
 		const { engines } = fakeProvider({

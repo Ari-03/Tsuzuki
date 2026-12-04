@@ -4,18 +4,27 @@
 // this file is safe in the browser.
 
 import type { getChapters } from "../api/chapters.ts";
-import { count, languageName, modelText, plural, usd } from "./words.ts";
+import type { FanWithheld } from "../server/chapters.ts";
+import { count, type Explanation, languageName, modelText, plural, usd } from "./words.ts";
 
 /** One row of the chapter table, as the server sends it. */
 export type ChapterRow = Awaited<ReturnType<typeof getChapters>>[number];
 
-/** Where a raw chapter stands: fan-translated, translated, flagged, refused, blocked or pending. */
+/**
+ * Where a raw chapter stands: fan-translated, translated, flagged, refused,
+ * blocked, pending, or stale (translated before the clearance changed, its
+ * text set aside until translate runs again).
+ */
 export type ChapterState = ChapterRow["state"];
 
-/** A chapter-table filter: one state, or every chapter. */
+/** A chapter-table filter: one state, or every chapter. Pending also holds the stale chapters. */
 export type ChapterFilter = ChapterState | "all";
 
-/** The filters of the chapter table, in the order they are shown, with their labels. */
+/**
+ * The filters of the chapter table, in the order they are shown, with their
+ * labels. Stale chapters have none of their own: translate counts them as
+ * pending, so the Pending filter shows them (`inFilter`).
+ */
 export const CHAPTER_FILTERS: { id: ChapterFilter; label: string }[] = [
 	{ id: "all", label: "All" },
 	{ id: "done", label: "Done" },
@@ -25,6 +34,10 @@ export const CHAPTER_FILTERS: { id: ChapterFilter; label: string }[] = [
 	{ id: "pending", label: "Pending" },
 	{ id: "fan", label: "Fan-translated" },
 ];
+
+/** True when a row in `state` shows under `filter`: its own state's filter, All, or Pending for a stale row. */
+export const inFilter = (state: ChapterState, filter: ChapterFilter) =>
+	filter === "all" || state === filter || (filter === "pending" && state === "stale");
 
 /** True for a text that names a chapter-table filter. */
 export const isChapterFilter = (value: unknown): value is ChapterFilter =>
@@ -38,6 +51,7 @@ export const STATE_LABELS: Record<ChapterState, string> = {
 	refused: "refused",
 	blocked: "blocked",
 	pending: "pending",
+	stale: "set aside",
 };
 
 /** The table's note for a row: problems, "never sent", missing notes, the eval holdout. */
@@ -68,7 +82,7 @@ export function filterHint(filter: ChapterFilter): string | null {
 		case "blocked":
 			return "These are never sent to any model. The EPUB has a short placeholder for each.";
 		case "pending":
-			return "Not translated yet. Chapters that need notes get them when the prepass runs.";
+			return "Not translated yet, or translated before the clearance changed and set aside until Translate runs again. Chapters that need notes get them when the prepass runs.";
 		default:
 			return null;
 	}
@@ -122,9 +136,21 @@ export function missingText(column: "machine" | "fan", purpose: "translate" | "e
 	return purpose === "eval" ? "This chapter has no eval translation yet." : "Not translated yet.";
 }
 
-/** In place of the fan translation of a pair that also covers a blocked raw chapter. */
-export const FAN_WITHHELD_TEXT =
-	"The fan translation is not shown here: its chapters also cover a raw chapter that is blocked, so they may hold that chapter's text.";
+/**
+ * In place of the fan translation of a pair whose raw chapters are not all
+ * checked and clean: one is `blocked`, or one has no content check yet (`unchecked`, H7).
+ */
+export function fanWithheldText(reason: FanWithheld): string {
+	return reason === "blocked"
+		? "The fan translation is not shown here: its chapters also cover a raw chapter that is blocked, so they may hold that chapter's text."
+		: "The fan translation shows once this chapter is checked. The prepass checks it.";
+}
+
+/** The reader's notice for a stale chapter: its translation is set aside, not lost. */
+export const staleChapterText: Explanation = {
+	title: "Set aside until Translate runs again.",
+	body: "This chapter was translated before the clearance changed, so its translation is not shown or put in the EPUB for now. The next translate run keeps it at no cost when what would be sent for it has not changed, and translates it again otherwise.",
+};
 
 /** The provider's own words when it declined a chapter. */
 export const providerSaidText = (detail: string) => `The provider said: “${detail}”`;
@@ -188,7 +214,7 @@ export function planText(plan: {
 	if (plan.jobs === 0) {
 		return "There is nothing to send: this may have changed since the page loaded. Close this and look again.";
 	}
-	return `${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd)}, with ${modelText(plan.choice)}.`;
+	return `${plural(plan.jobs, "chapter")}, estimated ${usd(plan.estimateUsd, false)}, with ${modelText(plan.choice)}.`;
 }
 
 /** In place of the plan line while the server works it out. */
@@ -206,5 +232,5 @@ export function budgetLine(spend: {
 	const spent = usd(spend.totalUsd, spend.hasEstimate);
 	return spend.budgetUsd === null
 		? `No budget: this run can spend without a cap. ${spent} spent so far.`
-		: `Budget ${usd(spend.budgetUsd)} for this novel in total. ${spent} spent so far.`;
+		: `Budget ${usd(spend.budgetUsd, false)} for this novel in total. ${spent} spent so far.`;
 }

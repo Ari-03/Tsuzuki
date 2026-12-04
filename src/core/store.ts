@@ -34,6 +34,8 @@ export type TranslationInfo = Pick<
 	id: number;
 	/** True when its text may be shown: built at the current generation, chapter not blocked. */
 	released: boolean;
+	/** Engines that refused a `refused` row; empty for every other status. Ids only, never their words. */
+	refusedBy: EngineId[];
 };
 
 /** A stored translation with its row id. */

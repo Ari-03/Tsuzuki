@@ -339,3 +339,17 @@ Failing-first tests:
 3. **After a flag, `out/` is emptied until translate runs again.** The run-end export finds no released row, so it removes the chapter files and the EPUB. They come back, mostly without cost, at the next translate.
 4. **Rows saved before this round have no prompt hash.** They are translated again after the next raise. No real book has been translated yet.
 5. **Overlapping EPUB builds are detected, not prevented.** The loser is an invalid file and a "build it again" line. Preventing them would need a second lock that a bare `export` takes, which today takes none.
+
+## 6. As built
+
+Where the build departs from the plan above:
+
+- **The minors test keeps `[4, 6, 7]`.** In `src/translate/step.test.ts` the older test that flags chapter 5 still expects chapters 4, 6 and 7 to be sent after the rebuild. Chapter 4's stale row is not restamped, because the core glossary in its prefix held 玄冰剑, a term only chapter 5 supplied, so the rebuilt prefix differs (the case in ADR 0002). Chapters 6 and 7 were never translated. The new test the plan asks for (chapters 4 to 13 translated, then 4 flagged: 5 to 7 are translated again and 8 to 13 restamped) sits beside it.
+- **`assertClearance(store, generation, engine)`** also takes the engine whose work it checks, because `EngineError` names one.
+- **`translateStep` takes `planOnly`.** `planTranslate` sets it so a plan counts restamps without writing them. A real run restamps before it lists jobs.
+- **The clearance card's last rule applies only once translation has begun.** "No translate run since the raise" opens the card only when a translate run started before the raise. A raise before any translation, such as a novel's first alignment, opens no card.
+- **The revision poll also compares `lock.alive`.** The layout reloads when the revision changed or when the lock was taken or released, so a lock banner never outlives its command.
+- **`writeChapterOutput` lives in `src/translate/output.ts`**, not `src/app/export.ts`, so the translate worker imports nothing from `src/app` (that import made a cycle). The heading-to-title rule both writers use is `chapterTitle` in `src/ingest/output.ts`.
+- **The eval page shows each cost number once.** `reportBody` drops the title, the opening line and the report's own `## Cost` section. The facts strip shows those numbers from the published record. The `.md` copy keeps the section for reading in an editor.
+- **A refused row stays refused after a raise.** It has no text, and translate sends it again only with `--retry-refused`, so the chapter table and the reader show it as `refused`, as `tsuzuki status` counts it, not `stale`. `TranslationInfo` gains `refusedBy` (engine ids only) so the reader can name who refused without reading the row. For a row saved before the raise it leaves out what the provider said (`detail` is empty), since that may quote the chapter.
+- **Sentences live in one place.** The glossary edit's hidden-clash refusal and the EPUB download's refusal come from `GLOSSARY_REFUSALS.hiddenClash` and `epubInvalidText` in `ui/src/shared/`.

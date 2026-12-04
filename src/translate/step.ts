@@ -1,11 +1,13 @@
-// The translate step: which chapters are pending, what each is expected to
-// cost, and the worker that translates one chapter end to end (ARCHITECTURE
-// sections 4, 8 and 10).
+// The translate step: which chapters are pending, which stale rows are
+// restamped for free (ADR 0002), what each job is expected to cost, and the
+// worker that translates one chapter end to end (ARCHITECTURE sections 4, 8
+// and 10).
 
 import { costUsd } from "../core/pricing.ts";
 import type { Job, Step, Worker } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
 import {
+	type Chapter,
 	type ChapterNotes,
 	type ChapterRange,
 	type EngineId,
@@ -15,7 +17,7 @@ import {
 	type Usage,
 	ZERO_USAGE,
 } from "../core/types.ts";
-import { ledgerEntry, requestFor } from "../engines/call.ts";
+import { ledgerEntry, refusalKey, requestFor } from "../engines/call.ts";
 import {
 	type Engine,
 	EngineError,
@@ -23,7 +25,6 @@ import {
 	type EngineResult,
 } from "../engines/engine.ts";
 import { recordMinorsRefusal } from "../engines/gate.ts";
-import { writeChapterFile } from "../ingest/index.ts";
 import {
 	currentLearned,
 	isClean,
@@ -33,6 +34,7 @@ import {
 } from "../knowledge/index.ts";
 import { looksLikeRefusal, runQc, stripRuby } from "../text/index.ts";
 import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
+import { writeChapterOutput } from "./output.ts";
 import { buildChapterPrompt, buildPrefix, type ChapterPromptInput } from "./prompt.ts";
 
 /** A translate or eval job: one raw chapter. */
@@ -59,7 +61,15 @@ export type TranslateStepOptions = {
 	 */
 	retryRefused?: boolean;
 	choice: ModelChoice;
+	/** Count the stale rows a run would restamp without restamping them: `planTranslate`. */
+	planOnly?: boolean;
 };
+
+/** True for a row with text: `done` or `flagged`. */
+const withText = (
+	row: Translation | null,
+): row is Extract<Translation, { status: "done" | "flagged" }> =>
+	row?.status === "done" || row?.status === "flagged";
 
 // Rough token counts for the estimate (section 8). Only the order of magnitude matters.
 const TOKENS_PER_SOURCE_CHAR = 1.2;
@@ -119,27 +129,40 @@ function readyEngine(engines: EngineProvider, id: EngineId): Engine {
  * Packages translate or eval for the run controller. It reads the clearance
  * generation first, and throws when human chapters are imported but not
  * aligned (reimport clears the alignment), or unless the learned bundle is
- * current at it (`staleLearned`). The prefix is built once. Pending chapters
- * are in range and without a current row for the purpose (with
- * `retryFlagged`, flagged rows count as pending too; with `onlyFlagged`, only
- * flagged rows do). For eval, a current row
- * requested with a different choice (engine, model, effort or thinking), or a
- * `done` or `flagged` row built at another generation, also counts as
- * pending, so a second eval with another configuration translates the holdout
- * again. With `retryRefused`, a refused row is pending when an engine on its
- * route (`routeOf`) is usable; a blocked row never is. Jobs are the pending
- * chapters with current or blocking notes; pending chapters whose notes are
- * missing, or clean and stale, are left out
- * and listed in `needsPrepass`. Every request and saved row carries the
- * generation, and the clearance gate stops the run once it moves.
+ * current at it (`staleLearned`). The prefix is built once.
+ *
+ * A `done` or `flagged` row that is not released is stale (ADR 0002). Before
+ * listing jobs, each stale row in range whose notes are current has its
+ * prompt built as the worker would build it now, without a retry note; when
+ * that prompt hashes to the row's `promptHash`, the row is restamped for free
+ * (`restamped`; with `planOnly` only counted). The other stale rows are
+ * pending.
+ *
+ * Pending chapters are in range and without a released row for the purpose
+ * (with `retryFlagged`, flagged rows count as pending too; with
+ * `onlyFlagged`, only flagged rows do). For eval, a row requested with a
+ * different choice (engine, model, effort or thinking) also counts as
+ * pending, so a second eval with another configuration translates the
+ * holdout again. With `retryRefused`, a refused row is pending when an engine
+ * on its route (`routeOf`) is usable; a blocked row never is. Jobs are the
+ * pending chapters with current or blocking notes; pending chapters whose
+ * notes are missing, or clean and stale, are left out and listed in
+ * `needsPrepass`. `retranslated` lists the jobs that buy a stale row of a
+ * clean chapter again. Every request and saved row carries the generation,
+ * and the clearance gate stops the run once it moves.
  */
 export function translateStep(
 	workspace: Workspace,
 	engines: EngineProvider,
 	runId: number,
 	options: TranslateStepOptions,
-): Step<ChapterJob> & { needsPrepass: number[]; generation: number } {
-	const { store, config, paths } = workspace;
+): Step<ChapterJob> & {
+	needsPrepass: number[];
+	generation: number;
+	restamped: number[];
+	retranslated: number[];
+} {
+	const { store, config } = workspace;
 	const generation = store.clearance();
 	// Without an alignment every human-covered chapter would look pending and be paid for.
 	if (store.chapterCount("human") > 0 && store.getAlignment().length === 0) {
@@ -178,24 +201,61 @@ export function translateStep(
 		);
 	};
 	const retryFlagged = options.retryFlagged || options.onlyFlagged === true;
-	const isPending = (current: Translation | null) =>
-		options.onlyFlagged === true
-			? current?.status === "flagged"
-			: current === null ||
-				(retryFlagged && current.status === "flagged") ||
-				(refusedBefore(current) !== null &&
-					routeOf(current).some((c) => engines(c.engine).kind === "ready")) ||
-				((current.status === "done" || current.status === "flagged") &&
-					current.generation !== generation) ||
-				(purpose === "eval" && !sameChoice(current.requested, choice));
-	const pending = inRange.filter((i) => isPending(store.latestTranslation(i, purpose)));
 	const notesOf = new Map(store.listNotes().map((n) => [n.rawIndex, n]));
+	const latest = new Map(inRange.map((i) => [i, store.latestTranslation(i, purpose)]));
+	const released = new Set(
+		store
+			.listTranslations(purpose)
+			.filter((t) => t.released)
+			.map((t) => t.rawIndex),
+	);
+	const isStale = (i: number) => withText(latest.get(i) ?? null) && !released.has(i);
+
+	// The prompt the worker sends for `chapter`, and the hash a row saved from it records.
+	const promptFor = (chapter: Chapter, retryFindings: QcFinding[]) => {
+		const prompt = buildChapterPrompt({
+			prefix,
+			prefixHash,
+			learned,
+			config,
+			chapter,
+			...contextOf(workspace, chapter.index, generation),
+			retryFindings,
+		});
+		return { prompt, hash: refusalKey(prompt) };
+	};
+	// Free restamps, before jobs are listed: a stale row whose prompt is unchanged.
+	const restamped = inRange.filter((i) => {
+		const row = latest.get(i) ?? null;
+		if (!withText(row) || released.has(i) || row.promptHash === null) return false;
+		const chapter = store.getChapter("raw", i);
+		if (!chapter || !notesCurrent(notesOf.get(i) ?? null, generation)) return false;
+		const { hash } = promptFor(chapter, []);
+		if (row.promptHash !== hash) return false;
+		return options.planOnly === true || store.restampTranslation(i, purpose, hash);
+	});
+	for (const i of restamped) released.add(i);
+
+	const isPending = (i: number) => {
+		const current = latest.get(i) ?? null;
+		if (options.onlyFlagged === true) return current?.status === "flagged";
+		return (
+			current === null ||
+			(retryFlagged && current.status === "flagged") ||
+			(refusedBefore(current) !== null &&
+				routeOf(current).some((c) => engines(c.engine).kind === "ready")) ||
+			isStale(i) ||
+			(purpose === "eval" && !sameChoice(current.requested, choice))
+		);
+	};
+	const pending = inRange.filter(isPending);
 	const needsPrepass = pending.filter((i) => {
 		const notes = notesOf.get(i) ?? null;
 		return notes === null || (isClean(notes) && notes.generation !== generation);
 	});
 	const checked = pending.filter((i) => !needsPrepass.includes(i));
 	const selected = options.limit === null ? checked : checked.slice(0, Math.max(0, options.limit));
+	const retranslated = selected.filter((i) => isStale(i) && isClean(notesOf.get(i) ?? null));
 
 	const prefixTokens = estimateTokens(prefix);
 	const bodyOverhead =
@@ -261,15 +321,10 @@ export function translateStep(
 		if (blockedReason) return saveBlocked(blockedReason, null);
 
 		const current = store.latestTranslation(chapter.index, purpose);
-		const prompt = buildChapterPrompt({
-			prefix,
-			prefixHash,
-			learned,
-			config,
+		const { prompt, hash: promptHash } = promptFor(
 			chapter,
-			...contextOf(workspace, chapter.index, generation),
-			retryFindings: retryFindingsOf(current, retryFlagged, generation),
-		});
+			retryFindingsOf(current, retryFlagged, generation),
+		);
 		const expectedChars = [...stripRuby(chapter.text).trim()].length * lengthRatio;
 
 		// A refusal that names minors is final: no fallback, and the chapter is saved as blocked.
@@ -347,20 +402,17 @@ export function translateStep(
 			qc: config.qc,
 		});
 		const status = findings.some((f) => f.severity === "flag") ? "flagged" : "done";
-		save({ ...totals, status, text, findings, prefixHash, promptHash: null }, results);
+		save({ ...totals, status, text, findings, prefixHash, promptHash }, results);
 		// The saved row is the result. A failed file write must not rerun the paid call;
-		// export rewrites every chapter file from the saved text.
+		// export rewrites every chapter file from the saved text. A row saved after the
+		// generation moved is not released, so its file is removed, not written.
 		if (purpose === "translate") {
-			await writeChapterFile(
-				paths.chaptersDir,
-				{ index: chapter.index, title: chapter.title, markdown: text },
-				rawCount,
-			).catch(() => undefined);
+			await writeChapterOutput(workspace, chapter.index).catch(() => undefined);
 		}
 		return { costUsd: totals.costUsd, costIsEstimate: totals.costIsEstimate, mark: status };
 	};
 
-	return { jobs, worker, primeFirst: true, needsPrepass, generation };
+	return { jobs, worker, primeFirst: true, needsPrepass, generation, restamped, retranslated };
 }
 
 /**

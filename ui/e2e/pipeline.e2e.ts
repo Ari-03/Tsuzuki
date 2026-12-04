@@ -4,11 +4,15 @@
 // scripted refusal naming minors, through its three steps.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import type { Page } from "playwright-core";
+import { prepareRun } from "../../src/app/index.ts";
 import type { EngineProvider } from "../../src/engines/engine.ts";
 import { createFakeEngine } from "../../src/engines/fake.ts";
+import { openWorkspace } from "../../src/store/index.ts";
 import { reply } from "../../tests/e2e/helpers.ts";
 import { configureRuntime, runtime } from "../src/server/runtime.ts";
+import { planChangedText } from "../src/shared/words-pipeline.ts";
 import { type App, HARNESS_RAW, type Stage, startApp } from "./harness.ts";
 
 /** Raw chapters after the fan translation: what a harness novel has to translate. */
@@ -21,6 +25,29 @@ beforeAll(async () => {
 afterAll(async () => {
 	await app?.close();
 });
+
+/**
+ * Translates raw chapters `from` to `to` of novel `id` the way a terminal
+ * command would: on its own connection, holding the lock, with an instant engine.
+ */
+async function translateElsewhere(id: string, from: number, to = from) {
+	const engine = createFakeEngine({ respond: (request) => reply("zh", request) });
+	const workspace = openWorkspace(join(app.library, id), { exclusive: "translate" });
+	try {
+		const run = prepareRun(workspace, () => ({ kind: "ready", engine }), {
+			command: "translate",
+			range: { from, to },
+			limit: null,
+			retryFlagged: false,
+			retryRefused: false,
+			run: {},
+		});
+		const { outcome } = await run.run({ endOnPause: () => true, warn: () => {} });
+		if (outcome.kind !== "finished") throw new Error(`translate ended ${outcome.kind}`);
+	} finally {
+		workspace.close();
+	}
+}
 
 /** One step's row on the pipeline page, by its name. */
 const row = (page: Page, name: string) => page.getByRole("listitem", { name, exact: true });
@@ -151,6 +178,44 @@ describe("pipeline page", () => {
 		expect(app.errors.splice(0).filter((error) => error !== failedLoad)).toEqual([]);
 	});
 
+	test("Start refuses a plan that changed since the dialog showed it, and shows the new numbers (U28)", async () => {
+		const id = await app.makeNovel("prepassed", "moved");
+		const page = await open(id);
+		await page.getByRole("button", { name: "Translate…" }).click();
+		const dialog = page.getByRole("dialog", { name: "Translate" });
+		await dialog.getByText(new RegExp(`^${TO_TRANSLATE} chapters, estimated`)).waitFor();
+		const calls = app.fake.calls.length;
+
+		// The page's revision polls are held, so it cannot notice the change before Start does:
+		// only the server's check under the lock can refuse it.
+		const isPoll = (url: URL) =>
+			url.pathname.includes("/_serverFn/") && !decodeURIComponent(url.search).includes('"command"');
+		const held: (() => Promise<void>)[] = [];
+		await page.route(isPoll, (route) => {
+			// The start is a POST; only the GET polls wait.
+			if (route.request().method() !== "GET") return route.continue();
+			held.push(() => route.continue());
+		});
+		try {
+			await translateElsewhere(id, 11);
+			await dialog.getByRole("button", { name: "Start translating" }).click();
+			await dialog.getByText(planChangedText).waitFor();
+			// Planned again: chapter 11 is no longer in the run.
+			await dialog.getByText(new RegExp(`^${TO_TRANSLATE - 1} chapters, estimated`)).waitFor();
+		} finally {
+			await page.unroute(isPoll);
+			for (const release of held.splice(0)) await release();
+		}
+		expect(app.runs.activity(id)).toBeNull();
+		expect(app.fake.calls.length).toBe(calls);
+
+		// Start on the new plan goes.
+		await dialog.getByRole("button", { name: "Start translating" }).click();
+		await dialog.waitFor({ state: "hidden" });
+		await stepIs(page, "Translate", "Done");
+		expect(app.errors).toEqual([]);
+	});
+
 	test("learn keeps back fewer chapters than there are pairs, so a small novel gets past Learn", async () => {
 		const page = await open(await app.makeNovel("aligned", "few-pairs"));
 		await page.getByRole("button", { name: "Learn…" }).first().click();
@@ -269,6 +334,83 @@ describe("pipeline page", () => {
 			const after = scripted.calls.slice(refusedAt);
 			expect(after.length).toBeGreaterThan(0);
 			expect(after.some((call) => call.body.includes("第15章"))).toBe(false);
+			expect(app.errors).toEqual([]);
+		} finally {
+			configureRuntime({ engines: before });
+		}
+	});
+
+	test("after a refusal naming minors, earlier chapters are set aside, then come back without a second paid call (U20, U21)", async () => {
+		const id = await app.makeNovel("prepassed", "release");
+		// Chapters 11 to 14 are translated, and the run's export builds the EPUB.
+		await translateElsewhere(id, 11, 14);
+		const flagged = "## Chapter to translate\n\n第15章";
+		const scripted = createFakeEngine({
+			delayMs: 120,
+			respond: (request) =>
+				request.purpose === "translate" && request.body.includes(flagged)
+					? { kind: "refusal", category: "sexual content involving minors" }
+					: reply("zh", request),
+		});
+		const engines: EngineProvider = () => ({ kind: "ready", engine: scripted });
+		const before = runtime().engines;
+		configureRuntime({ engines: () => engines });
+		const download = (page: Page) => page.getByRole("link", { name: "Download" });
+		const machine = (page: Page) => page.getByRole("region", { name: "Machine translation" });
+		try {
+			const page = await open(id);
+			await page.goto(`${app.url}/n/${id}/export`);
+			await download(page).waitFor();
+
+			await open(id);
+			await page.getByRole("button", { name: "Translate…" }).click();
+			const dialog = page.getByRole("dialog", { name: "Translate" });
+			await dialog.getByText(/chapters, estimated/).waitFor();
+			await dialog.getByRole("button", { name: "Start translating" }).click();
+			const card = page.getByRole("region", { name: "Clearance" });
+			await card.waitFor({ timeout: 30_000 });
+			await card
+				.getByText(/^4 translated chapters are set aside until Translate runs again\./)
+				.waitFor();
+
+			// Chapter 11 was translated before the flag: its text is set aside, and so is the EPUB.
+			await page.goto(`${app.url}/n/${id}/chapters/11`);
+			await page.getByText("Set aside until Translate runs again.").waitFor();
+			expect(await machine(page).count()).toBe(0);
+			await page.goto(`${app.url}/n/${id}/export`);
+			await page.getByRole("heading", { name: "Export" }).waitFor();
+			expect(await download(page).count()).toBe(0);
+
+			// The three steps.
+			await open(id);
+			const step = (name: string) => card.getByRole("button", { name });
+			for (const [name, dialogName, start] of [
+				["Rebuild what was learned", "Learn", "Start learning"],
+				["Refresh the chapter notes", "Prepass", "Start the prepass"],
+				["Continue translating", "Translate", "Start translating"],
+			] as const) {
+				await step(name).click({ timeout: 30_000 });
+				const next = page.getByRole("dialog", { name: dialogName });
+				if (dialogName === "Translate") {
+					await next.getByText(/^4 chapters translated before are kept as they are/).waitFor();
+				}
+				const calls = scripted.calls.length;
+				await next.getByRole("button", { name: start }).click();
+				await next.waitFor({ state: "hidden" });
+				if (dialogName === "Translate") {
+					await card.waitFor({ state: "detached", timeout: 30_000 });
+					// Nothing of chapters 11 to 14 was sent again.
+					const resent = scripted.calls
+						.slice(calls)
+						.filter((call) => /## Chapter to translate\n\n第1[1-4]章/.test(call.body));
+					expect(resent).toEqual([]);
+				}
+			}
+
+			await page.goto(`${app.url}/n/${id}/chapters/11`);
+			await machine(page).waitFor();
+			await page.goto(`${app.url}/n/${id}/export`);
+			await download(page).waitFor();
 			expect(app.errors).toEqual([]);
 		} finally {
 			configureRuntime({ engines: before });

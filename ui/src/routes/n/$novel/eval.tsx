@@ -1,21 +1,23 @@
 // `/n/$novel/eval`: the eval reports, newest first, and the chosen one
-// rendered (DESIGN section 9, "Eval"). The cost facts are lifted out of the
-// report's markdown to the top; each held-out chapter links to the reader with
-// the eval translation selected. "Run eval…" starts an eval through `startRun`,
-// so the run panel above shows it like any other run.
+// rendered (DESIGN section 9, "Eval"). The cost facts come from the published
+// record (`EvalFacts`, with its estimate flag) and sit at the top, in place of
+// the report's own cost section; each held-out chapter links to the reader with
+// the eval translation selected. "Run eval…"
+// starts an eval through `startRun` with the plan's revision as `confirmed`, so
+// the run panel above shows it like any other run.
 
 import { createFileRoute, getRouteApi, Link } from "@tanstack/react-router";
 import { useState } from "react";
+import type { EvalFacts } from "../../../../../src/app/index.ts";
 import { getEvalReport, getEvalReports } from "../../../api/novel.ts";
-import { startRun } from "../../../api/runs.ts";
 import { Banner } from "../../../components/banner.tsx";
 import { Button } from "../../../components/button.tsx";
 import { Card } from "../../../components/card.tsx";
 import { Dialog } from "../../../components/dialog.tsx";
 import { Markdown } from "../../../components/markdown.tsx";
 import { useNovelEvents } from "../../../components/novel-events.tsx";
-import { usePlan } from "../../../components/start-dialogs.tsx";
-import { type EvalFacts, reportBody, reportFacts } from "../../../shared/eval-report.ts";
+import { confirmedRequest, usePlan, useStart } from "../../../components/start-dialogs.tsx";
+import { reportBody } from "../../../shared/eval-report.ts";
 import { lockText, modelText } from "../../../shared/words.ts";
 import {
 	BUSY_TEXT,
@@ -41,7 +43,7 @@ import {
 	START_EVAL_LABEL,
 	staleReportText,
 } from "../../../shared/words-eval.ts";
-import { startProblemText } from "../../../shared/words-pipeline.ts";
+import { restampLines } from "../../../shared/words-pipeline.ts";
 
 const layout = getRouteApi("/n/$novel");
 
@@ -131,7 +133,7 @@ function ReportView({
 	report: Report;
 	when: { startedAt: string; outcome: string | null } | undefined;
 }) {
-	const facts = reportFacts(report.markdown);
+	const { facts } = report;
 	return (
 		<article
 			aria-label={`Report for ${reportName(report.runId).toLowerCase()}`}
@@ -167,7 +169,7 @@ function ReportView({
 				</section>
 			)}
 			<div className="px-6 py-5 [&_h2:first-child]:mt-0">
-				<Markdown text={reportBody(report.markdown, facts)} />
+				<Markdown text={reportBody(report.markdown)} />
 			</div>
 		</article>
 	);
@@ -244,30 +246,18 @@ function StartDialog({
 	onClose,
 }: {
 	novel: string;
-	spend: { totalUsd: number; budgetUsd: number | null };
+	spend: { totalUsd: number; hasEstimate: boolean; budgetUsd: number | null };
 	onClose: () => void;
 }) {
 	const [judge, setJudge] = useState(false);
-	const [error, setError] = useState<string | null>(null);
-	const [starting, setStarting] = useState(false);
 
 	// The plan reads only: no lock, no write, no engine call. It is made again when the judge
-	// box changes, since judging adds paid calls, and Start waits for the plan of this choice.
-	const planState = usePlan(novel, { command: "eval", judge, run: {} });
+	// box changes, since judging adds paid calls, when the novel moves, and after a refused
+	// start; Start waits for the plan of this choice and sends its revision.
+	const request = { command: "eval", judge, run: {} } as const;
+	const { state: planState, replan } = usePlan(novel, request);
 	const plan = planState.kind === "ready" ? planState.plan : null;
-
-	const start = async () => {
-		setStarting(true);
-		setError(null);
-		try {
-			await startRun({ data: { novel, request: { command: "eval", judge, run: {} } } });
-			onClose();
-		} catch (failure) {
-			setError(startProblemText(failure));
-		} finally {
-			setStarting(false);
-		}
-	};
+	const { start, error, pending: starting } = useStart(novel, onClose, replan);
 
 	return (
 		<Dialog
@@ -280,7 +270,7 @@ function StartDialog({
 					<Button
 						variant="primary"
 						disabled={plan === null || starting}
-						onClick={() => void start()}
+						onClick={() => plan !== null && void start(confirmedRequest(request, plan))}
 					>
 						{START_EVAL_LABEL}
 					</Button>
@@ -296,6 +286,11 @@ function StartDialog({
 			{plan && (
 				<>
 					<p className="text-base text-ink">{evalPlanText(plan)}</p>
+					{restampLines(plan).map((line) => (
+						<p key={line} className="text-ink-soft">
+							{line}
+						</p>
+					))}
 					<p className="text-muted">{modelText(plan.choice)}</p>
 					{plan.judge && (
 						<p className="text-ink">

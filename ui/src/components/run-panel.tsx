@@ -75,7 +75,10 @@ function useControl(novel: string, target: ControlData["target"]) {
  */
 export function RunPanel({ novel }: { novel: string }) {
 	const { activity, last, feed, dismissLast } = useNovelEvents();
-	if (activity?.kind === "run") return <LiveRun novel={novel} run={activity} feed={feed} />;
+	// Keyed by run: a Stop confirmation, an error or a busy flag never carries over to the next run (U33).
+	if (activity?.kind === "run") {
+		return <LiveRun key={activity.runId} novel={novel} run={activity} feed={feed} />;
+	}
 	if (activity?.kind === "task") {
 		return <TaskLine novel={novel} command={activity.command} startedAt={activity.startedAt} />;
 	}
@@ -135,7 +138,7 @@ function LiveRun({ novel, run, feed }: { novel: string; run: RunActivity; feed: 
 	// The run stays `running` while learn's or eval's paid finishing calls go, so Stop shows until they settle.
 	const live = state.kind !== "stopping" && state.kind !== "stopped" && state.kind !== "finished";
 
-	// Null when nothing paid is in progress; then Stop goes at once.
+	// Null when nothing paid is in progress (no job in flight, no finishing call); then Stop goes at once.
 	const stopQuestion = stopConfirmText(snapshot, command);
 	const stop = () => {
 		if (stopQuestion !== null) setConfirmStop(true);
@@ -172,7 +175,7 @@ function LiveRun({ novel, run, feed }: { novel: string; run: RunActivity; feed: 
 				<Fact label="Spent">
 					{money(snapshot.spentUsd)}
 					{snapshot.budgetUsd !== null && (
-						<span className="text-muted"> of {usd(snapshot.budgetUsd)}</span>
+						<span className="text-muted"> of {usd(snapshot.budgetUsd, false)}</span>
 					)}
 				</Fact>
 				<Fact label="Per chapter">
@@ -186,7 +189,7 @@ function LiveRun({ novel, run, feed }: { novel: string; run: RunActivity; feed: 
 
 			{paused && (
 				<p className="mt-4 rounded-md bg-ochre-soft px-4 py-3 text-ink text-sm leading-relaxed">
-					{pauseText(paused, command)}
+					{pauseText(paused, command, hasEstimate)}
 				</p>
 			)}
 

@@ -32,9 +32,10 @@ const list = (items: string[]) =>
 
 /**
  * Dollars as the CLI prints them: cents from $1 up, more digits below. A `~`
- * in front means part of the amount is an estimate.
+ * in front means part of the amount is an estimate. Every caller says which,
+ * so no amount drops the marker by leaving the flag out.
  */
-export function usd(value: number, estimate = false): string {
+export function usd(value: number, estimate: boolean): string {
 	const abs = Math.abs(value);
 	const digits = abs >= 1 || abs === 0 ? 2 : abs >= 0.01 ? 3 : 4;
 	const amount = value.toLocaleString("en-US", {
@@ -102,13 +103,16 @@ function engineTrouble(error: string, message: string): string {
 	}
 }
 
-/** Why a run paused, in plain words, and what the owner can do. Starts with "Paused". */
-export function pauseText(reason: PauseReason, command = "translate"): string {
+/**
+ * Why a run paused, in plain words, and what the owner can do. Starts with
+ * "Paused". `hasEstimate` marks the spend of a budget pause with `~`.
+ */
+export function pauseText(reason: PauseReason, command = "translate", hasEstimate = false): string {
 	switch (reason.kind) {
 		case "user":
 			return "Paused. Everything that was in progress is saved. Resume when you are ready.";
 		case "budget":
-			return `Paused: the budget is reached (${usd(reason.spentUsd)} spent of ${usd(reason.budgetUsd)}). Raise it to continue.`;
+			return `Paused: the budget is reached (${usd(reason.spentUsd, hasEstimate)} spent of ${usd(reason.budgetUsd, false)}). Raise it to continue.`;
 		case "engine":
 			return engineTrouble(reason.error, reason.message);
 		case "failures":
@@ -117,17 +121,10 @@ export function pauseText(reason: PauseReason, command = "translate"): string {
 }
 
 /**
- * True while a run makes its paid calls after the last job (learn's style and
- * voices, the eval judge): every job has settled, yet the run has not ended.
- * The controller ends a run at once when nothing is left and there is no such
- * work, so an empty queue with nothing in flight means it is going.
+ * Where a run is, as a short phrase: "Running, 4 chapters in progress", or
+ * "Finishing" while the controller says the step's paid finishing calls go
+ * (`snapshot.finishing`: learn's style and voices, the eval judge).
  */
-export const isFinishing = (snapshot: RunSnapshot) =>
-	(snapshot.state.kind === "running" || snapshot.state.kind === "draining") &&
-	snapshot.pending === 0 &&
-	snapshot.inFlight === 0;
-
-/** Where a run is, as a short phrase: "Running, 4 chapters in progress", or "Finishing" during its last paid calls. */
 export function stateText(snapshot: RunSnapshot, command = "translate"): string {
 	const unit = unitOf(command);
 	const { inFlight } = snapshot;
@@ -135,9 +132,10 @@ export function stateText(snapshot: RunSnapshot, command = "translate"): string 
 		case "idle":
 			return "Starting";
 		case "running":
-			if (isFinishing(snapshot)) return "Finishing";
+			if (snapshot.finishing) return "Finishing";
 			return inFlight > 0 ? `Running, ${plural(inFlight, unit)} in progress` : "Running";
 		case "draining":
+			if (snapshot.finishing && inFlight === 0) return "Finishing";
 			return inFlight > 0
 				? `Pausing: ${plural(inFlight, unit)} ${inFlight === 1 ? "is" : "are"} finishing`
 				: "Pausing";
@@ -173,9 +171,9 @@ export function jobText(result: JobOutcome): string {
 	if (result.kind === "failed") return `failed: ${result.message}`;
 	switch (result.mark) {
 		case "done":
-			return `done, ${usd(result.costUsd)}`;
+			return `done, ${usd(result.costUsd, result.costIsEstimate)}`;
 		case "flagged":
-			return `flagged by the checks, ${usd(result.costUsd)}`;
+			return `flagged by the checks, ${usd(result.costUsd, result.costIsEstimate)}`;
 		case "refused":
 			return "declined by the provider";
 		case "blocked":
@@ -389,7 +387,7 @@ export function spendText(spend: {
 	const spent = usd(spend.totalUsd, spend.hasEstimate);
 	return spend.budgetUsd === null
 		? `${spent} spent, no budget`
-		: `${spent} of ${usd(spend.budgetUsd)}`;
+		: `${spent} of ${usd(spend.budgetUsd, false)}`;
 }
 
 // A zod failure arrives as its issues in JSON; anything else carries its own sentence.
@@ -436,12 +434,12 @@ export const feedLabel = (label: string, rawIndex: number | null) =>
 
 /**
  * The question before Stop cuts off paid work in progress: jobs in flight, or
- * the finishing calls (`isFinishing`). Null when nothing is in progress, so
- * Stop needs no confirmation.
+ * the step's finishing calls (`snapshot.finishing`). Null when nothing is in
+ * progress, so Stop needs no confirmation.
  */
 export function stopConfirmText(snapshot: RunSnapshot, command = "translate"): string | null {
 	const { inFlight } = snapshot;
-	if (isFinishing(snapshot)) {
+	if (snapshot.finishing) {
 		return "The run's last paid calls are in progress. Stopping cuts them off, and the provider may still bill them. Everything already saved stays saved.";
 	}
 	if (inFlight === 0) return null;

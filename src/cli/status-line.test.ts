@@ -72,6 +72,11 @@ describe("renderStatus", () => {
 		expect(lines[4]).toContain("[r] resume");
 	});
 
+	test("while the step's finish runs the state says finishing", () => {
+		const s = snapshot({ kind: "running" }, { inFlight: 0, pending: 0, finishing: true });
+		expect(renderStatus(view(s), WIDTH)[0]).toContain("finishing");
+	});
+
 	const reasons: [PauseReason, RegExp][] = [
 		[{ kind: "user" }, /^paused\. Press r to resume, s to quit\.$/],
 		[

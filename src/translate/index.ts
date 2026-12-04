@@ -13,11 +13,16 @@ export {
 	writeEvalReport,
 } from "./eval.ts";
 export {
+	type EvalChapterNumbers,
+	type EvalFacts,
 	evalStampPath,
+	type PublishedEval,
+	publishEval,
+	releasedEvalRun,
 	type SavedEvalChapter,
-	type SavedEvalRun,
-	savedEvalRun,
+	savedEvalChapter,
 } from "./eval-stamp.ts";
+export { writeChapterOutput } from "./output.ts";
 export {
 	buildChapterPrompt,
 	buildPrefix,

@@ -7,9 +7,12 @@ import {
 	lastRunText,
 	needsPrepassText,
 	pageWords,
+	planChangedText,
 	planText,
 	rangeProblem,
+	restampLines,
 	STEPS,
+	setAsideText,
 	startLabel,
 	startProblemText,
 	waitingText,
@@ -222,5 +225,36 @@ describe("words for the pipeline page", () => {
 				"Both sides must be imported first. Run `tsuzuki import --raw <path> --human <path>`.",
 			),
 		).toBe("Import both the raw novel and the fan translation first.");
+	});
+
+	test("a plan after a raise says which chapters are kept and which are bought again (U20, U28)", () => {
+		expect(restampLines({ restamped: 0, retranslated: 0 })).toEqual([]);
+		expect(restampLines({ restamped: 7, retranslated: 3 })).toEqual([
+			"7 chapters translated before are kept as they are, at no cost: what would be sent for them has not changed.",
+			"3 chapters translated before are translated again, because what would be sent for them changed. They are in the count above.",
+		]);
+		expect(restampLines({ restamped: 1, retranslated: 0 })).toEqual([
+			"1 chapter translated before is kept as it is, at no cost: what would be sent for it has not changed.",
+		]);
+		expect(restampLines({ restamped: 0, retranslated: 1 })).toEqual([
+			"1 chapter translated before is translated again, because what would be sent for it changed. It is in the count above.",
+		]);
+	});
+
+	test("a start refused because the plan changed says to look again, in page words (U28)", () => {
+		expect(planChangedText).toBe(
+			"What this run would send has changed since you confirmed it. Look at the numbers again, then start.",
+		);
+		expect(startProblemText(new Error(planChangedText))).toBe(planChangedText);
+	});
+
+	test("set-aside chapters, for the clearance card (U31)", () => {
+		expect(setAsideText(0)).toBeNull();
+		expect(setAsideText(1)).toBe(
+			"1 translated chapter is set aside until Translate runs again. Its text is not shown or put in the EPUB until then.",
+		);
+		expect(setAsideText(12)).toBe(
+			"12 translated chapters are set aside until Translate runs again. Their text is not shown or put in the EPUB until then.",
+		);
 	});
 });

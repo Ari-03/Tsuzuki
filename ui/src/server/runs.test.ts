@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FAKE_ENGINE_META_KEY, lockStatus, type RunRequest } from "../../../src/app/index.ts";
+import {
+	FAKE_ENGINE_META_KEY,
+	lockStatus,
+	planTranslate,
+	type RunRequest,
+} from "../../../src/app/index.ts";
+import type { Workspace } from "../../../src/core/store.ts";
 import { isClean } from "../../../src/core/types.ts";
 import type { EngineProvider, EngineRequest } from "../../../src/engines/engine.ts";
 import { createFakeEngine, type FakeReply } from "../../../src/engines/fake.ts";
@@ -14,11 +20,26 @@ import {
 	reply,
 	tsuzuki,
 } from "../../../tests/e2e/helpers.ts";
+import { runRequest, translateRequest } from "../api/schemas.ts";
 import type { NovelEvent, RunEnd } from "../shared/events.ts";
 import { novelDir } from "./library.ts";
 import { type ControlTarget, createRunManager, type RunManager } from "./runs.ts";
 
 const NOVEL = "novel"; // the folder makeFixtures puts the novel in, inside its temp root
+
+// `PlanChanged`'s sentence (src/app/runs.ts); P4 shows it as planChangedText.
+const PLAN_CHANGED =
+	"What this run would send has changed since you confirmed it. Look at the numbers again, then start.";
+
+/** Opens the novel in `dir` without the lock, runs `view` and closes it. */
+function read<T>(dir: string, view: (workspace: Workspace) => T): T {
+	const workspace = openWorkspace(dir);
+	try {
+		return view(workspace);
+	} finally {
+		workspace.close();
+	}
+}
 
 let managers: RunManager[] = [];
 let cleanups: (() => void)[] = [];
@@ -53,7 +74,10 @@ async function setup(engines: EngineProvider = slowEngines().engines, snapshotMs
 }
 
 /** Translate the three untranslated chapters (11 to 13) one at a time unless `concurrency` says otherwise. */
-const translate = (concurrency = 1, budgetUsd?: number): RunRequest => ({
+const translate = (
+	concurrency = 1,
+	budgetUsd?: number,
+): Extract<RunRequest, { command: "translate" }> => ({
 	command: "translate",
 	range: null,
 	limit: null,
@@ -299,6 +323,36 @@ describe("run manager", () => {
 		);
 		expect(lockStatus(novel)).toBeNull();
 		expect(runs.activity(NOVEL)).toBeNull();
+	});
+
+	test("U28: a start whose confirmed plan is out of date is refused, writes no run row and frees the lock", async () => {
+		const { dir, runs } = await setup();
+		const runCount = () => read(dir, ({ store }) => store.listRuns().length);
+		const before = runCount();
+		const stale = { ...translate(), confirmed: "the revision a dialog showed before a flag" };
+		await expect(runs.start(NOVEL, stale)).rejects.toThrow(PLAN_CHANGED);
+		expect(lockStatus(dir)).toBeNull();
+		expect(runCount()).toBe(before);
+		expect(runs.activity(NOVEL)).toBeNull();
+
+		// The revision of the plan as it is now starts the run.
+		const { revision } = read(dir, (workspace) =>
+			planTranslate(workspace, slowEngines().engines, translate()),
+		);
+		await runs.start(NOVEL, { ...translate(), confirmed: revision });
+		expect(runs.activity(NOVEL)).toMatchObject({ kind: "run", command: "translate" });
+	});
+
+	test("U28: the start endpoint requires the confirmed revision for translate and eval only", () => {
+		const parse = (request: unknown) => runRequest.safeParse(request).success;
+		expect(parse(translate())).toBe(false);
+		expect(parse({ ...translate(), confirmed: "abc" })).toBe(true);
+		expect(parse({ command: "eval", judge: true, run: {} })).toBe(false);
+		expect(parse({ command: "eval", judge: true, run: {}, confirmed: "abc" })).toBe(true);
+		expect(parse({ command: "learn", holdout: null })).toBe(true);
+		expect(parse({ command: "prepass", range: null })).toBe(true);
+		// Planning takes no revision: it is what makes one.
+		expect(translateRequest.safeParse(translate()).success).toBe(true);
 	});
 
 	test("a task holds the lock while it runs, releases it when it throws, and refuses a start meanwhile", async () => {

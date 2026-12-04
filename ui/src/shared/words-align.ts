@@ -123,7 +123,7 @@ export function verifyConfirmText(state: {
 		money:
 			state.spend.budgetUsd === null
 				? `No budget: this check can spend without a cap. Spent so far: ${spent}.`
-				: `Spent so far: ${spent} of the ${usd(state.spend.budgetUsd)} budget. The check stops when the budget is reached.`,
+				: `Spent so far: ${spent} of the ${usd(state.spend.budgetUsd, false)} budget. The check stops when the budget is reached.`,
 	};
 }
 

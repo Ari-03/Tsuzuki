@@ -1,12 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import type { RunSnapshot } from "../../../src/core/run.ts";
-import type { Activity } from "./events.ts";
+import * as words from "./words-export.ts";
 import {
-	BUILD_DURING_TRANSLATE,
-	buildBlockText,
 	builtText,
 	CHOICE_DURING_RUN,
 	contentLines,
+	epubInvalidText,
 	fileSize,
 } from "./words-export.ts";
 
@@ -49,48 +47,14 @@ describe("export words", () => {
 		});
 	});
 
-	test("Build waits for this server's translate run, and a changed choice for any activity", () => {
-		const snapshot: RunSnapshot = {
-			state: { kind: "running" },
-			total: 4,
-			pending: 2,
-			inFlight: 2,
-			done: 0,
-			flagged: 0,
-			refused: 0,
-			blocked: 0,
-			failed: 0,
-			aborted: 0,
-			spentUsd: 0,
-			runSpentUsd: 0,
-			budgetUsd: null,
-			avgCostUsd: null,
-			projectedUsd: 0,
-			concurrency: 2,
-			startedAt: 0,
-			finishing: false,
-		};
-		const run = (command: "translate" | "prepass"): Activity => ({
-			kind: "run",
-			runId: 3,
-			command,
-			choice: {
-				engine: "claude-api",
-				model: "claude-sonnet-5-5",
-				effort: "medium",
-				thinking: "adaptive",
-			},
-			snapshot,
-			cacheShare: null,
-			hasEstimate: false,
-		});
-		expect(buildBlockText(run("translate"), false)).toBe(BUILD_DURING_TRANSLATE);
-		expect(buildBlockText(run("translate"), true)).toBe(BUILD_DURING_TRANSLATE);
-		expect(buildBlockText(run("prepass"), false)).toBeNull();
-		expect(buildBlockText(run("prepass"), true)).toBe(CHOICE_DURING_RUN);
-		expect(buildBlockText({ kind: "task", command: "glossary", startedAt: 1 }, true)).toBe(
-			CHOICE_DURING_RUN,
+	test("an invalid EPUB says to build it again and no longer mentions translate (U21, U27)", () => {
+		expect(epubInvalidText).toBe(
+			"This EPUB is not the file its last build recorded, or it holds something that may not be shown now. Build it again to download it.",
 		);
-		expect(buildBlockText(null, true)).toBeNull();
+		expect(epubInvalidText).not.toMatch(/translat/i);
+		expect(CHOICE_DURING_RUN).not.toMatch(/translat/i);
+		// Builds may overlap a translate run now; nothing refuses them for it.
+		expect(Object.keys(words)).not.toContain("BUILD_DURING_TRANSLATE");
+		expect(Object.keys(words)).not.toContain("buildBlockText");
 	});
 });

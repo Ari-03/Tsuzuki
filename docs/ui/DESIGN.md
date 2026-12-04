@@ -296,7 +296,7 @@ Pauses the controller raises itself (budget reached, credit exhausted, spend lim
 
 ### The lock, the CLI and crashes
 
-- **The CLI holds the lock.** Starting anything in the UI fails with the sentence above. The novel's pages stay readable (reads take no lock; SQLite is in WAL mode). `lockStatus` shows a banner, "A terminal command (translate, started 09:10) is using this novel". While the tab is visible, and when it becomes visible, the novel's layout asks every 3 seconds for the lock and the novel's revision (`getRevision`: `novelRevision` is built from `stat` of the database, its WAL, `tsuzuki.json`, the learned files and the lock, and opens no database) and reloads the page's data when either changed. So a command that starts, saves chapters or ends shows, including one that takes and releases the lock between two polls. Live progress of a CLI run is not streamed.
+- **The CLI holds the lock.** Starting anything in the UI fails with the sentence above. The novel's pages stay readable (reads take no lock; SQLite is in WAL mode). `lockStatus` shows a banner, "A terminal command (translate, started 09:10) is using this novel". While the tab is visible, and when it becomes visible, the novel's layout asks every 3 seconds for the lock and the novel's revision (`getRevision`: `novelRevision` is built from `stat` of the database, its WAL, `tsuzuki.json`, the learned files and the lock, and opens no database) and reloads the page's data when the revision changed or the lock was taken or released (`lock.alive`). So a command that starts, saves chapters or ends shows, including one that takes and releases the lock between two polls. Live progress of a CLI run is not streamed.
 - **The UI holds the lock.** A CLI command fails with "Another tsuzuki command (translate from the web UI, started 09:10) is using this novel." A run paused in the UI still holds it, as a run paused on a terminal does.
 - **The browser closes.** Nothing changes. Runs belong to the server. Reopening the page shows the run where it is.
 - **Ctrl-C on `tsuzuki ui`.** Once: every run drains (pause), workspaces close, the server exits. Twice: every run is stopped (abort), then exit. The same meaning as on the CLI. The manager registers these handlers itself, so they work in dev and production.
@@ -561,7 +561,7 @@ Chapters   [ All 1,180 ] [ Done 302 ] [ Flagged 3 ] [ Refused 0 ] [ Blocked 2 ] 
   With the 3 flagged selected:  [ Redo flagged chapters… ]
 ```
 
-"Redo flagged chapters" starts `translate` with `onlyFlagged` over the flagged chapters' span, so untranslated chapters between them are not sent; `--retry-flagged` on the CLI keeps its meaning. One loader returns every row (a few thousand small objects); filtering is in the browser and the filter is a search param, so it survives reload and can be linked. A chapter is shown as `blocked` as soon as its content check says so, before translate has recorded anything, so the owner sees it early. A translated chapter whose row is stale (built before the clearance last changed) shows as "to translate again" and counts as pending.
+"Redo flagged chapters" starts `translate` with `onlyFlagged` over the flagged chapters' span, so untranslated chapters between them are not sent; `--retry-flagged` on the CLI keeps its meaning. One loader returns every row (a few thousand small objects); filtering is in the browser and the filter is a search param, so it survives reload and can be linked. A chapter is shown as `blocked` as soon as its content check says so, before translate has recorded anything, so the owner sees it early. A translated chapter whose row is stale (built before the clearance last changed) shows as "set aside" and counts as pending. A refused row has no text and is not sent again without `retryRefused`, so it stays refused after a raise, as in `tsuzuki status`.
 
 ### Reader
 
@@ -601,11 +601,11 @@ Eval     Run #9 · claude-sonnet-5-5 · medium · 8 chapters · $0.29        [ R
   ─ report for run #9 ───────────────────────────────────────────────────────────────
   Cost per chapter $0.036 · per 1,000 source characters $0.011 · cache 88%
   Projected cost of the remaining 769 chapters: $27.60
-  (the report table, rendered from eval/report-9.md)
+  (the report's chapter table, findings and judge notes; its own cost section is left out)
   Read side by side:  [ 404 ] [ 405 ] [ 406 ] …
 ```
 
-The report is the eval's published record, `eval/report-<runId>.json` (markdown, cost numbers with the estimate flag, chapters), read through `releasedEvalRun`; the page renders the markdown and shows the numbers as data. The side-by-side links open the reader with that run's saved eval translation (`?purpose=eval&run=<id>`, after the block check). A report whose record is missing, older than the clearance generation, or a link out of the novel shows only its cost numbers and chapter statuses, no side-by-side links, and a banner with the reason: its findings and judge quotes may hold text of a chapter blocked since.
+The report is the eval's published record, `eval/report-<runId>.json` (markdown, cost numbers with the estimate flag, chapters), read through `releasedEvalRun`; the page shows the numbers as data at the top and renders the markdown without its title and its own cost section, so each number appears once. The side-by-side links open the reader with that run's saved eval translation (`?purpose=eval&run=<id>`, after the block check). A report whose record is missing, older than the clearance generation, or a link out of the novel shows only its cost numbers and chapter statuses, no side-by-side links, and a banner with the reason: its findings and judge quotes may hold text of a chapter blocked since.
 
 ### Export
 
@@ -660,9 +660,9 @@ No text of a blocked chapter is rendered in the reader, raw or otherwise. There 
 
 > **Not translated.** claude-api declined this chapter. This is the provider's content policy, not a Tsuzuki rule. You can send it once to a provider that has not refused it yet. [ Send to openai-api… ]
 
-The button is there only when such a provider is set up; it starts `translate` with `retryRefused` for that chapter.
+The button is there only when such a provider is set up; it starts `translate` with `retryRefused` for that chapter. For a refused row saved before the clearance last changed, the reader names the providers that refused and leaves out what they said, since their words may quote the chapter.
 
-**The clearance pause.** The state is read from the store, not from the event, so the card is there after a reload or a server restart too. It is open while something is still set aside: the bundle is stale, clean notes are older than the counter, a translated chapter's row is stale, or no translate run has started since the counter was last raised (`clearanceRaisedAfterRun`). It does not depend on how the last run ended. On the pipeline page and in the run's end card:
+**The clearance pause.** The state is read from the store, not from the event, so the card is there after a reload or a server restart too. It is open while something is still set aside: the bundle is stale, clean notes are older than the counter, a translated chapter's row is stale, or translation had begun before the counter was last raised and no translate run has started since (`clearanceRaisedAfterRun`). A raise before any translate run, such as a novel's first alignment, opens no card. It does not depend on how the last run ended. On the pipeline page and in the run's end card:
 
 ```
 ┌ Translation is paused ────────────────────────────────────────────────────────────────┐

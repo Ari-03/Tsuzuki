@@ -39,9 +39,12 @@ export type ContentCheck = {
 	 * Checks every chapter of `range` that has no notes, in order, even after one
 	 * is flagged or refused, so no chapter of the range stays unchecked. Callers
 	 * then decide with `isSendable` whether to send the range. Returns what the
-	 * calls cost.
+	 * calls cost, and whether any price was estimated.
 	 */
-	checkRange: (range: ChapterRange, signal: AbortSignal) => Promise<number>;
+	checkRange: (
+		range: ChapterRange,
+		signal: AbortSignal,
+	) => Promise<Pick<JobResult, "costUsd" | "costIsEstimate">>;
 };
 
 /**
@@ -135,11 +138,14 @@ export function contentCheck(
 		reuses: (chapter, hash) => prefixes.some((p) => hashOf(chapter, p) === hash),
 		checkChapter,
 		async checkRange(range, signal) {
-			let costUsd = 0;
+			const spent = { costUsd: 0, costIsEstimate: false };
 			for (let index = range.from; index <= range.to; index++) {
-				if (store.getNotes(index) === null) costUsd += (await checkChapter(index, signal)).costUsd;
+				if (store.getNotes(index) !== null) continue;
+				const { costUsd, costIsEstimate } = await checkChapter(index, signal);
+				spent.costUsd += costUsd;
+				spent.costIsEstimate ||= costIsEstimate;
 			}
-			return costUsd;
+			return spent;
 		},
 	};
 }

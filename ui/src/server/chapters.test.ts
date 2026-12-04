@@ -13,7 +13,7 @@ import {
 	ZERO_USAGE,
 } from "../../../src/core/types.ts";
 import { initWorkspace } from "../../../src/store/index.ts";
-import { type SavedEvalChapter, writeEvalStamp } from "../../../src/translate/eval-stamp.ts";
+import { type PublishedEval, publishEval } from "../../../src/translate/eval-stamp.ts";
 import { BOOKS } from "../../../tests/e2e/helpers.ts";
 import { type ChapterState, chapterRows, chapterView } from "./chapters.ts";
 import { evalReport } from "./views.ts";
@@ -98,6 +98,36 @@ function translation(
 			return { ...base, status, reason: "minors-in-sexual-content" };
 	}
 }
+
+/** An eval record at `generation` whose one chapter, raw 5, saved `text`. */
+const published = (generation: number, text: string): PublishedEval => ({
+	generation,
+	markdown: `# Eval report\n\n## Mistranslations\n\n${text}\n`,
+	facts: {
+		chapters: 1,
+		models: "openai-api · gpt-6.2-sol",
+		measuredUsd: 0.02,
+		perChapterUsd: 0.02,
+		per1kUsd: null,
+		cacheShare: null,
+		leftChapters: 5,
+		projectedUsd: 0.1,
+		hasEstimate: true,
+	},
+	chapters: [
+		{
+			rawIndex: 5,
+			status: "done",
+			engine: "openai-api",
+			model: "gpt-6.2-sol",
+			costUsd: 0.02,
+			costIsEstimate: true,
+			text,
+			problems: [],
+			warnings: [],
+		},
+	],
+});
 
 const FINDINGS: QcFinding[] = [
 	{ severity: "flag", check: "glossary-missing", source: "王明", expected: "Wang Ming" },
@@ -236,7 +266,7 @@ describe("chapterView", () => {
 		if (split.state === "blocked") throw new Error("chapter 2 should be readable");
 		expect(split.state).toBe("fan");
 		expect(split.fan.map((c) => c.index)).toEqual([2, 3]);
-		expect(split.fanWithheld).toBe(false);
+		expect(split.fanWithheld).toBeNull();
 		expect(split.fan[1]?.text).toContain("day 3");
 		expect(split.raw).toEqual({ title: "第2章", text: expect.stringContaining("王明") });
 		const merged = chapterView(workspace, 4, "translate");
@@ -275,22 +305,11 @@ describe("chapterView", () => {
 		expect(chapterView(workspace, 5, "translate")).toMatchObject({ state: "fan", machine: null });
 	});
 
-	test("an eval run's link shows what that run saved, only while its stamp is current", async () => {
-		const { store, paths } = workspace;
+	test("an eval run's link shows what that run saved, only while its record is current", async () => {
+		const { store } = workspace;
 		const generation = store.clearance();
-		const saved: SavedEvalChapter = {
-			rawIndex: 5,
-			status: "done",
-			engine: "openai-api",
-			model: "gpt-6.2-sol",
-			costUsd: 0.02,
-			costIsEstimate: true,
-			text: "run 41 text",
-			problems: [],
-			warnings: [],
-		};
-		await writeEvalStamp(paths.evalDir, 41, { generation, chapters: [saved] });
-		await writeEvalStamp(paths.evalDir, 42, { generation: generation - 1, chapters: [saved] });
+		await publishEval(workspace, 41, published(generation, "run 41 text"), []);
+		await publishEval(workspace, 42, published(generation - 1, "run 42 text"), []);
 
 		const view = chapterView(workspace, 5, "eval", 41);
 		if (view.state !== "done") throw new Error(`chapter 5 is ${view.state}`);
@@ -301,49 +320,58 @@ describe("chapterView", () => {
 		if (latest.state !== "done") throw new Error(`chapter 5 is ${latest.state}`);
 		expect(latest.machine.text).toBe("eval text: Ming walked.");
 
-		expect(() => chapterView(workspace, 5, "eval", 42)).toThrow(
-			"was made before the clearance changed",
-		);
 		expect(() => chapterView(workspace, 5, "eval", 43)).toThrow(
-			"was made before the clearance changed",
+			"There is no eval report for run 43.",
 		);
 		// The block check comes before the run is read.
 		expect(chapterView(workspace, 9, "eval", 41)).toMatchObject({ state: "blocked" });
 	});
 
-	test("an eval file that is a link out of the novel is never read", async () => {
+	test("U22: a run whose record is older than the counter gives numbers only, in the reader and the report", async () => {
+		const { store } = workspace;
+		await publishEval(workspace, 44, published(store.clearance() - 1, "run 44 text"), []);
+		let message = "";
+		try {
+			chapterView(workspace, 5, "eval", 44);
+		} catch (error) {
+			message = error instanceof Error ? error.message : "";
+		}
+		expect(message).toContain("was made before the clearance changed");
+		expect(message).not.toContain("run 44 text");
+
+		const report = evalReport(workspace, 44);
+		expect(report).toMatchObject({ runId: 44, current: false, markdown: "", chapters: [] });
+		expect(report.reason).toBeString();
+		expect(report.facts).toMatchObject({ measuredUsd: 0.02, hasEstimate: true });
+		expect(JSON.stringify(report)).not.toContain("run 44 text");
+	});
+
+	test("an eval record that is a link out of the novel is never read", () => {
 		const { store, paths } = workspace;
 		const outside = mkdtempSync(join(tmpdir(), "tsuzuki-outside-"));
 		try {
-			// A current, well-formed stamp and a report, both outside the novel, linked into eval/.
+			// A current, well-formed record outside the novel, linked into eval/.
 			const leaked = "text from outside the novel";
-			await writeEvalStamp(outside, 77, {
-				generation: store.clearance(),
-				chapters: [
-					{
-						rawIndex: 5,
-						status: "done",
-						engine: "claude-api",
-						model: "claude-sonnet-5-5",
-						costUsd: 0,
-						costIsEstimate: false,
-						text: leaked,
-						problems: [],
-						warnings: [],
-					},
-				],
-			});
-			symlinkSync(join(outside, "report-77.json"), join(paths.evalDir, "report-77.json"));
-			writeFileSync(join(outside, "report.md"), `# Eval report, run 77\n\n${leaked}\n`);
-			symlinkSync(join(outside, "report.md"), join(paths.evalDir, "report-77.md"));
-
-			expect(() => chapterView(workspace, 5, "eval", 77)).toThrow(
-				"was made before the clearance changed",
+			writeFileSync(
+				join(outside, "report-77.json"),
+				JSON.stringify(published(store.clearance(), leaked)),
 			);
-			expect(() => evalReport(workspace, 77)).toThrow("There is no eval report for run 77.");
+			symlinkSync(join(outside, "report-77.json"), join(paths.evalDir, "report-77.json"));
+			for (const read of [
+				() => chapterView(workspace, 5, "eval", 77),
+				() => evalReport(workspace, 77),
+			]) {
+				let message = "";
+				try {
+					read();
+				} catch (error) {
+					message = error instanceof Error ? error.message : "";
+				}
+				expect(message).toContain("leads out of the novel folder");
+				expect(message).not.toContain(leaked);
+			}
 		} finally {
 			rmSync(join(paths.evalDir, "report-77.json"), { force: true });
-			rmSync(join(paths.evalDir, "report-77.md"), { force: true });
 			rmSync(outside, { recursive: true, force: true });
 		}
 	});
@@ -372,9 +400,108 @@ describe("chapterView", () => {
 			if (view.state === "blocked") throw new Error("chapter 1 is clean and should be readable");
 			expect(view.raw.text).toContain("王明");
 			expect(view.fan).toEqual([]);
-			expect(view.fanWithheld).toBe(true);
+			expect(view.fanWithheld).toBe("blocked");
 			expect(JSON.stringify(view)).not.toContain(fanText);
 			expect(chapterView(novel, 2, "translate")).toMatchObject({ state: "blocked" });
+		} finally {
+			novel.close();
+		}
+	});
+
+	test("U21: a pair's fan translation waits until every raw chapter of the pair is checked", () => {
+		// Raw 1 pairs with fan chapter 1 but has no notes yet: nothing clears the fan text (H7).
+		const novel = initWorkspace(join(root, "unchecked"), {
+			title: "Unchecked",
+			author: null,
+			sourceLang: "zh",
+		});
+		try {
+			const { store } = novel;
+			store.replaceChapters("raw", [chapter("raw", 1), chapter("raw", 2)]);
+			const fanText = "The fan translation of a chapter nothing has checked.";
+			store.replaceChapters("human", [
+				{ ...chapter("human", 1), text: fanText, sha256: sha(fanText) },
+			]);
+			store.saveAlignment([
+				{ raw: { from: 1, to: 1 }, human: { from: 1, to: 1 }, confidence: 1, method: "auto" },
+			]);
+			const view = chapterView(novel, 1, "translate");
+			if (view.state === "blocked") throw new Error("chapter 1 is not blocked");
+			expect(view.raw.text).toContain("王明");
+			expect(view.fan).toEqual([]);
+			expect(view.fanWithheld).toBe("unchecked");
+			expect(JSON.stringify(view)).not.toContain(fanText);
+
+			store.saveNotes(notes(1, store.clearance()));
+			const checked = chapterView(novel, 1, "translate");
+			if (checked.state === "blocked") throw new Error("chapter 1 is clean");
+			expect(checked.fanWithheld).toBeNull();
+			expect(checked.fan.map((c) => c.text)).toEqual([fanText]);
+		} finally {
+			novel.close();
+		}
+	});
+
+	test("U20: after a raise a translated chapter is stale and no machine text leaves the store", () => {
+		// Raw 1 pairs with fan chapter 1; raw 2 and 3 have translate rows, raw 3 an eval row too;
+		// raw 4 was refused.
+		const novel = initWorkspace(join(root, "stale"), {
+			title: "Stale",
+			author: null,
+			sourceLang: "zh",
+		});
+		try {
+			const { store } = novel;
+			store.replaceChapters(
+				"raw",
+				[1, 2, 3, 4].map((i) => chapter("raw", i)),
+			);
+			store.replaceChapters("human", [chapter("human", 1)]);
+			store.saveAlignment([
+				{ raw: { from: 1, to: 1 }, human: { from: 1, to: 1 }, confidence: 1, method: "auto" },
+			]);
+			store.setHoldout(3);
+			const before = store.clearance();
+			for (let i = 1; i <= 4; i++) store.saveNotes(notes(i, before));
+			const runId = store.startRun("translate");
+			store.saveTranslation(translation(2, runId, before, "done"), []);
+			store.saveTranslation(translation(3, runId, before, "flagged"), []);
+			store.saveTranslation(translation(3, runId, before, "done", "eval"), []);
+			store.saveTranslation(translation(4, runId, before, "refused"), []);
+			expect(chapterView(novel, 2, "translate")).toMatchObject({ state: "done" });
+			expect(chapterView(novel, 4, "translate")).toMatchObject({ detail: "declined" });
+
+			store.setHoldout(2); // a changed holdout raises the generation
+			expect(store.clearance()).toBeGreaterThan(before);
+
+			for (const [index, purpose] of [
+				[2, "translate"],
+				[3, "translate"],
+				[3, "eval"],
+			] as const) {
+				const view = chapterView(novel, index, purpose);
+				expect(view).toMatchObject({ state: "stale", machine: null });
+				expect(JSON.stringify(view)).not.toContain("Ming walked");
+			}
+			// A refused row has no text and is not sent again without --retry-refused, so it stays
+			// refused; the provider's words from before the raise are withheld.
+			expect(chapterView(novel, 4, "translate")).toMatchObject({
+				state: "refused",
+				refusedBy: ["claude-api"],
+				detail: "",
+			});
+			const rows = chapterRows(novel);
+			expect(rows.map((r) => r.state)).toEqual(["fan", "stale", "stale", "refused"]);
+			expect(rows[2]).toMatchObject({ problems: 0, needsNotes: true });
+			// tsuzuki status counts the same chapters as set aside, and as pending, and 4 as refused.
+			const report = statusReport(novel, (id) => ({ kind: "unavailable", id, reason: "no key" }));
+			expect(report.chapters.translate).toMatchObject({
+				setAside: 2,
+				pending: 2,
+				done: 0,
+				refused: 1,
+			});
+			expect(report.refused).toEqual([4]);
 		} finally {
 			novel.close();
 		}

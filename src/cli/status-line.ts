@@ -54,9 +54,11 @@ function stateText(snapshot: RunSnapshot): string {
 		case "idle":
 			return "starting";
 		case "running":
-			return `running · ${snapshot.inFlight} in flight`;
+			return snapshot.finishing ? "finishing" : `running · ${snapshot.inFlight} in flight`;
 		case "draining":
-			return `pausing · ${snapshot.inFlight} in flight`;
+			return snapshot.finishing
+				? "pausing · finishing"
+				: `pausing · ${snapshot.inFlight} in flight`;
 		case "stopping":
 			return `stopping · ${snapshot.inFlight} in flight`;
 		default:

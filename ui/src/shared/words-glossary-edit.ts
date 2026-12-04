@@ -64,6 +64,9 @@ export const GLOSSARY_REFUSALS = {
 		"Only terms set by you can be deleted. This one was learned from the chapters; change it instead.",
 	staleLearned:
 		"What was learned is out of date, so a learned term cannot be changed now. Run Learn on the pipeline page first, or add the term again as your own once it is gone.",
+	/** A clash with a learned entry that is hidden while the bundle is stale. Names nothing from that entry. */
+	hiddenClash:
+		"This term clashes with a learned entry that is set aside until Learn runs again, so it cannot be saved now. Run Learn on the pipeline page first.",
 };
 
 /** The glossary file on disk could not be read; nothing was changed. */

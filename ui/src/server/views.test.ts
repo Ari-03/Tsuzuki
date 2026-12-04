@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Workspace } from "../../../src/core/store.ts";
 import type { EngineProvider } from "../../../src/engines/engine.ts";
@@ -21,6 +21,7 @@ import {
 	learnedView,
 	novelSummary,
 	pipelineView,
+	revisionView,
 	type StepId,
 	settingsView,
 } from "./views.ts";
@@ -158,7 +159,9 @@ describe("pipelineView through the pipeline", () => {
 				counts: { translated: RAW - HUMAN, flagged: 0, refused: 0, blocked: 0, pending: 0 },
 			},
 		});
-		expect(read(epubDownload)).toEqual({ path: read((w) => w.paths.epub) });
+		const download = read(epubDownload);
+		if ("refused" in download) throw new Error(download.refused);
+		expect(Buffer.from(download.bytes).equals(readFileSync(read((w) => w.paths.epub)))).toBe(true);
 	});
 
 	test("a store write that raises the generation makes learn stale and next", () => {
@@ -178,32 +181,35 @@ describe("pipelineView through the pipeline", () => {
 		const learned = read(learnedView);
 		expect(learned).toMatchObject({ exists: true, current: false, styleGuide: "", examples: [] });
 		expect(learned.glossary.every((entry) => entry.origin === "manual")).toBe(true);
+		expect(learned.hidden).toBe(
+			read((w) => w.loadLearned()?.glossary.entries.length ?? 0) - learned.glossary.length,
+		);
+		expect(learned.hidden).toBeGreaterThan(0);
 		expect(read((w) => w.loadLearned()?.styleGuide)).not.toBe("");
 		// The notes were built under the old generation, so the prepass waits for learn.
 		expect(states(view).prepass).toBe("waiting");
 		// The EPUB was built before the raise: shown as out of date, and not downloadable.
 		expect(states(view).export).not.toBe("done");
-		expect(read(exportView).currency).toBe("cleared");
+		expect(read(exportView).currency).toBe("invalid");
 		expect(read(epubDownload)).toMatchObject({ status: 409 });
-		// An eval report from before the raise keeps its numbers and loses every quoting section.
+		// U22: an eval report from before the raise keeps its numbers and none of its text.
 		const [report] = read(evalReports);
 		if (!report) throw new Error("no report");
-		const evalDir = read((w) => w.paths.evalDir);
-		const quote = "王明 → Ming, a quoted line";
-		appendFileSync(
-			join(evalDir, `report-${report.runId}.md`),
-			`\n## Mistranslations (judge)\n\n### Raw 9\n\n- ${quote}\n\n## Cost\n\n${quote}\n`,
-		);
 		const stale = read((w) => evalReport(w, report.runId));
-		expect(stale).toMatchObject({ current: false, chapters: [] });
+		expect(stale).toMatchObject({ current: false, markdown: "", chapters: [] });
 		expect(stale.reason).toBeString();
-		expect(stale.markdown).toContain("## Cost");
-		expect(stale.markdown).toContain("## Chapters");
-		expect(stale.markdown).not.toContain(quote);
-		expect(stale.markdown).not.toContain("Mistranslations");
-		// A report without its stamp (an older Tsuzuki) counts as stale too.
-		rmSync(join(evalDir, `report-${report.runId}.json`));
-		expect(read((w) => evalReport(w, report.runId)).current).toBe(false);
+		expect(stale.facts).toMatchObject({ chapters: HOLDOUT });
+		// Without its record there is no report.
+		rmSync(
+			join(
+				read((w) => w.paths.evalDir),
+				`report-${report.runId}.json`,
+			),
+		);
+		expect(read(evalReports)).toEqual([]);
+		expect(() => read((w) => evalReport(w, report.runId))).toThrow(
+			`There is no eval report for run ${report.runId}.`,
+		);
 	});
 
 	test("a missing engine is named with what to set up", () => {
@@ -265,4 +271,21 @@ test("settingsView contains no key and no environment value", () => {
 			else process.env[key] = value;
 		}
 	}
+});
+
+test("U32: the revision changes after another process takes the lock, writes and lets go", async () => {
+	const before = revisionView(novel);
+	expect(before.lock).toBeNull();
+	// The write runs in a second process, through its own database connection.
+	const store = join(import.meta.dir, "../../../src/store/index.ts");
+	const script = `import { openWorkspace } from ${JSON.stringify(store)};
+const workspace = openWorkspace(${JSON.stringify(novel)}, { exclusive: "test" });
+try { workspace.store.setMeta("u32-test", String(Date.now())); } finally { workspace.close(); }`;
+	const child = Bun.spawn([process.execPath, "-e", script], { stderr: "pipe" });
+	expect(await child.exited).toBe(0);
+	const after = revisionView(novel);
+	expect(after.lock).toBeNull();
+	expect(after.revision).not.toBe(before.revision);
+	// Nothing changed in between: the same revision.
+	expect(revisionView(novel).revision).toBe(after.revision);
 });

@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isNovelId, novelDir, novelIds, staysInside } from "./library.ts";
+import { staysInside } from "../../../src/core/fs.ts";
+import { isNovelId, novelDir, novelIds } from "./library.ts";
 
 let root = "";
 let outside = "";

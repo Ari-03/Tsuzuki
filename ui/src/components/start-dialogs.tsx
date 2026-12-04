@@ -1,11 +1,14 @@
 // The confirmations before a paid step starts (DESIGN section 9, "Pipeline"):
 // learn and prepass show the model, the budget and the spend so far, and learn
 // asks how many pairs to keep back for the eval; translate and eval also plan
-// the run as the fields change (no lock, no engine call) and show what it will
-// send and cost, and start only once that plan matches the fields. Starting
-// goes through `startRun`, so every safety rule is the server's; a refusal
-// stays in the dialog, which stays open.
+// the run as the fields or the novel change (no lock, no engine call) and show
+// what it will send and cost, and start only once that plan matches the fields
+// and the novel as last seen. Start sends the plan's revision as `confirmed`, so
+// the server refuses a run whose plan moved since (U28). Starting goes through
+// `startRun`, so every safety rule is the server's; a refusal stays in the
+// dialog, which stays open and plans again.
 
+import { getRouteApi } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { RunOverrides } from "../../../src/app/index.ts";
 import type { Effort, ModelChoice } from "../../../src/core/types.ts";
@@ -33,6 +36,7 @@ import {
 	PROMPT_LABEL,
 	planText,
 	rangeProblem,
+	restampLines,
 	retryFlaggedLabel,
 	retryRefusedLabel,
 	START_BUTTONS,
@@ -43,12 +47,16 @@ import { Button } from "./button.tsx";
 import { Dialog } from "./dialog.tsx";
 import { INPUT_CLASS } from "./field.tsx";
 
+const layout = getRouteApi("/n/$novel");
+
 /** The settings page's data; the dialogs read the novel's config and the priced models from it. */
 export type Settings = Awaited<ReturnType<typeof getSettings>>;
 
 type Request = Parameters<typeof startRun>[0]["data"]["request"];
-type PlanRequest = Parameters<typeof planRun>[0]["data"]["request"];
-type Plan = Awaited<ReturnType<typeof planRun>>;
+/** A translate or eval run as planned: the start request without `confirmed`. */
+export type PlanRequest = Parameters<typeof planRun>[0]["data"]["request"];
+/** What a translate or eval run would send and cost, as `planRun` answers. */
+export type Plan = Awaited<ReturnType<typeof planRun>>;
 
 /** How long the fields must rest before the run is planned again. */
 const PLAN_DEBOUNCE_MS = 300;
@@ -82,8 +90,12 @@ export function StartDialog({ command, ...props }: DialogProps & { command: Star
 	}
 }
 
-// Starts a run and closes the dialog, or keeps the server's sentence for the dialog.
-function useStart(novel: string, onClose: () => void) {
+/**
+ * Starts a run and closes the dialog, or keeps the server's sentence for the
+ * dialog and calls `onRefused`, where a planned dialog plans again: a start
+ * refused because the plan changed (`planChangedText`) then shows the new numbers.
+ */
+export function useStart(novel: string, onClose: () => void, onRefused?: () => void) {
 	const [error, setError] = useState<string | null>(null);
 	const [pending, setPending] = useState(false);
 	const start = async (request: Request) => {
@@ -96,12 +108,19 @@ function useStart(novel: string, onClose: () => void) {
 			window.scrollTo({ top: 0 });
 		} catch (failure) {
 			setError(startProblemText(failure));
+			onRefused?.();
 		} finally {
 			setPending(false);
 		}
 	};
 	return { start, error, pending };
 }
+
+/** The start request for a planned run: the request, and the revision of the plan the owner saw. */
+export const confirmedRequest = (request: PlanRequest, plan: Plan): Request => ({
+	...request,
+	confirmed: plan.revision,
+});
 
 // The dialog's footer and the sentence that keeps the start button disabled.
 function Actions({
@@ -309,14 +328,20 @@ export type PlanState =
 	| { kind: "error"; message: string };
 
 /**
- * The plan for `request` in `novel`, fetched again once the fields rest. An
- * answer counts only for the novel and request it was made for: until the
- * current one has its own answer the state is `loading`, so nothing starts on
- * numbers made for other fields.
+ * The plan for `request` in `novel`, fetched again once the fields rest, when
+ * the novel's revision moves (the layout polls it), and on `replan`. An answer
+ * counts only for the novel, request, revision and attempt it was made for:
+ * until the current one has its own answer the state is `loading`, so no
+ * prompt or cost made for other fields or an older novel is shown or started on.
  */
-export function usePlan(novel: string, request: PlanRequest | null): PlanState {
-	// The effect runs when the request's content changes, not on every render's new object.
-	const key = request === null ? null : JSON.stringify([novel, request]);
+export function usePlan(
+	novel: string,
+	request: PlanRequest | null,
+): { state: PlanState; replan: () => void } {
+	const { revision } = layout.useLoaderData();
+	const [attempt, setAttempt] = useState(0);
+	// The effect runs when the key's content changes, not on every render's new object.
+	const key = request === null ? null : JSON.stringify([novel, request, revision, attempt]);
 	const [answer, setAnswer] = useState<{ key: string; state: PlanState } | null>(null);
 	const latest = useRef(request);
 	latest.current = request;
@@ -338,7 +363,9 @@ export function usePlan(novel: string, request: PlanRequest | null): PlanState {
 			clearTimeout(timer);
 		};
 	}, [novel, key]);
-	return answer !== null && answer.key === key ? answer.state : { kind: "loading" };
+	const state: PlanState =
+		answer !== null && answer.key === key ? answer.state : { kind: "loading" };
+	return { state, replan: () => setAttempt((n) => n + 1) };
 }
 
 function PlannedDialog({
@@ -351,7 +378,6 @@ function PlannedDialog({
 }: DialogProps & { command: "translate" | "eval" }) {
 	const { config, models } = settings;
 	const choices = [config.translate, config.cheap, ...(config.fallback ? [config.fallback] : [])];
-	const { start, error, pending } = useStart(novel, onClose);
 	const counts = pipeline.numbers.translate;
 	const [fields, setFields] = useState<Fields>({
 		from: String(pipeline.numbers.align.start),
@@ -371,7 +397,8 @@ function PlannedDialog({
 	const built = buildRequest(command, fields, pipeline, config);
 	// Planning ignores the budget and chapters at once, so typing in them does not plan again.
 	const planned = "request" in built ? withoutRunOnly(built.request) : null;
-	const plan = usePlan(novel, planned);
+	const { state: plan, replan } = usePlan(novel, planned);
+	const { start, error, pending } = useStart(novel, onClose, replan);
 	const offered = models.filter((model) => engineFor(model, choices) !== null);
 
 	return (
@@ -383,7 +410,11 @@ function PlannedDialog({
 				<Actions
 					command={command}
 					onClose={onClose}
-					onStart={() => "request" in built && plan.kind === "ready" && void start(built.request)}
+					onStart={() =>
+						"request" in built &&
+						plan.kind === "ready" &&
+						void start(confirmedRequest(built.request, plan.plan))
+					}
 					pending={pending}
 					blocked={busy !== null || !("request" in built) || plan.kind !== "ready"}
 				/>
@@ -522,6 +553,11 @@ function PlanSummary({ plan, noCap }: { plan: Plan; noCap: boolean }) {
 	return (
 		<>
 			<p className="tabular font-medium text-ink">{planText(plan)}</p>
+			{restampLines(plan).map((line) => (
+				<p key={line} className="tabular text-ink-soft">
+					{line}
+				</p>
+			))}
 			{plan.judge && <p className="tabular text-ink">{judgePlanText(plan.judge)}</p>}
 			{noCap && <Note tone="warn">{NO_BUDGET_TEXT}</Note>}
 			{skipped && <Note tone="warn">{skipped}</Note>}

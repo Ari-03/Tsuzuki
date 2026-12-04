@@ -161,7 +161,7 @@ type TranslationInfoRow = Pick<
 	| "cost_usd"
 	| "cost_is_estimate"
 	| "created_at"
-> & { released: number };
+> & { released: number; refused_by: string };
 
 type SpendQueryRow = {
 	purpose: Purpose;
@@ -340,7 +340,8 @@ const RELEASED_CHAPTER = {
 
 // The columns of a TranslationInfoRow, from translations aliased `t`.
 const INFO_COLUMNS = `t.id, t.raw_idx, t.purpose, t.status, t.engine, t.model, t.cost_usd,
-	t.cost_is_estimate, t.created_at, ${released("t")} AS released`;
+	t.cost_is_estimate, t.created_at, ${released("t")} AS released,
+	CASE WHEN t.status = 'refused' THEN json_extract(t.detail_json, '$.refusedBy') ELSE '[]' END AS refused_by`;
 
 function createStore(db: Database): Store {
 	const now = () => new Date().toISOString();
@@ -854,6 +855,8 @@ function toTranslationInfo(row: TranslationInfoRow): TranslationInfo {
 		costIsEstimate: row.cost_is_estimate === 1,
 		createdAt: row.created_at,
 		released: row.released === 1,
+		// A JSON array of engine ids, as splitTranslation wrote it.
+		refusedBy: JSON.parse(row.refused_by),
 	};
 }
 

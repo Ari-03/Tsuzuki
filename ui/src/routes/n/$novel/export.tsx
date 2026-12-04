@@ -11,13 +11,13 @@ import { Card } from "../../../components/card.tsx";
 import { useNovelEvents } from "../../../components/novel-events.tsx";
 import { problemText } from "../../../shared/words.ts";
 import {
-	buildBlockText,
 	builtNote,
 	builtText,
-	CLEARED_EPUB,
+	CHOICE_DURING_RUN,
 	COPIED,
 	COPY_FAILED,
 	contentLines,
+	epubInvalidText,
 	fileSize,
 	NO_EPUB_YET,
 	NOTHING_TO_BUILD,
@@ -62,9 +62,9 @@ function ExportPage() {
 	const [building, setBuilding] = useState(false);
 	const [note, setNote] = useState<{ tone: "good" | "bad"; text: string } | null>(null);
 
-	// A translate run here rebuilds the EPUB itself, and a changed choice is written to
-	// tsuzuki.json, which any activity in this novel holds.
-	const blocked = buildBlockText(activity, withHuman !== view.withHuman);
+	// A changed choice is written to tsuzuki.json, which any activity in this novel holds. A build
+	// may overlap a run: a file and manifest from two builds read as invalid, and the page says so.
+	const blocked = withHuman !== view.withHuman && activity !== null ? CHOICE_DURING_RUN : null;
 	// `now` is set once the page is live; a click before that would do nothing.
 	const canBuild = now !== null && view.buildable && blocked === null && !building;
 
@@ -184,7 +184,7 @@ function BookPlate({
 					</p>
 					{currency !== "current" && (
 						<p className="mt-2 text-ochre text-sm">
-							{currency === "cleared" ? CLEARED_EPUB : STALE_EPUB}
+							{currency === "invalid" ? epubInvalidText : STALE_EPUB}
 						</p>
 					)}
 				</header>
@@ -202,8 +202,8 @@ function BookPlate({
 
 				<div className="space-y-3">
 					<div className="flex flex-wrap gap-2">
-						{/* A file built before the clearance changed is not served; the route refuses it too. */}
-						{currency !== "cleared" && (
+						{/* An invalid file is not served; the route refuses it too. */}
+						{currency !== "invalid" && (
 							<a
 								href={`/api/novels/${encodeURIComponent(novel)}/epub`}
 								download={epub.name}

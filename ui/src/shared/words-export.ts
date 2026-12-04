@@ -1,8 +1,7 @@
 // The export page's sentences (DESIGN section 9, "Export"). Plain functions of
 // the page's data, so the page itself builds no sentence. Browser-safe: no imports
-// beyond words.ts and the event types.
+// beyond words.ts.
 
-import type { Activity } from "./events.ts";
 import { count, plural } from "./words.ts";
 
 /** A file size the way Finder shows it: "4.1 MB", "312 KB", "900 bytes". */
@@ -99,27 +98,17 @@ export const WITH_HUMAN_HINT =
 export const CHOICE_DURING_RUN =
 	"A run is going, so the choice cannot be changed now. Build with the remembered choice, or wait until the run ends.";
 
-/** Why Build waits while this server translates the novel; the server refuses the press with it too. */
-export const BUILD_DURING_TRANSLATE =
-	"A translate run is going and rebuilds the EPUB as it goes. Build again when it is done.";
-
-/**
- * Why Build cannot be pressed now, or null when it can: a translate run of
- * this server rebuilds the EPUB itself, and a changed choice cannot be saved
- * while anything holds the novel.
- */
-export function buildBlockText(activity: Activity | null, choiceChanged: boolean): string | null {
-	if (activity?.kind === "run" && activity.command === "translate") return BUILD_DURING_TRANSLATE;
-	return choiceChanged && activity !== null ? CHOICE_DURING_RUN : null;
-}
-
 /** After chapters were saved since the last build. */
 export const STALE_EPUB =
 	"Chapters were saved after this EPUB was built. Build it again to include them.";
 
-/** The EPUB was built before the clearance changed (or before builds were stamped); Download is withheld. */
-export const CLEARED_EPUB =
-	"This EPUB was built before the clearance changed, so it may hold a chapter that is blocked now. Build it again to download it.";
+/**
+ * The EPUB is invalid: its bytes are not the ones its manifest recorded (two
+ * builds overlapped, or the file was changed), or it holds a chapter that may
+ * not be shown now. Download is withheld until it is built again.
+ */
+export const epubInvalidText =
+	"This EPUB is not the file its last build recorded, or it holds something that may not be shown now. Build it again to download it.";
 
 /** The note after a build in this page. */
 export const builtNote = (chapters: number) =>

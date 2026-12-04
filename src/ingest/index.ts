@@ -7,6 +7,7 @@ export { markdownToXhtml } from "./markdown.ts";
 export {
 	buildEpub,
 	chapterFileName,
+	chapterTitle,
 	type OutputChapter,
 	writeChapterFile,
 	writeEpubTemp,

@@ -9,6 +9,7 @@ import {
 	EVAL_INTRO,
 	evalPlanText,
 	JUDGE_HINT,
+	judgePlanText,
 	LEARN_FIRST_TEXT,
 	modelsText,
 	NO_REPORTS_TEXT,
@@ -93,11 +94,29 @@ describe("eval words", () => {
 	});
 
 	test("budgetLine warns without a budget", () => {
-		expect(budgetLine({ totalUsd: 1.5, budgetUsd: null })).toBe(
+		expect(budgetLine({ totalUsd: 1.5, hasEstimate: false, budgetUsd: null })).toBe(
 			"No budget: this run can spend without a cap.",
 		);
-		expect(budgetLine({ totalUsd: 14.82, budgetUsd: 60 })).toBe(
+		expect(budgetLine({ totalUsd: 14.82, hasEstimate: false, budgetUsd: 60 })).toBe(
 			"Budget: $60.00 for this novel in total, $14.82 spent so far.",
+		);
+	});
+
+	test("budgetLine marks spend priced by estimate (U35)", () => {
+		expect(budgetLine({ totalUsd: 14.82, hasEstimate: true, budgetUsd: 60 })).toBe(
+			"Budget: $60.00 for this novel in total, ~$14.82 spent so far.",
+		);
+	});
+
+	test("judgePlanText tells no group scorable yet from all already scored (U30)", () => {
+		expect(judgePlanText({ calls: 0, estimateUsd: 0, groups: { eligible: 0, scored: 0 } })).toBe(
+			"No held-out chapter can be scored yet: each needs its eval translation first, so the second model is not asked.",
+		);
+		expect(judgePlanText({ calls: 0, estimateUsd: 0, groups: { eligible: 3, scored: 3 } })).toBe(
+			"The second model has already scored these chapters, so it is not asked again.",
+		);
+		expect(judgePlanText({ calls: 2, estimateUsd: 0.05, groups: { eligible: 3, scored: 1 } })).toBe(
+			"Scoring sends 2 requests to the second model, estimated $0.050 more.",
 		);
 	});
 
@@ -133,4 +152,11 @@ test("no sentence names a CLI command", () => {
 		evalPlanText({ jobs: 0, estimateUsd: 0 }),
 	];
 	for (const sentence of sentences) expect(sentence).not.toMatch(/tsuzuki \w|`/);
+});
+
+test("a clash with a hidden learned entry names nothing from it (U29)", async () => {
+	const { GLOSSARY_REFUSALS } = await import("./words-glossary-edit.ts");
+	expect(GLOSSARY_REFUSALS.hiddenClash).toBe(
+		"This term clashes with a learned entry that is set aside until Learn runs again, so it cannot be saved now. Run Learn on the pipeline page first.",
+	);
 });

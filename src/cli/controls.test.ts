@@ -7,7 +7,7 @@ import { attachControls } from "./controls.ts";
 type Call = [method: string, ...args: (number | null)[]];
 
 // A controller that records calls and reports a fixed in-flight count.
-function stub(inFlight: number) {
+function stub(inFlight: number, finishing = false) {
 	const calls: Call[] = [];
 	const snapshot: RunSnapshot = {
 		state: { kind: "running" },
@@ -27,7 +27,7 @@ function stub(inFlight: number) {
 		projectedUsd: 2,
 		concurrency: 4,
 		startedAt: 0,
-		finishing: false,
+		finishing,
 	};
 	const controller: RunController = {
 		start: async () => snapshot,
@@ -42,8 +42,8 @@ function stub(inFlight: number) {
 	return { controller, calls };
 }
 
-function keys(inFlight = 0, setBudget?: RunController["setBudget"]) {
-	const { controller: base, calls } = stub(inFlight);
+function keys(inFlight = 0, setBudget?: RunController["setBudget"], finishing = false) {
+	const { controller: base, calls } = stub(inFlight, finishing);
 	const controller = setBudget ? { ...base, setBudget } : base;
 	const input = new PassThrough();
 	const raw: boolean[] = [];
@@ -107,6 +107,16 @@ describe("attachControls with a TTY", () => {
 		await press("x");
 		await press("s");
 		expect(calls).toEqual([]);
+		await press("s");
+		detach();
+		expect(calls).toEqual([["stop"]]);
+	});
+
+	test("s while the run is finishing asks first; the second s stops", async () => {
+		const { calls, press, detach, messages } = keys(0, undefined, true);
+		await press("s");
+		expect(calls).toEqual([]);
+		expect(messages.at(-1)).toContain("press s again");
 		await press("s");
 		detach();
 		expect(calls).toEqual([["stop"]]);

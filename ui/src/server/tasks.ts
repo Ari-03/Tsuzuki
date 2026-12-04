@@ -9,6 +9,7 @@ import {
 	type AlignOverride,
 	alignNovel,
 	BudgetReached,
+	type ExportResult,
 	exportNovel,
 	importSides,
 	type SideImport,
@@ -18,7 +19,6 @@ import type { EngineProvider } from "../../../src/engines/engine.ts";
 import { openWorkspace, parseConfig } from "../../../src/store/index.ts";
 import type { RunChoice } from "../shared/events.ts";
 import type { ImportedSide } from "../shared/imports.ts";
-import { BUILD_DURING_TRANSLATE } from "../shared/words-export.ts";
 import { novelDir } from "./library.ts";
 import { manager, type RunManager } from "./runs.ts";
 import { runtime } from "./runtime.ts";
@@ -78,36 +78,16 @@ function plainImportError(error: unknown, paths: Partial<Record<Side, string>>):
 	);
 }
 
-declare global {
-	/** The last EPUB build of each novel folder in this process (DESIGN trap 5). */
-	var tsuzukiEpubBuilds: Map<string, Promise<void>> | undefined;
-}
-
-// Runs `build` after every earlier build of the novel in `dir` has ended, so two
-// Build presses never rewrite out/ at the same time.
-function oneBuildAtATime<T>(dir: string, build: () => Promise<T>): Promise<T> {
-	globalThis.tsuzukiEpubBuilds ??= new Map();
-	const builds = globalThis.tsuzukiEpubBuilds;
-	const result = (builds.get(dir) ?? Promise.resolve()).then(build);
-	const ended = result.then(
-		() => {},
-		() => {},
-	);
-	builds.set(dir, ended);
-	void ended.then(() => {
-		if (builds.get(dir) === ended) builds.delete(dir);
-	});
-	return result;
-}
-
 /** Builds the tasks over `deps`. Tests pass their own manager and library. */
 export function createTasks(deps: TaskDeps) {
 	/**
 	 * Saves the uploaded files under the novel folder and imports them, raw
 	 * first. Files are sorted (and a bad upload refused) before the lock is
 	 * taken. Each side's `skipped` lists the files the upload left out, then
-	 * what the importer skipped. If the import then fails, the novel's
-	 * chapters stay as they were; the next upload replaces the saved files.
+	 * what the importer skipped. A side's `first` and `last` titles are null
+	 * when that chapter may not be shown (`releasedChapter`), so the reply
+	 * carries no title of a blocked chapter. If the import then fails, the
+	 * novel's chapters stay as they were; the next upload replaces the saved files.
 	 */
 	async function importUploads(novel: string, input: UploadInput): Promise<ImportedSide[]> {
 		const given = SIDES.filter((side) => input[side].length > 0);
@@ -179,33 +159,32 @@ export function createTasks(deps: TaskDeps) {
 		});
 	}
 
+	// The build without the lock when `withHuman` is the remembered choice; null when it changes it.
+	async function buildUnlocked(novel: string, withHuman: boolean): Promise<ExportResult | null> {
+		const workspace = openWorkspace(deps.novelDir(novel));
+		try {
+			if (workspace.config.export.withHuman !== withHuman) return null;
+			return await exportNovel(workspace, { withHuman: null, epubPath: null });
+		} finally {
+			workspace.close();
+		}
+	}
+
 	/**
 	 * Builds the EPUB. A changed "fan-translated chapters first" choice is
 	 * saved to tsuzuki.json, so that build is a task holding the lock; a build
-	 * with the remembered choice takes no lock, as `tsuzuki export` does.
-	 * Builds of one novel run one at a time, and none starts while this server
-	 * runs translate on the novel, which rebuilds the EPUB itself.
+	 * with the remembered choice takes no lock, as `tsuzuki export` does, and
+	 * may overlap another build or a translate run's rebuild. Nothing has to
+	 * wait: a file and manifest from two overlapping builds do not match, so
+	 * the file reads as invalid and the page says to build again (ADR 0002).
 	 * Throws a plain sentence when nothing is translated yet.
 	 */
 	async function buildEpub(novel: string, withHuman: boolean): Promise<{ chapters: number }> {
-		const dir = deps.novelDir(novel);
-		const result = await oneBuildAtATime(dir, async () => {
-			const going = deps.runs.activity(novel);
-			if (going?.kind === "run" && going.command === "translate") {
-				throw new Error(BUILD_DURING_TRANSLATE);
-			}
-			const workspace = openWorkspace(dir);
-			try {
-				if (workspace.config.export.withHuman === withHuman) {
-					return await exportNovel(workspace, { withHuman: null, epubPath: null });
-				}
-			} finally {
-				workspace.close();
-			}
-			return deps.runs.task(novel, "export", (locked) =>
+		const result =
+			(await buildUnlocked(novel, withHuman)) ??
+			(await deps.runs.task(novel, "export", (locked) =>
 				exportNovel(locked, { withHuman, epubPath: null }),
-			);
-		});
+			));
 		if (result.epubPath === null) {
 			throw new Error("Nothing is translated yet, so there is no book to build.");
 		}

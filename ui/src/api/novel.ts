@@ -14,6 +14,7 @@ import {
 	exportView,
 	learnedView,
 	pipelineView,
+	revisionView,
 	settingsView,
 	workspaceSummary,
 } from "../server/views.ts";
@@ -33,13 +34,15 @@ export const getNovel = createServerFn({ method: "GET" })
 	);
 
 /**
- * Who holds the novel's lock, and nothing else: no database is opened, so
- * an open page can ask every few seconds whether a terminal command started
- * or ended.
+ * Who holds the novel's lock and the novel's revision, a string that changes
+ * whenever anything in the novel may have (`revisionView`). No database is
+ * opened, so an open page can ask every few seconds and reload its data when
+ * the revision moved, whether this server, a terminal command or another
+ * process changed the novel.
  */
-export const getLock = createServerFn({ method: "GET" })
+export const getRevision = createServerFn({ method: "GET" })
 	.validator(NovelInput)
-	.handler(({ data }) => lockStatus(novelDir(data.novel)));
+	.handler(({ data }) => revisionView(novelDir(data.novel)));
 
 /** The alignment page's groups. */
 export const getAlignment = createServerFn({ method: "GET" })

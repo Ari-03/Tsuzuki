@@ -2,7 +2,7 @@
 // stages that turn imported chapters into what translation needs.
 
 export { type AlignOptions, type AlignOverride, align, WEAK_CONFIDENCE } from "./align.ts";
-export { currentLearned, notesCurrent, staleLearned } from "./clearance.ts";
+export { assertClearance, currentLearned, notesCurrent, staleLearned } from "./clearance.ts";
 export { mergeTerms, type TermObservation } from "./glossary.ts";
 export { holdoutStart, learnStep } from "./learn.ts";
 export { type ContentCheck, contentCheck, prepassFrom, prepassStep } from "./prepass.ts";

@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import type { Job, JobResult, RunController, RunSnapshot, Step } from "../core/run.ts";
+import type { Job, JobResult, PauseReason, RunController, RunSnapshot, Step } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
-import type { EngineProvider } from "../engines/engine.ts";
+import type { ChapterNotes } from "../core/types.ts";
+import { EngineError, type EngineProvider } from "../engines/engine.ts";
 import { createFakeEngine } from "../engines/fake.ts";
 import { oneToOneBook, tempWorkspace } from "../knowledge/test-books.ts";
 import { type DriveOptions, driveStep, FinishFailed, type JobOutcome } from "./drive.ts";
@@ -58,7 +59,7 @@ function scriptedStep(workspace: Workspace, script: Script) {
 				const result = await call(`chapter ${job.index}`, signal);
 				return {
 					costUsd: result.costUsd,
-					costIsEstimate: false,
+					costIsEstimate: result.costIsEstimate,
 					mark: script.mark?.(job) ?? "done",
 				};
 			},
@@ -408,5 +409,96 @@ describe("driveStep", () => {
 		const outcome = await driveStep(scriptedStep(workspace, { jobs: 1 }), options);
 		expect(seen).toEqual([5, 5, 5, 5]);
 		expect(outcome.snapshot.budgetUsd).toBe(5);
+	});
+});
+
+describe("round 3", () => {
+	test("U25: a finish that resolves after the generation moved ends the run paused, not finished", async () => {
+		const { workspace, engines } = setup();
+		const notes: ChapterNotes = {
+			rawIndex: 1,
+			summary: "",
+			terms: [],
+			contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
+			model: "claude-haiku-5-5",
+			generation: workspace.store.clearance(),
+			promptHash: null,
+		};
+		workspace.store.saveNotes(notes);
+		const { options } = recorder(workspace, engines);
+		const step = scriptedStep(workspace, {
+			jobs: 2,
+			// Flags clean notes, which raises the generation, and resolves.
+			finish: async () => {
+				workspace.store.saveNotes({
+					...notes,
+					contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+				});
+			},
+		});
+		const outcome = await driveStep(step, options);
+		expect(outcome).toMatchObject({
+			kind: "paused",
+			reason: { kind: "engine", error: "clearance-changed" },
+		});
+		expect(workspace.store.listRuns().at(-1)?.outcome).toBe("paused");
+	});
+
+	test.each(["credit-exhausted", "auth"] as const)(
+		"U26: %s thrown in finish pauses the run; resume runs finish again and the run finishes",
+		async (kind) => {
+			const { workspace, engines } = setup();
+			const reasons: PauseReason[] = [];
+			const { options } = recorder(workspace, engines, {
+				endOnPause: (reason) => {
+					reasons.push(reason);
+					return false;
+				},
+				attach: (controller) =>
+					controller.subscribe((s) => {
+						if (s.state.kind === "paused") queueMicrotask(() => controller.resume());
+					}),
+			});
+			let finishes = 0;
+			const step = scriptedStep(workspace, {
+				jobs: 2,
+				finish: async () => {
+					finishes += 1;
+					if (finishes === 1)
+						throw new EngineError(kind, "the provider said no", { engine: "claude-api" });
+				},
+			});
+			const outcome = await driveStep(step, options);
+			expect(reasons).toEqual([{ kind: "engine", error: kind, message: "the provider said no" }]);
+			expect(finishes).toBe(2);
+			expect(outcome.kind).toBe("finished");
+		},
+	);
+
+	test("U26: a pausing error in finish ends the run paused when nobody can resume", async () => {
+		const { workspace, engines } = setup();
+		const { options } = recorder(workspace, engines, { endOnPause: () => true });
+		const step = scriptedStep(workspace, {
+			jobs: 1,
+			finish: async () => {
+				throw new EngineError("credit-exhausted", "no credit", { engine: "claude-api" });
+			},
+		});
+		const outcome = await driveStep(step, options);
+		expect(outcome).toMatchObject({
+			kind: "paused",
+			reason: { kind: "engine", error: "credit-exhausted" },
+		});
+	});
+
+	test("U35: onJob says when a saved job was priced by estimate", async () => {
+		const { workspace } = setup();
+		const fake = createFakeEngine({ id: "claude-plan" });
+		const { options, jobs } = recorder(workspace, () => ({ kind: "ready", engine: fake }));
+		await driveStep(scriptedStep(workspace, { jobs: 2 }), options);
+		expect(jobs.map((j) => j.result)).toEqual([
+			{ kind: "saved", mark: "done", costUsd: expect.any(Number), costIsEstimate: true },
+			{ kind: "saved", mark: "done", costUsd: expect.any(Number), costIsEstimate: true },
+		]);
 	});
 });

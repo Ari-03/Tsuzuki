@@ -20,6 +20,7 @@ import {
 	chapterHeading,
 	chaptersSummary,
 	filterHint,
+	inFilter,
 	isChapterFilter,
 	noRowsText,
 	REDO_FLAGGED_LABEL,
@@ -54,6 +55,7 @@ const DOTS: Record<ChapterState, string> = {
 	refused: "bg-plum",
 	blocked: "bg-brick",
 	pending: "bg-rule",
+	stale: "bg-ochre/40",
 };
 
 // What the Title column shows. A blocked chapter shows no text of its own, not even its title.
@@ -76,13 +78,16 @@ function Chapters() {
 	const [redo, setRedo] = useState(false);
 	const busy = useBusy();
 
-	const counts = useMemo(() => {
-		const byState = new Map<ChapterFilter, number>([["all", rows.length]]);
-		for (const row of rows) byState.set(row.state, (byState.get(row.state) ?? 0) + 1);
-		return byState;
-	}, [rows]);
+	// Each filter's count, by the same rule that picks its rows (Pending holds the stale ones).
+	const counts = useMemo(
+		() =>
+			new Map(
+				CHAPTER_FILTERS.map(({ id }) => [id, rows.filter((row) => inFilter(row.state, id)).length]),
+			),
+		[rows],
+	);
 	const shown = useMemo(
-		() => rows.filter((row) => (filter === "all" || row.state === filter) && matches(row, query)),
+		() => rows.filter((row) => inFilter(row.state, filter) && matches(row, query)),
 		[rows, filter, query],
 	);
 	const flagged = rows.filter((row) => row.state === "flagged");

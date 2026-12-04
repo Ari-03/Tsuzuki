@@ -13,7 +13,8 @@ import type { Chapter, ChapterNotes, Translation } from "../core/types.ts";
 import { ZERO_USAGE } from "../core/types.ts";
 import { chapterFileName } from "../ingest/index.ts";
 import { initWorkspace, openWorkspace } from "../store/index.ts";
-import { epubState, exportBook, exportNovel, writeChapterOutput } from "./export.ts";
+import { writeChapterOutput } from "../translate/output.ts";
+import { epubState, exportBook, exportNovel } from "./export.ts";
 
 async function spineTexts(path: string): Promise<string[]> {
 	const epub = await Epub.from(path, { readonly: true });

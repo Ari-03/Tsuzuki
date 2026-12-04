@@ -1,33 +1,25 @@
 // The eval report (ARCHITECTURE section 11): cost, deterministic scores and
-// optional judge scores for the holdout, plus side-by-side files to read.
+// optional judge scores for the holdout, published as one record with
+// side-by-side copies to read (eval-stamp.ts).
 
 import { createHash } from "node:crypto";
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
-import { writeFileAtomic } from "../core/fs.ts";
 import { costUsd } from "../core/pricing.ts";
-import type { Store, Workspace } from "../core/store.ts";
+import type { SavedTranslation, Store, Workspace } from "../core/store.ts";
 import {
+	type Chapter,
 	type ChapterRange,
-	isClean,
 	type ModelChoice,
 	type QcFinding,
-	type Translation,
 	type TranslationStatus,
 	ZERO_USAGE,
 } from "../core/types.ts";
 import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import { EngineError, type EngineProvider, type JsonSchema } from "../engines/engine.ts";
 import { chapterFileName } from "../ingest/index.ts";
-import { isSendable } from "../knowledge/index.ts";
+import { assertClearance, isSendable } from "../knowledge/index.ts";
 import { chrF, matchGlossary, stripRuby } from "../text/index.ts";
 import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
-import {
-	clearEvalStamp,
-	type SavedEvalChapter,
-	savedEvalChapter,
-	writeEvalStamp,
-} from "./eval-stamp.ts";
+import { type EvalFacts, publishEval, savedEvalChapter } from "./eval-stamp.ts";
 import { describeFinding } from "./prompt.ts";
 import { estimateTokens, sameChoice } from "./step.ts";
 
@@ -69,6 +61,8 @@ export type EvalRow = {
 	chrF: number | null;
 	sourceChars: number;
 	costUsd: number;
+	/** True when part of `costUsd` was priced by estimate. */
+	costIsEstimate: boolean;
 	costPer1kChars: number | null;
 	/** Null when the judge was not asked, or its group is sendable but lacks text. */
 	judge: JudgeOutcome | null;
@@ -77,7 +71,8 @@ export type EvalRow = {
 /**
  * Options of `writeEvalReport`. Only rows requested with `choice` are scored.
  * `judge` null skips the paid judge calls. `generation` is the eval step's
- * clearance generation: only rows built at it are sent to the judge.
+ * clearance generation: the report is built and published only while the
+ * store's counter still equals it.
  */
 export type EvalReportOptions = {
 	choice: ModelChoice;
@@ -170,103 +165,163 @@ const JUDGE_OUTPUT_ESTIMATE = 1_500;
 
 const chars = (text: string) => [...text.trim()].length;
 const withoutTitle = (markdown: string) => markdown.replace(/^\s*#[^\n]*(?:\n|$)/, "");
-const usd = (value: number) => `$${value.toFixed(value < 1 ? 4 : 2)}`;
+const usd = (value: number, estimate: boolean) =>
+	`${estimate ? "~" : ""}$${value.toFixed(value < 1 ? 4 : 2)}`;
 const pct = (value: number | null) => (value === null ? "–" : `${Math.round(value * 100)}%`);
 const num = (value: number | null, digits = 2) => (value === null ? "–" : value.toFixed(digits));
 
 /** What the judge of an eval would be asked: how many paid calls, and their estimated cost. */
-export type JudgePlan = { calls: number; estimateUsd: number; choice: ModelChoice };
+export type JudgePlan = {
+	calls: number;
+	estimateUsd: number;
+	choice: ModelChoice;
+	/**
+	 * Held-out groups the judge could score (`eligible`), and those among them
+	 * whose verdict is saved (`scored`). `calls` is their difference, so the
+	 * dialog can tell "no group can be scored yet" from "all already scored".
+	 */
+	groups: { eligible: number; scored: number };
+};
+
+/**
+ * A held-out aligned group, as the eval report and its judge plan see it:
+ * its fan text, each raw chapter with its released eval row for the choice
+ * (or null), and whether the judge can score it:
+ * - `not-sendable`: a raw chapter is not clean, or the fan text is not released;
+ * - `incomplete`: a raw chapter has no released text and none is coming;
+ * - `fresh`: every chapter has text or is being translated, at least one is
+ *   (planning only); `body` guesses the machine text at the fan text's length;
+ * - `ready`: every chapter has released text; `body` is the judge's request.
+ */
+type JudgeGroup = {
+	raw: ChapterRange;
+	human: string;
+	chapters: { chapter: Chapter; row: SavedTranslation | null }[];
+	state:
+		| { kind: "not-sendable" }
+		| { kind: "incomplete" }
+		| { kind: "fresh"; body: string }
+		| { kind: "ready"; body: string; machine: string };
+};
+
+/**
+ * The held-out groups in reading order. `planJudge` and `writeEvalReport`
+ * both walk this, so the plan cannot count a group the report would skip.
+ * `translating` holds the raw chapters an eval is about to translate.
+ */
+function* judgeGroups(
+	workspace: Workspace,
+	choice: ModelChoice,
+	translating: ReadonlySet<number>,
+): Generator<JudgeGroup> {
+	const { store } = workspace;
+	const holdout = new Set(holdoutRawIndexes(store));
+	for (const { raw, human: humanRange } of store.getAlignment()) {
+		if (!raw || !humanRange || !holdout.has(raw.from)) continue;
+		const fan = rangeOf(humanRange.from, humanRange.to).map((i) =>
+			store.releasedChapter("human", i),
+		);
+		const human = fan.map((c) => c?.text ?? "").join("\n\n");
+		const chapters = rangeOf(raw.from, raw.to).flatMap((rawIndex) => {
+			const chapter = store.getChapter("raw", rawIndex);
+			if (!chapter) return [];
+			const found = store.releasedTranslation(rawIndex, "eval");
+			const row = found && sameChoice(found.requested, choice) ? found : null;
+			return [{ chapter, row }];
+		});
+		const base = { raw, human, chapters };
+		if (!isSendable(store, raw) || fan.some((c) => c === null)) {
+			yield { ...base, state: { kind: "not-sendable" } };
+			continue;
+		}
+		const texts = chapters.map(({ chapter, row }) =>
+			translating.has(chapter.index)
+				? null
+				: row?.status === "done" || row?.status === "flagged"
+					? withoutTitle(row.text).trim()
+					: undefined,
+		);
+		const sourceText = chapters.map(({ chapter }) => chapter.text.trim()).join("\n\n");
+		if (chapters.length !== raw.to - raw.from + 1 || texts.includes(undefined)) {
+			yield { ...base, state: { kind: "incomplete" } };
+		} else if (texts.includes(null)) {
+			yield { ...base, state: { kind: "fresh", body: judgeBody(sourceText, human, human.trim()) } };
+		} else {
+			const machine = texts.join("\n\n");
+			yield {
+				...base,
+				state: { kind: "ready", body: judgeBody(sourceText, human, machine), machine },
+			};
+		}
+	}
+}
 
 /**
  * The judge calls `writeEvalReport` would make once the eval has translated
- * `translating`, without a call or a write: one per held-out group it would
- * send (sendable, every raw chapter with text built at `generation` for
- * `choice`) whose verdict is not saved yet. A group with a chapter in
- * `translating` always needs a call, since its text will be new; its machine
- * translation is guessed at the length of the fan translation.
+ * `translating`, without a call or a write: one per held-out group that is
+ * `fresh`, or `ready` without a saved verdict (`judgeGroups`). A fresh
+ * group's machine translation is guessed at the length of the fan translation.
  */
 export function planJudge(
 	workspace: Workspace,
 	options: {
 		choice: ModelChoice;
 		judge: ModelChoice;
-		generation: number;
 		translating: ReadonlySet<number>;
 	},
 ): JudgePlan {
 	const { store } = workspace;
-	const holdout = new Set(holdoutRawIndexes(store));
 	const estimate = (body: string) =>
 		costUsd(options.judge.model, {
 			...ZERO_USAGE,
 			inputUncached: estimateTokens(`${JUDGE_PREFIX}\n${body}`),
 			output: JUDGE_OUTPUT_ESTIMATE,
 		});
-	const plan: JudgePlan = { calls: 0, estimateUsd: 0, choice: options.judge };
-	for (const { raw, human: humanRange } of store.getAlignment()) {
-		if (!raw || !humanRange || !holdout.has(raw.from) || !isSendable(store, raw)) continue;
-		const human = rangeOf(humanRange.from, humanRange.to)
-			.map((i) => store.getChapter("human", i)?.text ?? "")
-			.join("\n\n");
-		const sources: string[] = [];
-		const machine: string[] = [];
-		let fresh = false;
-		for (const rawIndex of rangeOf(raw.from, raw.to)) {
-			const chapter = store.getChapter("raw", rawIndex);
-			if (!chapter) break;
-			sources.push(chapter.text.trim());
-			if (options.translating.has(rawIndex)) {
-				fresh = true;
-				continue;
-			}
-			const found = store.releasedTranslation(rawIndex, "eval");
-			if (!found || !sameChoice(found.requested, options.choice)) break;
-			if (found.status !== "done" && found.status !== "flagged") break;
-			if (found.generation !== options.generation) break;
-			machine.push(withoutTitle(found.text).trim());
-		}
-		// Not every chapter of the group will have current text, so the report does not judge it.
-		if (sources.length !== raw.to - raw.from + 1) continue;
-		if (!fresh && machine.length !== sources.length) continue;
-		const sourceText = sources.join("\n\n");
-		if (fresh) {
-			plan.calls++;
-			plan.estimateUsd += estimate(judgeBody(sourceText, human, human.trim()));
+	const plan: JudgePlan = {
+		calls: 0,
+		estimateUsd: 0,
+		choice: options.judge,
+		groups: { eligible: 0, scored: 0 },
+	};
+	for (const { state } of judgeGroups(workspace, options.choice, options.translating)) {
+		if (state.kind !== "fresh" && state.kind !== "ready") continue;
+		plan.groups.eligible++;
+		if (state.kind === "ready" && savedVerdict(store, judgeKey(options.judge, state.body))) {
+			plan.groups.scored++;
 			continue;
 		}
-		const body = judgeBody(sourceText, human, machine.join("\n\n"));
-		if (savedVerdict(store, judgeKey(options.judge, body)) !== null) continue;
 		plan.calls++;
-		plan.estimateUsd += estimate(body);
+		plan.estimateUsd += estimate(state.body);
 	}
 	return plan;
 }
 
 /**
- * Scores the current eval translations of the holdout that were requested
- * with `options.choice`, and writes `eval/report-<runId>.md`, one
- * `eval/<runId>/NNNN.md` per aligned group whose raw chapters are all clean
- * (named by its first raw chapter; the folder is replaced as a whole), then
- * the stamp `eval/report-<runId>.json` (eval-stamp.ts). With `judge`, asks
- * the judge model once about every group whose raw
- * chapters all have text and are sendable, and whose eval rows were all built
- * at `options.generation` (their output may echo their prompts); it
- * records those calls in the ledger as `eval-judge`. A group that fails either
- * test is never sent, with or without text; its verdict is `failed` with the
- * reason, and the report lists it under "Judge failures" even when none of its
- * chapters has an eval row.
+ * Scores the released eval translations of the holdout that were requested
+ * with `options.choice` and publishes the report (`publishEval`): the record
+ * `eval/report-<runId>.json`, then the copies `eval/report-<runId>.md` and one
+ * `eval/<runId>/NNNN.md` per sendable aligned group (named by its first raw
+ * chapter). A row that is not released is not in the report at all. With
+ * `judge`, asks the judge model once about every `ready` group
+ * (`judgeGroups`) whose verdict is not saved, and records those calls in the
+ * ledger as `eval-judge`. A group that is not sendable is never sent, with or
+ * without text; its verdict is `failed` with the reason, and the report lists
+ * it under "Judge failures" even when none of its chapters has an eval row.
+ * The clearance is checked first, after every judge response and before
+ * publishing (`assertClearance`): when it moved, nothing is published and the
+ * error pauses the run.
  */
 export async function writeEvalReport(
 	workspace: Workspace,
 	runId: number,
 	options: EvalReportOptions,
 ): Promise<{ reportPath: string; rows: EvalRow[] }> {
-	const { store, config, paths } = workspace;
-	const { generation } = options;
+	const { store } = workspace;
+	const { generation, choice } = options;
+	assertClearance(store, generation, choice.engine);
 	const glossary = workspace.loadLearned()?.glossary ?? null;
 	const alignment = store.getAlignment();
 	const rawCount = store.chapterCount("raw");
-	const holdout = new Set(holdoutRawIndexes(store));
 	const judge = options.judge;
 	const judgeEngine = judge ? judge.engines(judge.choice.engine) : null;
 	if (judgeEngine?.kind === "unavailable") {
@@ -276,35 +331,15 @@ export async function writeEvalReport(
 	const rows: EvalRow[] = [];
 	// Unsendable groups with no eval row at all, listed under the judge failures only.
 	const unsentGroups: ChapterRange[] = [];
-	const sideBySide: { rawIndex: number; content: string }[] = [];
-	const translations: Translation[] = [];
-	// Each row's translation as the stamp records it, for the reader's link to this run.
-	const savedChapters: SavedEvalChapter[] = [];
-	for (const { raw, human: humanRange } of alignment) {
-		if (!raw || !humanRange || !holdout.has(raw.from)) continue;
-		const human = rangeOf(humanRange.from, humanRange.to)
-			.map((i) => store.getChapter("human", i)?.text ?? "")
-			.join("\n\n");
+	const sideFiles: { name: string; content: string }[] = [];
+	const translations: SavedTranslation[] = [];
+	for (const { raw, human, chapters, state } of judgeGroups(workspace, choice, new Set())) {
 		const groupRows: EvalRow[] = [];
-		const sources: string[] = [];
-		const machine: (string | null)[] = [];
-		// Every row must be current before the group is sent.
-		let current = true;
-		for (const rawIndex of rangeOf(raw.from, raw.to)) {
-			const found = store.releasedTranslation(rawIndex, "eval");
-			const translation = found && sameChoice(found.requested, options.choice) ? found : null;
-			const chapter = store.getChapter("raw", rawIndex);
-			if (!chapter) continue;
-			sources.push(chapter.text.trim());
-			const text =
-				translation?.status === "done" || translation?.status === "flagged"
-					? translation.text
-					: null;
-			machine.push(text);
+		for (const { chapter, row: translation } of chapters) {
 			if (!translation) continue;
-			if (translation.generation !== generation) current = false;
 			translations.push(translation);
-			savedChapters.push(savedEvalChapter(translation, isClean(store.getNotes(rawIndex))));
+			const text =
+				translation.status === "done" || translation.status === "flagged" ? translation.text : null;
 			const findings =
 				translation.status === "done" || translation.status === "flagged"
 					? translation.findings
@@ -318,7 +353,7 @@ export async function writeEvalReport(
 			).length;
 			const rendered = text === null ? 0 : Math.max(0, locked - missing);
 			groupRows.push({
-				rawIndex,
+				rawIndex: chapter.index,
 				group: raw,
 				title: chapter.title,
 				status: translation.status,
@@ -334,31 +369,23 @@ export async function writeEvalReport(
 				chrF: null,
 				sourceChars,
 				costUsd: translation.costUsd,
+				costIsEstimate: translation.costIsEstimate,
 				costPer1kChars: sourceChars > 0 ? (translation.costUsd / sourceChars) * 1000 : null,
 				judge: null,
 			});
 		}
-		// Tested before completeness and before rows, so a blocked or unchecked group (no
-		// text, or no row at all) still shows as not sent. A saved eval translation is no
-		// clearance: notes flagged after it are honoured, and so is its stamp.
-		const unsent =
-			judge !== null && judgeEngine?.kind === "ready" && (!isSendable(store, raw) || !current);
+		// A blocked or unchecked group (no text, or no row at all) still shows as not sent.
+		const unsent = judge !== null && state.kind === "not-sendable";
 		if (groupRows.length === 0) {
 			if (unsent) unsentGroups.push(raw);
 			continue;
 		}
 
-		// Group scores: only when every raw chapter of the group has text.
-		const complete = machine.length === raw.to - raw.from + 1 && machine.every((t) => t !== null);
-		const machineText = machine.flatMap((t) => (t === null ? [] : [withoutTitle(t).trim()]));
-		const joined = machineText.join("\n\n");
-		const sourceText = sources.join("\n\n");
 		let verdict: JudgeOutcome | null = null;
 		if (unsent) {
 			verdict = { kind: "failed", error: NOT_SENT };
-		} else if (judge && judgeEngine?.kind === "ready" && complete) {
-			const body = judgeBody(sourceText, human, joined);
-			const key = judgeKey(judge.choice, body);
+		} else if (judge && judgeEngine?.kind === "ready" && state.kind === "ready") {
+			const key = judgeKey(judge.choice, state.body);
 			const savedScores = savedVerdict(store, key);
 			if (savedScores !== null) {
 				verdict = { kind: "scored", ...savedScores };
@@ -367,10 +394,10 @@ export async function writeEvalReport(
 					requestFor(judge.choice, {
 						purpose: "eval-judge",
 						prefix: JUDGE_PREFIX,
-						body,
+						body: state.body,
 						json: JUDGE_SCHEMA,
 						maxOutputTokens: JUDGE_MAX_OUTPUT_TOKENS,
-						cacheTtl: config.cacheTtl,
+						cacheTtl: workspace.config.cacheTtl,
 						generation,
 						subjects: [raw],
 					}),
@@ -379,6 +406,8 @@ export async function writeEvalReport(
 				store.addLedger([
 					ledgerEntry(result, { runId, purpose: "eval-judge", rawIndex: raw.from }),
 				]);
+				// A refusal naming minors flagged the group: nothing built from it is published.
+				assertClearance(store, generation, judge.choice.engine);
 				try {
 					const scores = parseJsonReply(result, isJudgeScores);
 					store.setMeta(key, JSON.stringify(scores));
@@ -389,28 +418,34 @@ export async function writeEvalReport(
 				}
 			}
 		}
+		const machine = state.kind === "ready" ? state.machine : null;
 		const scores = {
-			lengthRatio: complete && chars(human) > 0 ? chars(joined) / chars(human) : null,
-			chrF: complete ? chrF(joined, human) : null,
+			lengthRatio: machine !== null && chars(human) > 0 ? chars(machine) / chars(human) : null,
+			chrF: machine !== null ? chrF(machine, human) : null,
 			judge: verdict,
 		};
 		rows.push(...groupRows.map((row) => ({ ...row, ...scores })));
 
 		// The side-by-side file quotes the whole group's fan translation and machine text, so a
-		// group with a chapter that is not clean (blocked, or unchecked) gets none.
-		if (!isSendable(store, raw)) continue;
-		const first = store.getChapter("raw", raw.from);
+		// group whose fan text is not released, or with a chapter that is not clean, gets none.
+		if (state.kind === "not-sendable") continue;
+		const first = chapters[0]?.chapter;
 		const label = raw.to > raw.from ? `raw ${raw.from}–${raw.to}` : `raw ${raw.from}`;
 		const models = [...new Set(groupRows.map((r) => `${r.engine} · ${r.model} · ${r.status}`))];
-		sideBySide.push({
-			rawIndex: raw.from,
-			content: [
+		const texts = chapters.map(({ row }) =>
+			row?.status === "done" || row?.status === "flagged"
+				? row.text.trim() || "(no text)"
+				: "(no text)",
+		);
+		sideFiles.push({
+			name: chapterFileName(raw.from, rawCount),
+			content: `${[
 				`# ${first?.title ?? "Chapter"} (${label})`,
 				"## Human",
 				human.trim() || "(no human version)",
 				`## Machine (${models.join(", ")})`,
-				machine.map((t) => t?.trim() || "(no text)").join("\n\n"),
-			].join("\n\n"),
+				texts.join("\n\n"),
+			].join("\n\n")}\n`,
 		});
 	}
 
@@ -423,36 +458,26 @@ export async function writeEvalReport(
 		(sum, u) => sum + u.inputUncached + u.cacheRead + u.cacheWriteShort + u.cacheWriteLong,
 		0,
 	);
-	const cacheShare = promptTokens > 0 ? cacheRead / promptTokens : null;
 	const start = translateStart(alignment);
 	const remaining = store
 		.listChapters("raw", { from: start, to: Math.max(start, rawCount) })
 		.filter((c) => store.translationInfo(c.index, "translate") === null);
 	const remainingChars = remaining.reduce((sum, c) => sum + c.charCount, 0);
-	const projectedUsd = totalChars > 0 ? (totalCost / totalChars) * remainingChars : null;
-
-	const reportPath = join(paths.evalDir, `report-${runId}.md`);
-	const report = renderReport({
-		runId,
-		rows,
-		unsentGroups,
-		totalCost,
-		totalChars,
-		cacheShare,
-		remainingCount: remaining.length,
-		remainingChars,
-		projectedUsd,
-	});
-	// Unstamped while it is written, stamped last: a report cut off halfway reads as stale.
-	await clearEvalStamp(paths.evalDir, runId);
-	// A report rewritten in place (a resumed eval) drops the side files of groups blocked since.
-	const sideDir = join(paths.evalDir, String(runId));
-	await rm(sideDir, { recursive: true, force: true });
-	for (const { rawIndex, content } of sideBySide) {
-		await writeFileAtomic(join(sideDir, chapterFileName(rawIndex, rawCount)), `${content}\n`);
-	}
-	await writeFileAtomic(reportPath, report);
-	await writeEvalStamp(paths.evalDir, runId, { generation, chapters: savedChapters });
+	const facts: EvalFacts = {
+		chapters: rows.length,
+		models: [...new Set(rows.map((r) => `${r.engine} · ${r.model}`))].join(", ") || null,
+		measuredUsd: totalCost,
+		perChapterUsd: rows.length > 0 ? totalCost / rows.length : null,
+		per1kUsd: totalChars > 0 ? (totalCost / totalChars) * 1000 : null,
+		cacheShare: promptTokens > 0 ? cacheRead / promptTokens : null,
+		leftChapters: remaining.length,
+		projectedUsd: totalChars > 0 ? (totalCost / totalChars) * remainingChars : null,
+		hasEstimate: rows.some((r) => r.costIsEstimate),
+	};
+	const markdown = renderReport({ runId, rows, unsentGroups, facts, remainingChars });
+	assertClearance(store, generation, choice.engine);
+	const report = { generation, markdown, facts, chapters: translations.map(savedEvalChapter) };
+	const reportPath = await publishEval(workspace, runId, report, sideFiles);
 	return { reportPath, rows };
 }
 
@@ -460,17 +485,12 @@ function renderReport(input: {
 	runId: number;
 	rows: EvalRow[];
 	unsentGroups: ChapterRange[];
-	totalCost: number;
-	totalChars: number;
-	cacheShare: number | null;
-	remainingCount: number;
+	facts: EvalFacts;
 	remainingChars: number;
-	projectedUsd: number | null;
 }): string {
-	const { rows } = input;
-	const models = [...new Set(rows.map((r) => `${r.engine} · ${r.model}`))].join(", ") || "none";
-	const perChapter = rows.length > 0 ? input.totalCost / rows.length : null;
-	const per1k = input.totalChars > 0 ? (input.totalCost / input.totalChars) * 1000 : null;
+	const { rows, facts } = input;
+	// Amounts priced by estimate carry a `~`, as everywhere else.
+	const cost = (value: number | null) => (value === null ? "–" : usd(value, facts.hasEstimate));
 	const judged = rows.some((r) => r.judge !== null);
 	const scoreOf = (r: EvalRow) =>
 		r.judge === null
@@ -482,18 +502,18 @@ function renderReport(input: {
 	const lines = [
 		`# Eval report, run ${input.runId}`,
 		"",
-		`${rows.length} holdout chapters · ${models}`,
+		`${facts.chapters} holdout chapters · ${facts.models ?? "none"}`,
 		"",
 		"## Cost",
 		"",
 		"| | |",
 		"|---|---|",
-		`| Measured | ${usd(input.totalCost)} over ${rows.length} chapters |`,
-		`| Per chapter | ${perChapter === null ? "–" : usd(perChapter)} |`,
-		`| Per 1,000 source characters | ${per1k === null ? "–" : usd(per1k)} |`,
-		`| Cache hit share | ${pct(input.cacheShare)} |`,
-		`| Left to translate | ${input.remainingCount} chapters, ${input.remainingChars.toLocaleString("en-US")} source characters |`,
-		`| Projected cost of the rest | ${input.projectedUsd === null ? "–" : usd(input.projectedUsd)} |`,
+		`| Measured | ${cost(facts.measuredUsd)} over ${facts.chapters} chapters |`,
+		`| Per chapter | ${cost(facts.perChapterUsd)} |`,
+		`| Per 1,000 source characters | ${cost(facts.per1kUsd)} |`,
+		`| Cache hit share | ${pct(facts.cacheShare)} |`,
+		`| Left to translate | ${facts.leftChapters} chapters, ${input.remainingChars.toLocaleString("en-US")} source characters |`,
+		`| Projected cost of the rest | ${cost(facts.projectedUsd)} |`,
 		"",
 		"## Chapters",
 		"",
@@ -501,7 +521,7 @@ function renderReport(input: {
 		`|---|---|---|---|---|---|---|${judged ? "---|" : ""}`,
 		...rows.map(
 			(r) =>
-				`| ${r.rawIndex} | ${r.status} | ${r.findings.filter((f) => f.severity === "flag").length} | ${r.glossary.rendered}/${r.glossary.locked} (${pct(r.glossary.share)}) | ${num(r.lengthRatio)} | ${num(r.chrF, 3)} | ${usd(r.costUsd)} |${judged ? ` ${scoreOf(r)} |` : ""}`,
+				`| ${r.rawIndex} | ${r.status} | ${r.findings.filter((f) => f.severity === "flag").length} | ${r.glossary.rendered}/${r.glossary.locked} (${pct(r.glossary.share)}) | ${num(r.lengthRatio)} | ${num(r.chrF, 3)} | ${usd(r.costUsd, r.costIsEstimate)} |${judged ? ` ${scoreOf(r)} |` : ""}`,
 		),
 	];
 	const withFindings = rows.filter((r) => r.findings.length > 0);

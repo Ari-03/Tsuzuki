@@ -2,24 +2,29 @@
 // Each is a plain function of an open workspace (or a novel id), so it is
 // tested without a browser. They read only: no lock, no store write, no engine call.
 
-import { existsSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { statSync } from "node:fs";
+import { basename } from "node:path";
 import {
 	ENGINE_SETUP,
+	type EpubState,
 	engineReport,
 	epubState,
+	evalStampPath,
 	FAKE_ENGINE_META_KEY,
 	holdoutRawIndexes,
 	type LockStatus,
 	lockStatus,
 	notesCurrent,
+	novelRevision,
 	prepassFrom,
+	releasedEvalRun,
+	releasedLearned,
 	requireEngine,
 	statusReport,
 	translateStart,
 	WEAK_CONFIDENCE,
 } from "../../../src/app/index.ts";
-import { readInside } from "../../../src/core/fs.ts";
+import { staysInside } from "../../../src/core/fs.ts";
 import { isModelId, PRICES, PRICES_AS_OF } from "../../../src/core/pricing.ts";
 import type { RunRecord, Workspace } from "../../../src/core/store.ts";
 import {
@@ -30,7 +35,8 @@ import {
 } from "../../../src/core/types.ts";
 import type { EngineProvider } from "../../../src/engines/engine.ts";
 import { openWorkspace } from "../../../src/store/index.ts";
-import { evalStamp, novelDir, staysInside } from "./library.ts";
+import { epubInvalidText } from "../shared/words-export.ts";
+import { novelDir } from "./library.ts";
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -160,22 +166,22 @@ function engineProblem(
 const settled = (notes: ChapterNotes, generation: number) =>
 	notesCurrent(notes, generation) || !isClean(notes);
 
-// Eval run records that have a report file, newest first.
+// Run records that have a published eval report (eval/report-<runId>.json), newest first.
+// Only the file's presence is looked at; `releasedEvalRun` reads it when the report is opened.
 function evalRuns(workspace: Workspace): RunRecord[] {
+	const { root, evalDir } = workspace.paths;
 	return workspace.store
 		.listRuns()
-		.filter((run) => inNovel(workspace, reportPath(workspace, run.id)))
+		.filter((run) => {
+			const path = evalStampPath(evalDir, run.id);
+			return (
+				statSync(path, { throwIfNoEntry: false })?.isFile() === true && staysInside(root, path)
+			);
+		})
 		.reverse();
 }
 
-const reportPath = (workspace: Workspace, runId: number) =>
-	join(workspace.paths.evalDir, `report-${runId}.md`);
-
-// True when `path` exists and no link along it leads out of the novel folder.
-const inNovel = (workspace: Workspace, path: string) =>
-	existsSync(path) && staysInside(workspace.paths.root, path);
-
-// The EPUB file's facts, or null before the first export.
+// The EPUB file's facts, or null before the first export. Only its size and time are looked at here.
 function epubFile(workspace: Workspace) {
 	const path = workspace.paths.epub;
 	const stats = statSync(path, { throwIfNoEntry: false });
@@ -184,25 +190,19 @@ function epubFile(workspace: Workspace) {
 }
 
 /**
- * Whether the EPUB may be offered as it is: `current`; `cleared` when its stamp
- * is missing or older than the clearance generation, so it may hold a chapter
- * blocked since (ADR 0001); `older` when a chapter was saved after it was built.
+ * Whether the EPUB may be offered as it is (`epubState`, ADR 0002): `current`;
+ * `invalid` when its bytes or an item in it are no longer vouched for (a
+ * chapter blocked or withdrawn since, a raise, a swapped file, two builds
+ * that overlapped), so it is not served until it is built again; `older` when
+ * it is valid but a build now would hold something else.
  */
-type EpubCurrency = "current" | "cleared" | "older";
+export type EpubCurrency = "current" | "invalid" | "older";
 
-function epubCurrency(
-	workspace: Workspace,
-	epub: { builtAt: number } | null,
-	saved: number | null,
-): EpubCurrency {
-	if (epubState(workspace).kind !== "valid") return "cleared";
-	return epub !== null && saved !== null && epub.builtAt < saved ? "older" : "current";
-}
-
-// When the newest current translate row was saved (ms), or null when there is none.
-function lastSavedAt(workspace: Workspace): number | null {
-	const times = workspace.store.listTranslations("translate").map((t) => Date.parse(t.createdAt));
-	return times.length > 0 ? Math.max(...times) : null;
+// The currency of the EPUB in `state`, or null when there is no file.
+function currencyOf(state: EpubState): EpubCurrency | null {
+	if (state.kind === "none") return null;
+	if (state.kind === "invalid") return "invalid";
+	return state.upToDate ? "current" : "older";
 }
 
 /**
@@ -307,21 +307,20 @@ export function pipelineView(workspace: Workspace, engines: EngineProvider) {
 	};
 
 	const epub = epubFile(workspace);
-	const saved = lastSavedAt(workspace);
-	const epubState = epubCurrency(workspace, epub, saved);
+	const currency = epub === null ? null : currencyOf(epubState(workspace));
+	const translatedAny = store.listTranslations("translate").length > 0;
 	const exportStep: StepFacts<{ epub: typeof epub; current: boolean }> = {
-		done: epub !== null && epubState === "current",
-		summary:
-			saved === null
-				? "Nothing translated yet."
-				: epub === null
-					? "Build the EPUB."
-					: epubState === "current"
-						? `${epub.name} is up to date`
-						: epubState === "cleared"
-							? `${epub.name} was built before the clearance changed`
-							: `${epub.name} is older than the last saved chapter`,
-		numbers: { epub, current: epub !== null && saved !== null && epubState === "current" },
+		done: translatedAny && currency === "current",
+		summary: !translatedAny
+			? "Nothing translated yet."
+			: epub === null || currency === null
+				? "Build the EPUB."
+				: currency === "current"
+					? `${epub.name} is up to date`
+					: currency === "invalid"
+						? `${epub.name} has to be built again`
+						: `${epub.name} is not up to date`,
+		numbers: { epub, current: translatedAny && currency === "current" },
 	};
 
 	const facts = {
@@ -349,26 +348,24 @@ export function pipelineView(workspace: Workspace, engines: EngineProvider) {
 		steps.push({ id, state, summary: step.summary, engineProblem: step.engineProblem ?? null });
 	}
 
-	// The clearance card (DESIGN section 10) stays open from the moment what was
-	// learned is set aside until translation continues: while learn is stale,
-	// while clean notes from before the raise are the latest ones, and after a
-	// translate run that paused was followed by learn and prepass but no
-	// translate run yet. Translation rows carry no generation, so the run
-	// history marks that last stretch.
+	// The clearance card (DESIGN section 10) is open while something is still
+	// set aside: the bundle is stale, clean notes are older than the counter, a
+	// translated chapter's row is stale, or translation had begun before the
+	// last raise and no translate run has started since. A raise before any
+	// translation (a novel's first alignment) pauses nothing.
 	const oldNotes = notes.some((n) => isClean(n) && (n.generation ?? -1) < generation);
-	const lastOf = (command: string) => runs.findLast((r) => r.command === command)?.id ?? 0;
-	const lastTranslate = runs.findLast((r) => r.command === "translate");
-	const awaitingTranslate =
-		lastTranslate?.outcome === "paused" &&
-		lastTranslate.id < lastOf("learn") &&
-		lastOf("learn") < lastOf("prepass") &&
-		counts.pending > 0;
+	const raisedAfter = store.clearanceRaisedAfterRun();
+	const translateRuns = runs.filter((r) => r.command === "translate").map((r) => r.id);
+	const notContinued =
+		raisedAfter !== null &&
+		translateRuns.some((id) => id <= raisedAfter) &&
+		!translateRuns.some((id) => id > raisedAfter);
 	const clearanceReason = staleReason ?? store.clearanceReason();
 	const clearance =
 		bundle !== null &&
 		clearanceReason !== null &&
-		(staleReason !== null || oldNotes || awaitingTranslate)
-			? { reason: clearanceReason, translationBegun: lastTranslate !== undefined }
+		(staleReason !== null || oldNotes || counts.setAside > 0 || notContinued)
+			? { reason: clearanceReason, translationBegun: translateRuns.length > 0 }
 			: null;
 
 	const last = status.lastRun;
@@ -403,6 +400,16 @@ export function pipelineView(workspace: Workspace, engines: EngineProvider) {
 	};
 }
 
+/**
+ * Who holds the lock of the novel in `dir`, and its revision: a string that
+ * changes whenever the novel may have (`novelRevision`). Opens no database, so
+ * an open page can ask every few seconds, while a run or a terminal command
+ * writes, whether its data is still what it shows (U32).
+ */
+export function revisionView(dir: string) {
+	return { lock: lockStatus(dir), revision: novelRevision(dir) };
+}
+
 /** The alignment page: every group, the weak ones, and where translation starts. */
 export function alignmentView(workspace: Workspace) {
 	const { store } = workspace;
@@ -427,30 +434,15 @@ export function alignmentView(workspace: Workspace) {
 }
 
 /**
- * The glossary page: entries, style guide, voices, examples, and whether the
- * bundle is current. A stale bundle may hold passages and terms from a chapter
- * that is blocked now (ADR 0001), so only the owner's own (`manual`) entries
- * are returned then, and the style guide, voices and examples are withheld.
+ * The glossary page: what of the learned bundle may be shown
+ * (`releasedLearned`, ADR 0002) and the novel's language. A stale bundle may
+ * hold passages and terms from a chapter that is blocked now, so only the
+ * owner's own (`manual`) entries are returned then, with how many others are
+ * `hidden`, and the style guide, voices and examples are withheld. Throws a
+ * plain sentence when a learned file is a link that leads out of the novel.
  */
 export function learnedView(workspace: Workspace) {
-	const { store, config } = workspace;
-	const bundle = workspace.loadLearned();
-	const current = bundle !== null && bundle.generation === store.clearance();
-	const shown = current ? bundle : null;
-	return {
-		exists: bundle !== null,
-		current,
-		/** Why the bundle is out of date, when it exists and is not current. */
-		reason:
-			bundle !== null && !current ? (store.clearanceReason() ?? "the clearance changed") : null,
-		sourceLang: config.book.sourceLang,
-		glossary: current
-			? (bundle?.glossary.entries ?? [])
-			: (bundle?.glossary.entries.filter((entry) => entry.origin === "manual") ?? []),
-		styleGuide: shown?.styleGuide ?? "",
-		voices: shown?.voices ?? [],
-		examples: shown?.examples ?? [],
-	};
+	return { ...releasedLearned(workspace), sourceLang: workspace.config.book.sourceLang };
 }
 
 /** Eval runs that wrote a report, newest first. */
@@ -463,53 +455,39 @@ export function evalReports(workspace: Workspace) {
 	}));
 }
 
-// The report's sections after its title, in the order renderReport writes them. The first
-// two hold only numbers, model names and statuses; every later one may quote chapter text.
-const NUMBER_SECTIONS = ["## Cost", "## Chapters"];
-
 /**
- * Report `markdown` cut to its title, opening line and number-only sections.
- * Cut by position, not by heading text alone, so a quote that happens to
- * contain "## Cost" cannot carry text through.
- */
-function numbersOnly(markdown: string): string {
-	const [head = "", ...sections] = markdown.split(/\n(?=## )/);
-	const kept: string[] = [];
-	for (const [i, heading] of NUMBER_SECTIONS.entries()) {
-		const section = sections[i];
-		if (section?.split("\n", 1)[0] !== heading) break;
-		kept.push(section);
-	}
-	return `${[head, ...kept].join("\n").trimEnd()}\n`;
-}
-
-/**
- * One eval report: its markdown, whether its stamp is current, and the
- * held-out chapters the reader can show from this run. A report whose stamp
- * (eval/report-<runId>.json) is missing or older than the clearance
- * generation may quote a chapter blocked since (ADR 0001): its text-bearing
- * sections are cut and it has no chapters to read. Throws a plain sentence
- * for a run id without a report.
+ * One eval report, from its published record (`releasedEvalRun`, ADR 0002):
+ * the markdown, its cost numbers (`facts`) and the held-out chapters the
+ * reader can show from this run, while the record's generation is current. A
+ * record built before the clearance changed may quote a chapter blocked since,
+ * so it gives its numbers alone: no markdown and no chapters to read (and no
+ * numbers either for a record written by an older Tsuzuki). Throws a plain
+ * sentence for a run id without a record, and for a record that is a link
+ * leading out of the novel folder.
  */
 export function evalReport(workspace: Workspace, runId: number) {
-	const { store } = workspace;
-	const path = reportPath(workspace, runId);
-	// A report that is a link leading out of the novel is treated as missing.
-	if (!Number.isSafeInteger(runId) || runId < 1 || !inNovel(workspace, path)) {
-		throw new Error(`There is no eval report for run ${runId}.`);
+	const released =
+		Number.isSafeInteger(runId) && runId >= 1 ? releasedEvalRun(workspace, runId) : null;
+	if (released === null) throw new Error(`There is no eval report for run ${runId}.`);
+	if (released.current) {
+		const { markdown, facts, chapters } = released.report;
+		return {
+			runId,
+			current: true,
+			/** Why the report's text is withheld, as the store's clause. Null when it is current. */
+			reason: null,
+			markdown,
+			facts,
+			chapters: chapters.flatMap((chapter) => (chapter.text === null ? [] : [chapter.rawIndex])),
+		};
 	}
-	const saved = evalStamp(workspace, runId);
-	const current = saved !== null && saved.generation === store.clearance();
-	const markdown = readInside(workspace.paths.root, path)?.toString("utf8") ?? "";
 	return {
 		runId,
-		current,
-		/** Why the report's text is withheld, as the store's clause. Null when it is current. */
-		reason: current ? null : (store.clearanceReason() ?? "the clearance changed"),
-		markdown: current ? markdown : numbersOnly(markdown),
-		chapters: current
-			? saved.chapters.flatMap((chapter) => (chapter.text === null ? [] : [chapter.rawIndex]))
-			: [],
+		current: false,
+		reason: released.reason,
+		markdown: "",
+		facts: released.facts,
+		chapters: [],
 	};
 }
 
@@ -525,9 +503,9 @@ export function exportView(workspace: Workspace) {
 	const build = state.kind === "valid" ? state.manifest : null;
 	return {
 		epub,
-		/** `current`, or why the file is out of date (see `EpubCurrency`). */
-		currency: epub === null ? null : epubCurrency(workspace, epub, lastSavedAt(workspace)),
-		/** What the file holds, as its build counted it, and the choice it was built with. Null without a stamp. */
+		/** `current`, or why the file is not (see `EpubCurrency`). Null without a file. */
+		currency: epub === null ? null : currencyOf(state),
+		/** What a valid file holds, as its manifest counted it, and the choice it was built with. Null otherwise. */
 		contents:
 			epub === null || build === null ? null : { withHuman: build.withHuman, counts: build.counts },
 		withHuman: config.export.withHuman,
@@ -537,25 +515,23 @@ export function exportView(workspace: Workspace) {
 }
 
 /**
- * What the EPUB download serves: the default EPUB's path, or a status and a
- * sentence. A file whose stamp is not current is refused, never served or
- * rebuilt by a GET.
+ * What the EPUB download serves: the default EPUB's name and the bytes
+ * `epubState` checked, or a status and a sentence. A file its manifest does
+ * not vouch for is refused, never served or rebuilt by a GET. Serving these
+ * bytes, not the path, means a file swapped after the check is never sent.
  */
 export function epubDownload(
 	workspace: Workspace,
-): { path: string } | { status: 404 | 409; refused: string } {
-	const epub = epubFile(workspace);
-	if (epub === null) {
-		return { status: 404, refused: "There is no EPUB yet. Build it on the Export page first." };
+): { name: string; bytes: Uint8Array } | { status: 404 | 409; refused: string } {
+	const state = epubState(workspace);
+	switch (state.kind) {
+		case "none":
+			return { status: 404, refused: "There is no EPUB yet. Build it on the Export page first." };
+		case "invalid":
+			return { status: 409, refused: epubInvalidText };
+		case "valid":
+			return { name: state.name, bytes: state.bytes };
 	}
-	if (epubCurrency(workspace, epub, null) === "cleared") {
-		return {
-			status: 409,
-			refused:
-				"This EPUB was built before the clearance changed, so it may hold a chapter that is blocked now. Build it again on the Export page.",
-		};
-	}
-	return { path: epub.path };
 }
 
 /**

@@ -85,10 +85,15 @@ describe("eval", () => {
 		// The run panel follows it; the page shows the report when it ends.
 		const report = page.getByRole("article", { name: /^Report for run \d+$/ });
 		await report.waitFor({ timeout: 30_000 });
-		await report.getByText("Per chapter").waitFor();
-		await report.getByText("The rest of the book").waitFor();
+		// The cost numbers appear once, in the facts strip; the report's own cost table is dropped.
+		await report.getByRole("term").filter({ hasText: "Per chapter" }).waitFor();
+		expect(await report.getByText("Per chapter", { exact: true }).count()).toBe(1);
+		await report.getByRole("term").filter({ hasText: "The rest of the book" }).waitFor();
+		expect(await report.getByRole("heading", { name: "Cost" }).count()).toBe(0);
 		// The report's chapter table is rendered as a table, not as markdown text.
-		const chapters = report.getByRole("table");
+		const chapters = report
+			.getByRole("table")
+			.filter({ has: page.getByRole("columnheader", { name: "chrF" }) });
 		await chapters.getByRole("columnheader", { name: "chrF" }).waitFor();
 		expect(await chapters.getByRole("row").count()).toBe(HOLDOUT + 1);
 		expect(await report.getByText("|---|").count()).toBe(0);
@@ -109,6 +114,34 @@ describe("eval", () => {
 			.and(page.locator("[aria-current=page]"))
 			.waitFor();
 		// The eval translation of chapter 9 is the fake engine's text for it.
+		await page
+			.getByText(/On the morning of day 9,/)
+			.first()
+			.waitFor();
+		expect(app.errors).toEqual([]);
+
+		// Paging and the translation tabs keep the eval run (U34).
+		const search = () => {
+			const params = new URL(page.url()).searchParams;
+			return { purpose: params.get("purpose"), run: params.get("run") };
+		};
+		await page.keyboard.press("ArrowRight");
+		await page.waitForURL(/\/chapters\/10\?/);
+		expect(search()).toEqual({ purpose: "eval", run: runId ?? null });
+		await page.getByRole("link", { name: "Translation", exact: true }).click();
+		await page.waitForURL((url) => url.searchParams.get("purpose") === null);
+		expect(search()).toEqual({ purpose: null, run: runId ?? null });
+		await page.getByRole("link", { name: "Eval translation" }).click();
+		await page.waitForURL((url) => url.searchParams.get("purpose") === "eval");
+		expect(search()).toEqual({ purpose: "eval", run: runId ?? null });
+		// The pager's links keep it too.
+		await page
+			.getByRole("navigation", { name: "Chapters" })
+			.first()
+			.getByRole("link", { name: /Chapter 9/ })
+			.click();
+		await page.waitForURL(/\/chapters\/9\?/);
+		expect(search()).toEqual({ purpose: "eval", run: runId ?? null });
 		await page
 			.getByText(/On the morning of day 9,/)
 			.first()

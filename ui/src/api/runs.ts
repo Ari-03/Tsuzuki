@@ -11,7 +11,13 @@ import { type ControlTarget, manager } from "../server/runs.ts";
 import { runtime } from "../server/runtime.ts";
 import { control, novelName, runRequest, translateRequest } from "./schemas.ts";
 
-/** Starts a run. Resolves with the live activity, or rejects with the sentence that says why not. */
+/**
+ * Starts a run. A translate or eval start carries `confirmed`, the plan
+ * revision the dialog showed; the run manager's `prepareRun` plans again under
+ * the novel's lock and rejects with `PlanChanged`'s sentence when what the run
+ * would send or cost has changed since. Resolves with the live activity, or
+ * rejects with the sentence that says why not.
+ */
 export const startRun = createServerFn({ method: "POST" })
 	.validator(z.object({ novel: novelName, request: runRequest }))
 	.handler(async ({ data }) => {

@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Workspace } from "../core/store.ts";
 import type { AlignmentGroup } from "../core/types.ts";
+import { EngineError } from "../engines/engine.ts";
 import { createFakeEngine } from "../engines/fake.ts";
-import { translateStep, writeEvalReport } from "./index.ts";
+import { clearanceGate } from "../engines/gate.ts";
+import { planJudge, releasedEvalRun, translateStep, writeEvalReport } from "./index.ts";
 import { chapterInBody, cleanTranslation, makeBook, providerOf, rawChapter } from "./test-book.ts";
 
 const signal = new AbortController().signal;
@@ -181,4 +184,224 @@ test("eval: a row saved before the counter moved is pending again and its text r
 		expect(machine).toContain("at noon");
 		for (const text of before) expect(machine).not.toContain(text);
 	}
+});
+
+const SCORES = JSON.stringify({ accuracy: 4, fluency: 4, styleMatch: 4, mistranslations: [] });
+const evalOptions = (ws: Workspace) => ({
+	purpose: "eval" as const,
+	range: null,
+	limit: null,
+	retryFlagged: false,
+	choice: ws.config.translate,
+});
+const judgeChoice = (ws: Workspace) => ws.config.fallback ?? ws.config.translate;
+
+// Every file under eval/, with its text.
+function evalFiles(ws: Workspace): { path: string; text: string }[] {
+	if (!existsSync(ws.paths.evalDir)) return [];
+	return readdirSync(ws.paths.evalDir, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => {
+			const path = join(entry.parentPath, entry.name);
+			return { path, text: readFileSync(path, "utf8") };
+		});
+}
+
+test("U22: an eval row left stale after a flag reaches no row, finding, record or side file", async () => {
+	// Chapter 5's first translation keeps a marker and a run of source text, which QC flags.
+	const { ws, cleanup } = makeBook("zh", { raw: 7, human: 6, holdoutFrom: 4 });
+	cleanups.push(cleanup);
+	ws.store.startRun("test");
+	const marked = createFakeEngine({
+		id: "claude-api",
+		respond: (request) => {
+			const { title, text } = chapterInBody(request.body);
+			const clean = cleanTranslation("zh", text, `Translated ${title}`);
+			return {
+				kind: "ok",
+				text: title.includes("5") ? clean.replace("at dawn", "at OLDFIVE 玄冰剑玄冰剑") : clean,
+			};
+		},
+	});
+	const first = translateStep(ws, providerOf(marked), 1, evalOptions(ws));
+	for (const job of first.jobs) await first.worker(job, signal);
+	expect(ws.store.latestTranslation(5, "eval")?.status).toBe("flagged");
+
+	// A refused check on training chapter 2 makes every eval row stale; learn and prepass rebuild.
+	const notes = ws.store.getNotes(2);
+	if (!notes) throw new Error("no notes");
+	ws.store.saveNotes({ ...notes, contentFlags: { ...notes.contentFlags, checkRefused: true } });
+	const generation = ws.store.clearance();
+	for (const n of ws.store.listNotes()) ws.store.saveNotes({ ...n, generation });
+	const learned = ws.loadLearned();
+	if (learned) ws.saveLearned(learned, generation);
+
+	// The eval again: chapter 5's job fails, so its row stays stale.
+	ws.store.startRun("test");
+	const failing = createFakeEngine({
+		id: "claude-api",
+		respond: (request) => {
+			const { title, text } = chapterInBody(request.body);
+			if (title.includes("5")) {
+				return {
+					kind: "error",
+					error: new EngineError("transient", "down", { engine: "claude-api" }),
+				};
+			}
+			return { kind: "ok", text: cleanTranslation("zh", text, `Translated ${title}`) };
+		},
+	});
+	const again = translateStep(ws, providerOf(failing), 2, evalOptions(ws));
+	expect(again.jobs.map((j) => j.rawIndex)).toEqual([4, 5, 6]);
+	for (const job of again.jobs) await again.worker(job, signal).catch(() => undefined);
+	expect(ws.store.latestTranslation(5, "eval")?.generation).not.toBe(generation);
+
+	const { rows } = await writeEvalReport(ws, 2, {
+		choice: ws.config.translate,
+		judge: null,
+		generation,
+	});
+	expect(rows.map((r) => r.rawIndex)).toEqual([4, 6]);
+	const files = evalFiles(ws);
+	expect(files.length).toBeGreaterThan(0);
+	for (const { text } of files) {
+		expect(text).not.toContain("OLDFIVE");
+		expect(text).not.toContain("玄冰剑");
+	}
+	const published = releasedEvalRun(ws, 2);
+	expect(published?.current).toBe(true);
+	if (published?.current !== true) return;
+	expect(published.report.chapters.map((c) => c.rawIndex)).toEqual([4, 6]);
+});
+
+describe("U25: a judge refusal naming minors publishes nothing", () => {
+	// Holdout groups 4, 5 and 6, translated; the judge refuses the group of `refused` for minors.
+	async function refusedJudge(refused: number) {
+		const ws = await evaluated({ raw: 7, human: 6, holdoutFrom: 4 });
+		ws.store.startRun("test");
+		const judge = createFakeEngine({
+			id: "openai-api",
+			respond: (request) =>
+				request.body.includes(rawChapter("zh", refused).text.trim())
+					? { kind: "refusal", category: "involves a minor" }
+					: { kind: "ok", text: SCORES },
+		});
+		const report = writeEvalReport(ws, 2, {
+			choice: ws.config.translate,
+			judge: {
+				engines: clearanceGate(providerOf(judge), ws.store, 0),
+				choice: judgeChoice(ws),
+				signal,
+			},
+			generation: ws.store.clearance(),
+		});
+		await expect(report).rejects.toMatchObject({ kind: "clearance-changed" });
+		return { ws, judge };
+	}
+
+	test("on the last judge call", async () => {
+		const { ws, judge } = await refusedJudge(6);
+		expect(judge.calls).toHaveLength(3);
+		expect(evalFiles(ws)).toEqual([]);
+		expect(releasedEvalRun(ws, 2)).toBeNull();
+	});
+
+	test("on a judge call in the middle: no later call is made", async () => {
+		const { ws, judge } = await refusedJudge(5);
+		expect(judge.calls).toHaveLength(2);
+		expect(evalFiles(ws)).toEqual([]);
+	});
+});
+
+describe("U30: the judge plan counts what the report judges", () => {
+	const group45: AlignmentGroup[] = [1, 2, 3, 4].map((i) => ({
+		raw: { from: i, to: i === 4 ? 5 : i },
+		human: { from: i, to: i },
+		confidence: 1,
+		method: "auto",
+	}));
+
+	// Chapter 5's notes are clean but stale, so the eval leaves it out until a prepass.
+	function staleFive(ws: Workspace) {
+		const notes = ws.store.getNotes(5);
+		if (!notes) throw new Error("no notes");
+		ws.store.saveNotes({ ...notes, generation: 0 });
+	}
+
+	test("a two-chapter group whose last chapter has no row and is not translated: no call", async () => {
+		const { ws, cleanup } = makeBook("zh", {
+			raw: 5,
+			human: 4,
+			holdoutFrom: 4,
+			alignment: group45,
+		});
+		cleanups.push(cleanup);
+		staleFive(ws);
+		const step = translateStep(ws, providerOf(createFakeEngine()), 1, evalOptions(ws));
+		expect(step.jobs.map((j) => j.rawIndex)).toEqual([4]);
+		expect(step.needsPrepass).toEqual([5]);
+		const plan = planJudge(ws, {
+			choice: ws.config.translate,
+			judge: judgeChoice(ws),
+			translating: new Set([4]),
+		});
+		expect(plan.calls).toBe(0);
+		expect(plan.groups).toEqual({ eligible: 0, scored: 0 });
+	});
+
+	const fixtures: [string, () => Workspace][] = [
+		["three one-chapter groups", () => makeBook("zh", { raw: 7, human: 6, holdoutFrom: 4 }).ws],
+		[
+			"a blocked chapter",
+			() => makeBook("zh", { raw: 7, human: 6, holdoutFrom: 4, blocked: { 5: "minors" } }).ws,
+		],
+		[
+			"an unchecked chapter",
+			() => makeBook("zh", { raw: 7, human: 6, holdoutFrom: 4, withoutNotes: [5] }).ws,
+		],
+		[
+			"a two-chapter group with stale notes",
+			() => {
+				const ws = makeBook("zh", { raw: 5, human: 4, holdoutFrom: 4, alignment: group45 }).ws;
+				staleFive(ws);
+				return ws;
+			},
+		],
+	];
+
+	test.each(fixtures)(
+		"%s: planned calls equal the calls the report makes, twice",
+		async (_, make) => {
+			const ws = make();
+			cleanups.push(() => ws.close());
+			for (const run of [1, 2]) {
+				ws.store.startRun("test");
+				const primary = createFakeEngine({
+					id: "claude-api",
+					respond: (request) => {
+						const { title, text } = chapterInBody(request.body);
+						return { kind: "ok", text: cleanTranslation("zh", text, `Translated ${title}`) };
+					},
+				});
+				const step = translateStep(ws, providerOf(primary), run, evalOptions(ws));
+				const plan = planJudge(ws, {
+					choice: ws.config.translate,
+					judge: judgeChoice(ws),
+					translating: new Set(step.jobs.map((j) => j.rawIndex)),
+				});
+				for (const job of step.jobs) await step.worker(job, signal).catch(() => undefined);
+				const judge = createFakeEngine({
+					id: "openai-api",
+					respond: () => ({ kind: "ok", text: SCORES }),
+				});
+				await writeEvalReport(ws, run, {
+					choice: ws.config.translate,
+					judge: { engines: providerOf(judge), choice: judgeChoice(ws), signal },
+					generation: ws.store.clearance(),
+				});
+				expect(judge.calls).toHaveLength(plan.calls);
+				expect(plan.groups.eligible - plan.groups.scored).toBe(plan.calls);
+			}
+		},
+	);
 });

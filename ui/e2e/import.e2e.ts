@@ -5,6 +5,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { alignNovel } from "../../src/app/index.ts";
+import { createFakeEngine } from "../../src/engines/fake.ts";
 import { openWorkspace } from "../../src/store/index.ts";
 import { makeFixtures, RAW } from "../../tests/e2e/helpers.ts";
 import { pipelineView } from "../src/server/views.ts";
@@ -132,5 +134,57 @@ describe("alignment", () => {
 		await dialog.getByRole("button", { name: "Cancel" }).click();
 		await dialog.waitFor({ state: "hidden" });
 		expect(app.fake.calls.length).toBe(calls);
+	});
+
+	test("a terminal align that starts and ends between two looks shows, and a hidden tab catches up when shown (U32)", async () => {
+		const id = await app.makeNovel("aligned", "polled", "Polled Novel");
+		const { page } = app;
+		await page.goto(`${app.url}/n/${id}/align?show=all`);
+		await page.getByText("10 pairs. Translation starts at raw chapter 11.").waitFor();
+		const row = (raw: string) =>
+			page.locator("tbody tr").filter({ has: page.getByRole("cell", { name: raw, exact: true }) });
+
+		// `tsuzuki align --set`: takes the lock, saves a pair by hand and lets go, in a few milliseconds.
+		const alignElsewhere = async (raw: number) => {
+			const engine = createFakeEngine();
+			const workspace = openWorkspace(join(app.library, id), { exclusive: "align" });
+			try {
+				await alignNovel(workspace, () => ({ kind: "ready", engine }), {
+					overrides: [{ raw: { from: raw, to: raw }, human: { from: raw, to: raw } }],
+					reset: false,
+					verify: false,
+				});
+			} finally {
+				workspace.close();
+			}
+		};
+		const navigations = { count: 0 };
+		const count = () => navigations.count++;
+		page.on("framenavigated", count);
+		try {
+			await alignElsewhere(3);
+			// Within two polls, without a reload.
+			await row("3").getByText("set by hand").waitFor({ timeout: 6_500 });
+
+			// A hidden tab does not ask; once shown it asks at once.
+			const show = (state: "hidden" | "visible") =>
+				page.evaluate((visibility) => {
+					Object.defineProperty(document, "visibilityState", {
+						configurable: true,
+						get: () => visibility,
+					});
+					document.dispatchEvent(new Event("visibilitychange"));
+				}, state);
+			await show("hidden");
+			await alignElsewhere(4);
+			await page.waitForTimeout(3_500);
+			expect(await row("4").getByText("set by hand").count()).toBe(0);
+			await show("visible");
+			await row("4").getByText("set by hand").waitFor({ timeout: 1_500 });
+			expect(navigations.count).toBe(0);
+		} finally {
+			page.off("framenavigated", count);
+		}
+		expect(app.errors).toEqual([]);
 	});
 });

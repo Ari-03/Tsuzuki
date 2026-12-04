@@ -7,24 +7,25 @@
 import { getRouteApi, useRouter } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useState } from "react";
 import type { getChapter } from "../api/chapters.ts";
-import { planRun, startRun } from "../api/runs.ts";
+import { startRun } from "../api/runs.ts";
 import { lockText } from "../shared/words.ts";
 import {
 	BUSY_TEXT,
 	budgetLine,
 	columnName,
 	ESTIMATE_NOTE,
-	FAN_WITHHELD_TEXT,
+	fanWithheldText,
 	missingText,
 	PLANNING_TEXT,
 	planText,
 	type StartWords,
 } from "../shared/words-chapters.ts";
-import { startProblemText } from "../shared/words-pipeline.ts";
+import { restampLines, startProblemText } from "../shared/words-pipeline.ts";
 import { Button } from "./button.tsx";
 import { Dialog } from "./dialog.tsx";
 import { useNovelEvents } from "./novel-events.tsx";
 import { Prose } from "./prose.tsx";
+import { confirmedRequest, type PlanRequest, usePlan } from "./start-dialogs.tsx";
 
 const layout = getRouteApi("/n/$novel");
 
@@ -33,9 +34,6 @@ export type ReaderChapter = Awaited<ReturnType<typeof getChapter>>["chapter"];
 
 /** A chapter the reader may show text of: every state but blocked. */
 export type ReadableChapter = Exclude<ReaderChapter, { state: "blocked" }>;
-
-/** A translate run the reader and the table can plan and start. */
-export type TranslateRequest = Parameters<typeof planRun>[0]["data"]["request"];
 
 /**
  * A translate run over `range` that sends only its flagged chapters again
@@ -46,7 +44,7 @@ export type TranslateRequest = Parameters<typeof planRun>[0]["data"]["request"];
 export function retryRequest(
 	range: { from: number; to: number },
 	retry: "flagged" | "refused",
-): TranslateRequest {
+): PlanRequest {
 	return {
 		command: "translate",
 		range,
@@ -171,7 +169,7 @@ function missingLines(chapter: ReadableChapter): string[] {
 	if (!chapter.machine && (chapter.state === "pending" || chapter.purpose === "eval")) {
 		lines.push(missingText("machine", chapter.purpose));
 	}
-	if (chapter.fanWithheld) lines.push(FAN_WITHHELD_TEXT);
+	if (chapter.fanWithheld !== null) lines.push(fanWithheldText(chapter.fanWithheld));
 	else if (chapter.fan.length === 0 && chapter.fanChapters > 0)
 		lines.push(missingText("fan", chapter.purpose));
 	return lines;
@@ -279,13 +277,12 @@ export function ReaderColumns({ chapter }: { chapter: ReadableChapter }) {
 	);
 }
 
-type Plan = Awaited<ReturnType<typeof planRun>>;
-
 /**
  * Asks before a paid translate run starts: what it would send and cost
- * (`planRun`, which sends and saves nothing), the budget, then `startRun`. A
- * refusal is shown here and the dialog stays open. Mount it only while it is
- * open; it plans the request it was mounted with.
+ * (`usePlan`, which sends and saves nothing, planned again when the novel
+ * moves), the budget, then `startRun` with the plan's revision as `confirmed`.
+ * A refusal is shown here, the dialog stays open and plans again. Mount it
+ * only while it is open; it plans the request it was mounted with.
  */
 export function StartDialog({
 	novel,
@@ -295,41 +292,34 @@ export function StartDialog({
 }: {
 	novel: string;
 	words: StartWords;
-	request: TranslateRequest;
+	request: PlanRequest;
 	onClose: () => void;
 }) {
 	const router = useRouter();
 	const { summary } = layout.useLoaderData();
 	const busy = useBusy();
 	const [request] = useState(initial);
-	const [plan, setPlan] = useState<Plan | null>(null);
+	const { state, replan } = usePlan(novel, request);
+	const plan = state.kind === "ready" ? state.plan : null;
 	const [error, setError] = useState<string | null>(null);
 	const [starting, setStarting] = useState(false);
 
-	useEffect(() => {
-		let live = true;
-		planRun({ data: { novel, request } }).then(
-			(result) => live && setPlan(result),
-			(failure: unknown) => live && setError(startProblemText(failure)),
-		);
-		return () => {
-			live = false;
-		};
-	}, [novel, request]);
-
 	const start = async () => {
+		if (plan === null) return;
 		setStarting(true);
 		setError(null);
 		try {
-			await startRun({ data: { novel, request } });
+			await startRun({ data: { novel, request: confirmedRequest(request, plan) } });
 			onClose();
 			// The run panel sits at the top of the page; take the owner to it.
 			const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
 			window.scrollTo({ top: 0, behavior: still ? "auto" : "smooth" });
 			void router.invalidate();
 		} catch (failure) {
+			// Planned again, so a start refused because the plan changed shows the new numbers.
 			setError(startProblemText(failure));
 			setStarting(false);
+			replan();
 		}
 	};
 
@@ -353,12 +343,21 @@ export function StartDialog({
 		>
 			<p>{words.intro}</p>
 			<div className="rounded-md bg-sunk px-4 py-3">
-				{plan === null ? (
-					error === null && <p className="text-muted">{PLANNING_TEXT}</p>
+				{state.kind === "loading" ? (
+					<p className="text-muted">{PLANNING_TEXT}</p>
+				) : state.kind === "error" ? (
+					<p role="alert" className="text-brick">
+						{state.message}
+					</p>
 				) : (
 					<>
-						<p className="tabular text-ink">{planText(plan)}</p>
-						{plan.jobs > 0 && <p className="text-muted">{ESTIMATE_NOTE}</p>}
+						<p className="tabular text-ink">{planText(state.plan)}</p>
+						{restampLines(state.plan).map((line) => (
+							<p key={line} className="tabular text-ink-soft">
+								{line}
+							</p>
+						))}
+						{state.plan.jobs > 0 && <p className="text-muted">{ESTIMATE_NOTE}</p>}
 					</>
 				)}
 				{summary.error === null && (

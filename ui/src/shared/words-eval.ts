@@ -2,7 +2,7 @@
 // report list, the facts above a report and the start dialog. Plain functions
 // of the data; nothing here names a CLI command.
 
-import type { EvalFacts } from "./eval-report.ts";
+import type { EvalFacts } from "../../../src/app/index.ts";
 import { count, plural, staleText, usd } from "./words.ts";
 
 /** The eval page's opening line. */
@@ -36,9 +36,12 @@ export function reportWhen(report: { startedAt: string; outcome: string | null }
 	return `${when} (${report.outcome})`;
 }
 
-/** The facts strip above a report: label and value, in reading order. */
+/**
+ * The facts strip above a report: label and value, in reading order. The
+ * amounts carry `~` when part of the measured cost was priced by estimate.
+ */
 export function factRows(facts: EvalFacts): { label: string; value: string; note: string }[] {
-	const money = (value: number | null) => (value === null ? "–" : usd(value));
+	const money = (value: number | null) => (value === null ? "–" : usd(value, facts.hasEstimate));
 	return [
 		{
 			label: "Per chapter",
@@ -48,10 +51,7 @@ export function factRows(facts: EvalFacts): { label: string; value: string; note
 		{
 			label: "The rest of the book",
 			value: money(facts.projectedUsd),
-			note:
-				facts.leftChapters === null
-					? "projected"
-					: `projected for ${plural(facts.leftChapters, "chapter")}`,
+			note: `projected for ${plural(facts.leftChapters, "chapter")}`,
 		},
 		{
 			label: "Per 1,000 source characters",
@@ -109,14 +109,18 @@ export function evalPlanText(plan: {
 	if (plan.jobs === 0) {
 		return "Every held-out chapter already has an eval translation with these settings, so nothing is sent. The report is written again from them.";
 	}
-	return `This sends ${plural(plan.jobs, "held-out chapter")}. Estimated cost: ${usd(plan.estimateUsd)}, a rough guess until the first chapters finish.`;
+	return `This sends ${plural(plan.jobs, "held-out chapter")}. Estimated cost: ${usd(plan.estimateUsd, false)}, a rough guess until the first chapters finish.`;
 }
 
-/** Spend so far against the budget, for the start dialog. */
-export function budgetLine(spend: { totalUsd: number; budgetUsd: number | null }): string {
+/** Spend so far against the budget, for the start dialog; `~` when part of it is an estimate. */
+export function budgetLine(spend: {
+	totalUsd: number;
+	hasEstimate: boolean;
+	budgetUsd: number | null;
+}): string {
 	return spend.budgetUsd === null
 		? "No budget: this run can spend without a cap."
-		: `Budget: ${usd(spend.budgetUsd)} for this novel in total, ${usd(spend.totalUsd)} spent so far.`;
+		: `Budget: ${usd(spend.budgetUsd, false)} for this novel in total, ${usd(spend.totalUsd, spend.hasEstimate)} spent so far.`;
 }
 
 /** The warning when held-out chapters lack current notes. */
@@ -124,12 +128,23 @@ export function needsNotesText(chapters: number): string {
 	return `${plural(chapters, "chapter")} ${chapters === 1 ? "has" : "have"} no current chapter notes and will be left out. Run the Prepass step first to include ${chapters === 1 ? "it" : "them"}.`;
 }
 
-/** What scoring with the second model adds to an eval, apart from the chapters. */
-export function judgePlanText(judge: { calls: number; estimateUsd: number }): string {
+/**
+ * What scoring with the second model adds to an eval, apart from the
+ * chapters. With no call to make, `groups` tells "nothing can be scored yet"
+ * (no group has an eval translation of every chapter) from "already scored".
+ */
+export function judgePlanText(judge: {
+	calls: number;
+	estimateUsd: number;
+	groups: { eligible: number; scored: number };
+}): string {
+	if (judge.calls === 0 && judge.groups.eligible === 0) {
+		return "No held-out chapter can be scored yet: each needs its eval translation first, so the second model is not asked.";
+	}
 	if (judge.calls === 0) {
 		return "The second model has already scored these chapters, so it is not asked again.";
 	}
-	return `Scoring sends ${plural(judge.calls, "request")} to the second model, estimated ${usd(judge.estimateUsd)} more.`;
+	return `Scoring sends ${plural(judge.calls, "request")} to the second model, estimated ${usd(judge.estimateUsd, false)} more.`;
 }
 
 /** The judge checkbox and its hint. */

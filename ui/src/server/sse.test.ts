@@ -110,7 +110,7 @@ describe("sseResponse", () => {
 				runId: 7,
 				label: "ch 12",
 				rawIndex: 12,
-				result: { kind: "saved", mark: "flagged", costUsd: 0.03 },
+				result: { kind: "saved", mark: "flagged", costUsd: 0.03, costIsEstimate: true },
 			},
 			{
 				type: "job",

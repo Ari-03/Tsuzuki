@@ -2,19 +2,25 @@
 // learn dialog's holdout field, and the clearance card's link to an earlier page.
 
 import { describe, expect, test } from "bun:test";
+import { fanWithheldText, staleChapterText } from "./words-chapters.ts";
 import { evalPlanText, JUDGE_HINT, judgePlanText } from "./words-eval.ts";
+import { epubInvalidText } from "./words-export.ts";
+import { GLOSSARY_REFUSALS } from "./words-glossary-edit.ts";
 import {
 	clearancePageFirst,
 	defaultHoldout,
 	HOLDOUT_LABEL,
 	holdoutHint,
 	holdoutProblem,
+	planChangedText,
 	planText,
+	restampLines,
+	setAsideText,
 } from "./words-pipeline.ts";
 
 describe("a judged eval", () => {
 	test("never says nothing is sent while the judge has groups to score", () => {
-		const judge = { calls: 2, estimateUsd: 0.04 };
+		const judge = { calls: 2, estimateUsd: 0.04, groups: { eligible: 3, scored: 1 } };
 		expect(evalPlanText({ jobs: 0, estimateUsd: 0, judge })).not.toContain("nothing is sent");
 		expect(evalPlanText({ jobs: 0, estimateUsd: 0, judge })).toContain("none is translated again");
 		expect(planText({ jobs: 0, estimateUsd: 0, judge })).toBe(
@@ -26,7 +32,7 @@ describe("a judged eval", () => {
 	});
 
 	test("says so when the judge has scored everything already", () => {
-		const judge = { calls: 0, estimateUsd: 0 };
+		const judge = { calls: 0, estimateUsd: 0, groups: { eligible: 3, scored: 3 } };
 		expect(evalPlanText({ jobs: 0, estimateUsd: 0, judge })).toContain("nothing is sent");
 		expect(planText({ jobs: 0, estimateUsd: 0, judge })).toMatch(/^Nothing to send/);
 		expect(judgePlanText(judge)).toBe(
@@ -70,13 +76,23 @@ test("the clearance card's link to the Alignment page says why", () => {
 test("no new sentence names a CLI command", () => {
 	const sentences = [
 		evalPlanText({ jobs: 0, estimateUsd: 0, judge: { calls: 1 } }),
-		judgePlanText({ calls: 1, estimateUsd: 0.01 }),
+		judgePlanText({ calls: 1, estimateUsd: 0.01, groups: { eligible: 1, scored: 0 } }),
+		judgePlanText({ calls: 0, estimateUsd: 0, groups: { eligible: 0, scored: 0 } }),
 		JUDGE_HINT,
 		holdoutHint(3),
 		holdoutHint(1),
 		holdoutProblem(9, 3) ?? "",
 		clearancePageFirst("align").about,
 		clearancePageFirst("import").about,
+		planChangedText,
+		...restampLines({ restamped: 2, retranslated: 1 }),
+		setAsideText(2) ?? "",
+		staleChapterText.title,
+		staleChapterText.body,
+		fanWithheldText("blocked"),
+		fanWithheldText("unchecked"),
+		epubInvalidText,
+		GLOSSARY_REFUSALS.hiddenClash,
 	];
 	for (const sentence of sentences) expect(sentence).not.toMatch(/tsuzuki \w|`/);
 });

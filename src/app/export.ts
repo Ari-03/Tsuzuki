@@ -12,6 +12,7 @@ import type { Store, TranslationInfo, Workspace } from "../core/store.ts";
 import type { ChapterNotes } from "../core/types.ts";
 import {
 	chapterFileName,
+	chapterTitle,
 	type OutputChapter,
 	writeChapterFile,
 	writeEpubTemp,
@@ -68,7 +69,6 @@ export type ExportResult = { chapters: number; epubPath: string | null; counts: 
 /** Test seam: how the built file is renamed into place (`fs.rename` by default). */
 export type ExportHooks = { rename?: (from: string, to: string) => Promise<void> };
 
-const HEADING = /^\s*#\s+([^\n]+)/;
 // Names the chapter writer produces (zero-padded to at least 4 digits); any other file is the user's.
 const CHAPTER_FILE = /^\d{4,}\.md$/;
 
@@ -186,7 +186,7 @@ export function bookContents(workspace: Workspace, withHuman: boolean): BookCont
 		switch (row.status) {
 			case "done":
 			case "flagged": {
-				const title = HEADING.exec(row.text)?.[1]?.trim() ?? `Chapter ${row.rawIndex}`;
+				const title = chapterTitle(row.text, row.rawIndex);
 				machine.push({
 					index: row.rawIndex,
 					title,
@@ -265,27 +265,6 @@ export function bookContents(workspace: Workspace, withHuman: boolean): BookCont
 	for (const chapter of chapters) counts[chapter.kind] += 1;
 	const items = chapters.flatMap((c) => (c.item ? [c.item] : []));
 	return { chapters, counts, items };
-}
-
-/**
- * Writes raw chapter `rawIndex`'s file from its released `done` or `flagged`
- * row, or deletes the file when there is none (a job that drained after a
- * raise saved a stale row). The translate worker calls it after each save.
- */
-export async function writeChapterOutput(workspace: Workspace, rawIndex: number): Promise<void> {
-	const { store, paths } = workspace;
-	const rawCount = store.chapterCount("raw");
-	const row = store.releasedTranslation(rawIndex, "translate");
-	if (row?.status === "done" || row?.status === "flagged") {
-		const title = HEADING.exec(row.text)?.[1]?.trim() ?? `Chapter ${rawIndex}`;
-		await writeChapterFile(
-			paths.chaptersDir,
-			{ index: rawIndex, title, markdown: row.text },
-			rawCount,
-		);
-		return;
-	}
-	await rm(join(paths.chaptersDir, chapterFileName(rawIndex, rawCount)), { force: true });
 }
 
 /**

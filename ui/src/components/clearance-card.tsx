@@ -3,7 +3,8 @@
 // Its state comes from the store through the pipeline view, so it is the same
 // after a reload or a server restart. Its buttons follow the pipeline's own
 // prerequisites (`clearanceSteps`), so after a changed reimport it points to
-// the Alignment page before Learn.
+// the Alignment page before Learn. It also says how many translated chapters
+// are set aside until translate runs again.
 
 import { getRouteApi, Link } from "@tanstack/react-router";
 import { type ClearanceStepState, clearanceSteps } from "../shared/pipeline-rules.ts";
@@ -15,6 +16,7 @@ import {
 	clearanceTitle,
 	type Pipeline,
 	type StartCommand,
+	setAsideText,
 	startProblemText,
 	waitingText,
 } from "../shared/words-pipeline.ts";
@@ -72,6 +74,7 @@ export function ClearanceCard({
 	const { novel } = layout.useParams();
 	const { cause, detail } = staleText(clearance.reason);
 	const states = clearanceSteps(pipeline);
+	const setAside = setAsideText(pipeline.numbers.translate.setAside);
 
 	return (
 		<section
@@ -81,6 +84,7 @@ export function ClearanceCard({
 			<h2 className="font-serif text-2xl text-ink">{clearanceTitle(clearance.translationBegun)}</h2>
 			<p className="mt-3 max-w-prose text-ink leading-relaxed">{cause}</p>
 			<p className="mt-2 max-w-prose text-ink-soft leading-relaxed">{detail}</p>
+			{setAside && <p className="mt-2 max-w-prose text-ink-soft leading-relaxed">{setAside}</p>}
 
 			<ol className="mt-5 grid gap-3 sm:grid-cols-3">
 				{CLEARANCE_STEPS.map((step, i) => {
