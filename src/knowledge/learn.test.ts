@@ -279,6 +279,28 @@ describe("learnStep", () => {
 		);
 	});
 
+	test("a group flagged for minors after the step is built is never sent and is counted", async () => {
+		const workspace = book("zh");
+		const { fake, engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
+		const step = learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 });
+		expect(step.jobs).toHaveLength(CHAPTERS);
+		// A concurrent translate flags raw 3 once the jobs are listed.
+		workspace.store.saveNotes({
+			rawIndex: 3,
+			summary: "",
+			terms: [],
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+			model: "claude-haiku-5-5",
+		});
+		await runStep(step);
+		expect(step.skipped).toBe(1);
+		const [rawOpening, humanOpening] = [LANGUAGES.zh.raw(3)[0], LANGUAGES.zh.human(3)[0]];
+		for (const call of fake.calls) {
+			expect(call.body).not.toContain(rawOpening);
+			expect(call.body).not.toContain(humanOpening);
+		}
+	});
+
 	test("a group whose raw chapter is flagged for minors is never sent and is counted", async () => {
 		const workspace = book("zh");
 		workspace.store.saveNotes({

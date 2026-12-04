@@ -11,7 +11,6 @@ import type {
 } from "@anthropic-ai/sdk/resources/messages/messages";
 import { costUsd, type ModelId, type PRICES, providerOf } from "../core/pricing.ts";
 import type { Usage } from "../core/types.ts";
-import { looksLikeRefusal } from "../text/index.ts";
 import { toEngineError } from "./call.ts";
 import { type Engine, EngineError, type EngineRequest, type EngineResult } from "./engine.ts";
 
@@ -26,6 +25,9 @@ const THINKING_OFF: Record<ClaudeModel, ThinkingConfigParam | null> = {
 	"claude-sonnet-5-5": { type: "between_tools" },
 	"claude-haiku-5-5": { type: "disabled" },
 };
+
+// Longest returned text kept as a refusal detail when there is no explanation.
+const REFUSAL_TEXT_CAP = 1000;
 
 // Thinking `off` is only accepted at these efforts.
 const OFF_EFFORTS = new Set(["low", "medium", "high"]);
@@ -131,21 +133,16 @@ function resultFrom(request: EngineRequest, message: Message): EngineResult {
 		case "stop_sequence":
 			return { ...billed, kind: "ok", text };
 		case "refusal":
-			// The detail is the pipeline's minors evidence. Claude may give its reason as text
-			// instead of, or besides, the explanation; that text is kept only when it reads as a
-			// refusal message, never when it is the partial translation streamed before the stop.
-			// A refusal reply has no expected length, so only the phrase test applies.
+			// The detail is the pipeline's minors evidence. The structured explanation wins;
+			// without one, the returned text is Claude's stated reason, capped in length.
 			return {
 				...billed,
 				kind: "refusal",
 				category: message.stop_details?.category ?? null,
 				detail:
-					[
-						message.stop_details?.explanation,
-						looksLikeRefusal(text, Number.POSITIVE_INFINITY) !== null && text.trim(),
-					]
-						.filter(Boolean)
-						.join(" — ") || "stop_reason: refusal",
+					message.stop_details?.explanation?.trim() ||
+					text.trim().slice(0, REFUSAL_TEXT_CAP) ||
+					"stop_reason: refusal",
 			};
 		default:
 			// max_tokens and model_context_window_exceeded; tool_use and pause_turn

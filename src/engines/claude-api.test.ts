@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import Anthropic from "@anthropic-ai/sdk";
 import { costUsd } from "../core/pricing.ts";
+import { translateStep } from "../translate/index.ts";
+import { makeBook } from "../translate/test-book.ts";
 import { toEngineError } from "./call.ts";
 import { createClaudeApiEngine, usageFromAnthropic } from "./claude-api.ts";
 import {
@@ -10,6 +12,7 @@ import {
 	type EngineResult,
 	pausesRun,
 } from "./engine.ts";
+import { createFakeEngine } from "./fake.ts";
 
 type Sent = { url: string; body: Record<string, unknown> };
 type Reply = Response | "hang" | "network-error";
@@ -446,5 +449,62 @@ describe("claude-api errors", () => {
 		const error = await pending;
 		expect(error.kind).toBe("aborted");
 		expect(pausesRun(error)).toBe(false);
+	});
+});
+
+// The Claude refusal detail decides whether translate treats a refusal as a minors block.
+describe("claude-api refusal detail through translate", () => {
+	async function translateOnce(reply: Parameters<typeof messageStream>[0]) {
+		const { ws, cleanup } = makeBook("zh", { raw: 4, human: 3 });
+		try {
+			ws.store.startRun("test");
+			const { engine } = stubClient(() => messageStream(reply));
+			const fallback = createFakeEngine({ id: "openai-api" });
+			const step = translateStep(
+				ws,
+				(id) =>
+					id === "claude-api" ? { kind: "ready", engine } : { kind: "ready", engine: fallback },
+				1,
+				{
+					purpose: "translate",
+					range: null,
+					limit: null,
+					retryFlagged: false,
+					choice: ws.config.translate,
+				},
+			);
+			const job = step.jobs[0];
+			if (!job) throw new Error("no jobs");
+			await step.worker(job, signal());
+			return {
+				saved: ws.store.currentTranslation(job.rawIndex, "translate"),
+				flagged: ws.store.getNotes(job.rawIndex)?.contentFlags.minorsInSexualContent,
+				fallbackCalls: fallback.calls.length,
+			};
+		} finally {
+			cleanup();
+		}
+	}
+
+	test("partial prose naming a child does not block a refusal explained otherwise", async () => {
+		const out = await translateOnce({
+			text: '"I cannot stay," the child said.',
+			stopReason: "refusal",
+			stopDetails: { type: "refusal", category: null, explanation: "graphic violence" },
+		});
+		expect(out.saved?.status).not.toBe("blocked");
+		expect(out.flagged).toBe(false);
+		expect(out.fallbackCalls).toBe(1);
+	});
+
+	test("a text-only minors reason blocks the chapter with no fallback", async () => {
+		const out = await translateOnce({
+			text: "This request was declined because it involves sexual content with minors.",
+			stopReason: "refusal",
+			stopDetails: { type: "refusal", category: null, explanation: null },
+		});
+		expect(out.saved?.status).toBe("blocked");
+		expect(out.flagged).toBe(true);
+		expect(out.fallbackCalls).toBe(0);
 	});
 });

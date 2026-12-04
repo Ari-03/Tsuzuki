@@ -145,6 +145,32 @@ describe("align", () => {
 		expect(result.groups.find((g) => g.raw?.from === 5)?.method).toBe("auto");
 	});
 
+	test("verify skips a group flagged for minors during an earlier call", async () => {
+		const runId = workspace.store.startRun("align");
+		const { fake, engines } = fakeProvider({
+			respond: (request) => {
+				// The last group (raw 7) is checked last; a concurrent job flags it during the first call.
+				if (fake.calls.length === 1) {
+					expect(request.body).not.toMatch(/Source chapters 7\b/);
+					workspace.store.saveNotes({
+						rawIndex: 7,
+						summary: "",
+						terms: [],
+						contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+						model: "claude-haiku-5-5",
+					});
+				}
+				return { kind: "ok", text: JSON.stringify({ same: true }) };
+			},
+		});
+		const signal = new AbortController().signal;
+		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
+		expect(result.skipped).toBe(1);
+		expect(fake.calls).toHaveLength(2);
+		for (const call of fake.calls) expect(call.body).not.toMatch(/Source chapters 7\b/);
+		expect(result.groups.find((g) => g.raw?.from === 7)?.method).toBe("auto");
+	});
+
 	test("a no keeps the group weak and unverified", async () => {
 		const runId = workspace.store.startRun("align");
 		const { engines } = fakeProvider({

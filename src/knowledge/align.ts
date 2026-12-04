@@ -41,9 +41,9 @@ export type AlignOptions = {
  * group that has a human side, where translation starts. A check the
  * budget cannot cover (BudgetReached from a `budgetGuard` provider) ends
  * verifying: the rest stay unchecked, counted in `unverified`, and the
- * alignment is still saved. A group with a raw chapter the prepass flagged
- * for sexual content with minors is never sent; such groups are counted in
- * `skipped` and stay as they are.
+ * alignment is still saved. A group with a raw chapter flagged for sexual
+ * content with minors is never sent, checked again right before each call;
+ * such groups are counted in `skipped` and stay as they are.
  */
 export async function align(
 	workspace: Workspace,
@@ -84,6 +84,11 @@ export async function align(
 			...new Set(last?.method === "auto" && !blocked.includes(last) ? [...weakest, last] : weakest),
 		];
 		for (const [i, group] of toCheck.entries()) {
+			// Rechecked per call: a concurrent translate or prepass may flag a chapter meanwhile.
+			if (hasBlockedRaw(store, group.raw)) {
+				skipped += 1;
+				continue;
+			}
 			const result = await engine
 				.complete(
 					requestFor(config.cheap, {

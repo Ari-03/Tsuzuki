@@ -33,12 +33,13 @@ Shows the status line and accepts the key controls; run it again to resume.
 			requireEngine(cli, config.cheap);
 			requireEngine(cli, config.translate);
 			const holdout = holdoutFlag ?? config.holdout;
-			// Groups left out because a raw chapter is blocked; set when the step is built.
-			let skipped = 0;
+			// Groups left out because a raw chapter is blocked; read after the run, since the
+			// step rechecks before every call.
+			let skippedSoFar = () => 0;
 			const outcome = await runStep(
 				(runId, engines) => {
 					const step = learnStep(workspace, engines, runId, { holdout });
-					skipped = step.skipped;
+					skippedSoFar = () => step.skipped;
 					return step;
 				},
 				{
@@ -49,6 +50,7 @@ Shows the status line and accepts the key controls; run it again to resume.
 					concurrency: config.concurrency,
 				},
 			);
+			const skipped = skippedSoFar();
 			if (skipped > 0) {
 				print(
 					cli,

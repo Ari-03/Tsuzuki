@@ -74,10 +74,11 @@ export function termsKey(rawFrom: number): string {
  * pair), so the meta always names the split the saved glossary was built
  * for. When that split changed, human-origin entries are rebuilt from the
  * current training groups instead of merged into, keeping manual and
- * prepass entries. A training group with a raw chapter the prepass flagged
- * for sexual content with minors is never sent to an engine: it gets no job
- * and no style or voice samples, and `skipped` counts such groups. Throws
- * when an engine is unavailable or there is nothing to learn from.
+ * prepass entries. A training group with a raw chapter flagged for sexual
+ * content with minors is never sent to an engine: it gets no job and no
+ * style or voice samples, checked again right before each call, and
+ * `skipped` counts such groups so far. Throws when an engine is unavailable
+ * or there is nothing to learn from.
  */
 export function learnStep(
 	workspace: Workspace,
@@ -98,9 +99,19 @@ export function learnStep(
 	}
 	const training = start === null ? paired : paired.filter((g) => g.raw.to < start);
 	const holdoutFrom = String(start ?? Math.max(...paired.map((g) => g.raw.to)) + 1);
-	// Only these groups reach a model; stored terms and the length ratio still use all of `training`.
-	const sendable = training.filter((g) => !hasBlockedRaw(store, g.raw));
-	if (sendable.length === 0) throw new Error("Every aligned pair to learn from is blocked");
+	// Only unblocked groups reach a model; stored terms and the length ratio still use all of
+	// `training`. Rechecked right before every call, since a concurrent translate or prepass
+	// may flag a chapter meanwhile; `blocked` collects every group left out.
+	const blocked = new Set<Paired>();
+	const sendableNow = () => {
+		const sendable = training.filter((g) => {
+			const isBlocked = hasBlockedRaw(store, g.raw);
+			if (isBlocked) blocked.add(g);
+			return !isBlocked;
+		});
+		if (sendable.length === 0) throw new Error("Every aligned pair to learn from is blocked");
+		return sendable;
+	};
 
 	const lang = config.book.sourceLang;
 	const prefix = termsInstructions(LANGUAGE[lang]);
@@ -116,7 +127,7 @@ export function learnStep(
 	const lengthRatio = workspace.loadLearned()?.lengthRatio ?? DEFAULT_LENGTH_RATIO;
 
 	const pending = new Map(
-		sendable
+		sendableNow()
 			.filter((g) => store.getMeta(termsKey(g.raw.from)) === null)
 			.map((g) => [`learn:${g.raw.from}`, g]),
 	);
@@ -133,11 +144,17 @@ export function learnStep(
 
 	return {
 		jobs,
-		skipped: training.length - sendable.length,
+		get skipped() {
+			return blocked.size;
+		},
 		primeFirst: false,
 		worker: async (job, signal) => {
 			const group = pending.get(job.id);
 			if (!group) throw new Error(`Unknown learn job ${job.id}`);
+			if (hasBlockedRaw(store, group.raw)) {
+				blocked.add(group);
+				return { costUsd: 0, mark: "blocked" };
+			}
 			const result = await cheap.complete(
 				requestFor(config.cheap, {
 					purpose: "learn",
@@ -174,8 +191,8 @@ export function learnStep(
 				"human",
 			);
 			const call = callFor(translate, store, config, runId, signal);
-			const { styleGuide, examples } = await learnStyle(store, config, sendable, call);
-			const voices = await learnVoices(store, config, sendable, glossary, call);
+			const { styleGuide, examples } = await learnStyle(store, config, sendableNow(), call);
+			const voices = await learnVoices(store, config, sendableNow(), glossary, call);
 			workspace.saveLearned({
 				glossary,
 				styleGuide,

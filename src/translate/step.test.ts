@@ -225,6 +225,34 @@ describe("refusals", () => {
 		expect(fallback.calls[0]?.body).toContain("Summary of chapter 4.");
 	});
 
+	test("a chapter flagged while its primary call ran is blocked with no fallback", async () => {
+		const ws = book("zh", { raw: 4, human: 3 });
+		const notes = ws.store.getNotes(4);
+		if (!notes) throw new Error("no notes for chapter 4");
+		// A concurrent job flags chapter 4 itself; the primary then gives a generic refusal.
+		const primary = createFakeEngine({
+			id: "claude-api",
+			respond: () => {
+				ws.store.saveNotes({
+					...notes,
+					contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+				});
+				return { kind: "refusal" };
+			},
+		});
+		const fallback = fallbackFake("zh");
+		const { result, saved } = await runFirst(
+			ws,
+			translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws)),
+		);
+		expect(fallback.calls).toHaveLength(0);
+		expect(result.mark).toBe("blocked");
+		expect(saved?.status).toBe("blocked");
+		expect(saved?.attempts).toBe(1);
+		expect(result.costUsd).toBeGreaterThan(0);
+		expect(result.costUsd).toBeCloseTo(ws.store.totalSpendUsd(), 12);
+	});
+
 	test("a refusal that names minors is saved blocked with its cost and no fallback", async () => {
 		const ws = book("ko", { raw: 4, human: 3 });
 		const primary = primaryFake("ko", () => ({

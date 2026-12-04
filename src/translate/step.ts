@@ -241,14 +241,17 @@ export function translateStep(
 		};
 		let result = await call(choice, readyEngine(engines, choice.engine));
 		const fallbackChoice = config.fallback;
+		// Set when a concurrent job flagged this chapter for minors while the primary call ran.
+		let flaggedMeanwhile = false;
 		if (
 			refusalOf(result, expectedChars) !== null &&
 			!minorsRefusal(result) &&
 			fallbackChoice &&
 			fallbackChoice.engine !== choice.engine
 		) {
+			flaggedMeanwhile = store.getNotes(chapter.index)?.contentFlags.minorsInSexualContent === true;
 			const fallback = engines(fallbackChoice.engine);
-			if (fallback.kind === "ready") {
+			if (fallback.kind === "ready" && !flaggedMeanwhile) {
 				result = await call(fallbackChoice, fallback.engine, partsOf(promptNow()));
 			}
 		}
@@ -263,13 +266,16 @@ export function translateStep(
 			costIsEstimate: results.some((r) => r.costIsEstimate),
 		};
 
-		if (results.some(minorsRefusal)) {
+		if (flaggedMeanwhile || results.some(minorsRefusal)) {
 			// Flag the notes like the prepass would, so every guard above and contextOf honour
-			// the block until the raw text changes (reimport deletes the notes).
-			store.saveNotes({
-				...notes,
-				contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
-			});
+			// the block until the raw text changes (reimport deletes the notes). Notes flagged
+			// meanwhile are already saved and are not overwritten with this stale copy.
+			if (!flaggedMeanwhile) {
+				store.saveNotes({
+					...notes,
+					contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+				});
+			}
 			save({ ...totals, status: "blocked", reason: "minors-in-sexual-content" }, results);
 			return { costUsd: totals.costUsd, mark: "blocked" };
 		}
