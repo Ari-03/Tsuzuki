@@ -101,6 +101,8 @@ export type WorkspacePaths = {
 	learnedDir: string;
 	glossary: string;
 	styleGuide: string;
+	/** The aligned groups the style guide was written from (`Learned.styleBasis`). */
+	styleBasis: string;
 	examples: string;
 	voices: string;
 	/** Numbers measured by learn, e.g. the length ratio. */

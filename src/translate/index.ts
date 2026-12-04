@@ -20,7 +20,7 @@ export {
 export {
 	type ChapterJob,
 	contextOf,
-	sendableLearned,
+	retryFindingsOf,
 	type TranslateStepOptions,
 	translateStep,
 } from "./step.ts";

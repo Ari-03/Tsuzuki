@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import type { RunRecord, SpendRow, Store, TranslationInfo } from "../core/store.ts";
 import type {
 	AlignmentGroup,
+	Basis,
 	Chapter,
 	ChapterInfo,
 	ChapterNotes,
@@ -21,8 +22,11 @@ import type {
 	Usage,
 } from "../core/types.ts";
 
-/** Schema version this code writes. A database with a newer one is refused. */
-export const SCHEMA_VERSION = 1;
+/**
+ * Schema version this code writes. A database with a newer one is refused; an
+ * older one is upgraded on open. 2 added `chapter_notes.basis_json`.
+ */
+export const SCHEMA_VERSION = 2;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS chapters (
@@ -40,7 +44,7 @@ CREATE TABLE IF NOT EXISTS alignment (
 CREATE TABLE IF NOT EXISTS chapter_notes (
   raw_idx INTEGER PRIMARY KEY, summary TEXT NOT NULL,
   terms_json TEXT NOT NULL, flags_json TEXT NOT NULL,
-  model TEXT NOT NULL, created_at TEXT NOT NULL);
+  model TEXT NOT NULL, created_at TEXT NOT NULL, basis_json TEXT);
 
 CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL,
@@ -96,6 +100,8 @@ type NotesRow = {
 	terms_json: string;
 	flags_json: string;
 	model: string;
+	/** Null for notes saved before schema 2. */
+	basis_json: string | null;
 };
 
 type TranslationRow = {
@@ -133,7 +139,8 @@ type RunRow = {
 };
 
 // Status-specific fields of each Translation variant, as stored in detail_json.
-type DoneDetail = { findings: QcFinding[]; prefixHash: string };
+// Rows saved before the basis was recorded lack it; they read back as null.
+type DoneDetail = { findings: QcFinding[]; prefixHash: string; basis?: Basis | null };
 type RefusedDetail = { refusedBy: EngineId[]; detail: string };
 type BlockedDetail = { reason: Extract<Translation, { status: "blocked" }>["reason"] };
 
@@ -163,8 +170,13 @@ export function openStore(path: string): Store {
 		if (found?.value !== String(SCHEMA_VERSION)) {
 			db.transaction(() => {
 				db.run(SCHEMA);
+				// Schema 1 → 2: notes record their basis. Existing notes keep NULL (not recorded).
+				const columns = db.query<{ name: string }, Bindings>("PRAGMA table_info(chapter_notes)");
+				if (!columns.all({}).some((c) => c.name === "basis_json")) {
+					db.run("ALTER TABLE chapter_notes ADD COLUMN basis_json TEXT");
+				}
 				db.query<unknown, Bindings>(
-					"INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', $v)",
+					"INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', $v)",
 				).run({ v: String(SCHEMA_VERSION) });
 			})();
 		}
@@ -325,8 +337,8 @@ function createStore(db: Database): Store {
 
 		saveNotes: (notes) => {
 			exec(
-				`INSERT OR REPLACE INTO chapter_notes (raw_idx, summary, terms_json, flags_json, model, created_at)
-				 VALUES ($rawIdx, $summary, $terms, $flags, $model, $createdAt)`,
+				`INSERT OR REPLACE INTO chapter_notes (raw_idx, summary, terms_json, flags_json, model, created_at, basis_json)
+				 VALUES ($rawIdx, $summary, $terms, $flags, $model, $createdAt, $basis)`,
 				{
 					rawIdx: notes.rawIndex,
 					summary: notes.summary,
@@ -334,6 +346,7 @@ function createStore(db: Database): Store {
 					flags: JSON.stringify(notes.contentFlags),
 					model: notes.model,
 					createdAt: now(),
+					basis: notes.basis === null ? null : JSON.stringify(notes.basis),
 				},
 			);
 		},
@@ -499,7 +512,15 @@ function toRange(from: number | null, to: number | null): ChapterRange | null {
 function toNotes(row: NotesRow): ChapterNotes {
 	const terms: Term[] = JSON.parse(row.terms_json);
 	const contentFlags: ContentFlags = JSON.parse(row.flags_json);
-	return { rawIndex: row.raw_idx, summary: row.summary, terms, contentFlags, model: row.model };
+	const basis: Basis | null = row.basis_json === null ? null : JSON.parse(row.basis_json);
+	return {
+		rawIndex: row.raw_idx,
+		summary: row.summary,
+		terms,
+		contentFlags,
+		model: row.model,
+		basis,
+	};
 }
 
 // Separates the text column and the detail_json fields from a Translation.
@@ -509,7 +530,11 @@ function splitTranslation(t: Translation) {
 		case "flagged":
 			return {
 				text: t.text,
-				detail: { findings: t.findings, prefixHash: t.prefixHash } satisfies DoneDetail,
+				detail: {
+					findings: t.findings,
+					prefixHash: t.prefixHash,
+					basis: t.basis,
+				} satisfies DoneDetail,
 			};
 		case "refused":
 			return {
@@ -542,7 +567,13 @@ function toTranslation(row: TranslationRow): Translation {
 		case "done":
 		case "flagged": {
 			const detail: DoneDetail = JSON.parse(row.detail_json);
-			return { ...base, status: row.status, text: row.text ?? "", ...detail };
+			return {
+				...base,
+				status: row.status,
+				text: row.text ?? "",
+				...detail,
+				basis: detail.basis ?? null,
+			};
 		}
 		case "refused": {
 			const detail: RefusedDetail = JSON.parse(row.detail_json);

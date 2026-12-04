@@ -21,6 +21,7 @@ const wangMing: GlossaryEntry = {
 	chapterCount: 8,
 	firstSeen: 1,
 	note: null,
+	basis: [],
 };
 
 const notesReply = JSON.stringify({
@@ -53,6 +54,7 @@ describe("prepassStep", () => {
 			terms: [],
 			contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
 			model: "claude-haiku-5-5",
+			basis: [],
 		});
 		const { fake, engines } = fakeProvider({ respond: () => ({ kind: "ok", text: notesReply }) });
 		const step = prepassStep(workspace, engines, workspace.store.startRun("prepass"), null);
@@ -80,6 +82,7 @@ describe("prepassStep", () => {
 		expect(notes.find((n) => n.rawIndex === 4)).toMatchObject({
 			summary: "Wang Ming trains with his master.",
 			model: "claude-haiku-5-5",
+			basis: [{ from: 4, to: 4 }],
 		});
 		const [spend] = workspace.store.spendByPurpose();
 		expect(spend).toMatchObject({ purpose: "prepass", calls: 10 });

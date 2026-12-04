@@ -11,7 +11,7 @@ const term = (source: string, rendering: string, extra: Partial<Term> = {}): Ter
 	...extra,
 });
 const seen = (t: Term, ...chapters: number[]): TermObservation[] =>
-	chapters.map((rawIndex) => ({ term: t, rawIndex }));
+	chapters.map((rawIndex) => ({ term: t, rawIndex, basis: [{ from: rawIndex, to: rawIndex }] }));
 const empty = (sourceLang: Glossary["sourceLang"]): Glossary => ({
 	version: 1,
 	sourceLang,
@@ -28,6 +28,7 @@ const entry = (source: string, extra: Partial<GlossaryEntry>): GlossaryEntry => 
 	chapterCount: 9,
 	firstSeen: 1,
 	note: null,
+	basis: [],
 	...extra,
 });
 
@@ -45,6 +46,7 @@ describe("mergeTerms", () => {
 				chapterCount: 3,
 				firstSeen: 1,
 				note: null,
+				basis: [{ from: 1, to: 3 }],
 			},
 		]);
 	});

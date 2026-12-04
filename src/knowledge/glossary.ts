@@ -1,10 +1,15 @@
 // Merging per-chapter term observations into the glossary (ARCHITECTURE section 4, learn step 2).
 
-import type { Glossary, GlossaryEntry, Term } from "../core/types.ts";
+import type { Basis, Glossary, GlossaryEntry, Term } from "../core/types.ts";
 import { KOREAN_PARTICLES, normalizeTerm } from "../text/index.ts";
+import { joinBasis } from "./shared.ts";
 
-/** One term as a model reported it for one raw chapter. */
-export type TermObservation = { term: Term; rawIndex: number };
+/**
+ * One term as a model reported it for one raw chapter (the vote), with the
+ * raw chapters the report was derived from: the aligned group for learn, the
+ * notes' basis for the prepass.
+ */
+export type TermObservation = { term: Term; rawIndex: number; basis: Basis };
 
 const LOCK_MIN_CHAPTERS = 2;
 const LOCK_MIN_SHARE = 0.8;
@@ -31,8 +36,10 @@ const byString = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  * `observations` is the whole current set, and a provisional prepass entry is
  * rebuilt from it alone: its saved aliases and rendering neither route nor
  * fold an observation into it and are not kept, and an entry none of them
- * names (its chapters were flagged since, say) is dropped. Entries come out
- * sorted by source.
+ * names (its chapters were flagged since, say) is dropped. An entry's basis
+ * joins its observations' bases with that of the entry it was recomputed from
+ * (whose aliases it keeps); a rebuilt prepass entry has only its observations'.
+ * Entries come out sorted by source.
  */
 export function mergeTerms(
 	observations: TermObservation[],
@@ -109,7 +116,8 @@ export function mergeTerms(
 		const current = bySource.get(source);
 		if (kept(current)) continue;
 		// A rebuilt entry keeps only its hand-set fields, not the aliases it was seen with.
-		const base = current && rebuilt(current) ? { ...current, aliases: [] } : (current ?? null);
+		const base =
+			current && rebuilt(current) ? { ...current, aliases: [], basis: [] } : (current ?? null);
 		entries.set(source, buildEntry(source, group, origin, base, normalize));
 	}
 
@@ -165,6 +173,7 @@ function buildEntry(
 		aliases: [...aliases].sort(byString),
 		status: locked ? "locked" : "provisional",
 		origin,
+		basis: joinBasis(current ? current.basis : [], ...group.map((o) => o.basis)),
 		acceptedRenderings: current?.acceptedRenderings ?? [],
 		reading: current?.reading ?? null,
 		allowShort: current?.allowShort ?? false,

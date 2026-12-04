@@ -2,12 +2,12 @@
 
 import { existsSync } from "node:fs";
 import type { Workspace } from "../../core/store.ts";
-import type { QcFinding } from "../../core/types.ts";
+import { sendableLearned } from "../../knowledge/index.ts";
 import {
 	buildChapterPrompt,
 	buildPrefix,
 	contextOf,
-	sendableLearned,
+	retryFindingsOf,
 	type TranslateStepOptions,
 	translateStep,
 } from "../../translate/index.ts";
@@ -91,8 +91,6 @@ function dryRun(cli: CliContext, workspace: Workspace, options: TranslateStepOpt
 	// The same inputs the worker uses for its prompt.
 	const { prefix, prefixHash } = buildPrefix(learned, config);
 	const previousRow = store.currentTranslation(chapter.index, "translate");
-	const retryFindings: QcFinding[] =
-		options.retryFlagged && previousRow?.status === "flagged" ? previousRow.findings : [];
 	const prompt = buildChapterPrompt({
 		prefix,
 		prefixHash,
@@ -100,7 +98,7 @@ function dryRun(cli: CliContext, workspace: Workspace, options: TranslateStepOpt
 		config,
 		chapter,
 		...contextOf(workspace, chapter.index),
-		retryFindings,
+		retryFindings: retryFindingsOf(store, previousRow, options.retryFlagged),
 	});
 	print(cli, `\nPrompt for raw chapter ${chapter.index}:\n`);
 	print(cli, "----- prefix (cached) -----");

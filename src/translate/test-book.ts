@@ -83,6 +83,7 @@ function entry(lang: SourceLang, index: number): GlossaryEntry {
 		chapterCount: 10 - index,
 		firstSeen: 1,
 		note: null,
+		basis: [],
 	};
 }
 
@@ -115,6 +116,7 @@ export function learnedFor(lang: SourceLang): Learned {
 	return {
 		glossary: { version: 1, sourceLang: lang, entries: [0, 1, 2].map((i) => entry(lang, i)) },
 		styleGuide: "Keep honorifics out. Short sentences in action scenes.",
+		styleBasis: [],
 		examples: [
 			{
 				rawIndex: 1,
@@ -128,6 +130,7 @@ export function learnedFor(lang: SourceLang): Learned {
 				source: TERMS[lang][0][0],
 				name: TERMS[lang][0][1],
 				voice: "Terse and dry.",
+				basis: [],
 			},
 		],
 		lengthRatio: 3,
@@ -213,6 +216,7 @@ export function makeBook(
 			terms: [],
 			contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
 			model: "claude-haiku-5-5",
+			basis: [{ from: i, to: i }],
 		});
 	}
 	ws.saveLearned(learnedFor(lang));

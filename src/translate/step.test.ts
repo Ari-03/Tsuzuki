@@ -8,7 +8,14 @@ import type { AlignmentGroup, ModelChoice, NovelConfig, SourceLang, Term } from 
 import { EngineError, type EngineProvider, type EngineRequest } from "../engines/engine.ts";
 import { withRetries } from "../engines/factory.ts";
 import { createFakeEngine, type FakeReply } from "../engines/fake.ts";
-import { isSendable, prepassStep } from "../knowledge/index.ts";
+import {
+	isSendable,
+	learnStep,
+	prepassStep,
+	STYLE_SCHEMA,
+	TERMS_SCHEMA,
+	VOICES_SCHEMA,
+} from "../knowledge/index.ts";
 import { createRunController } from "../run/controller.ts";
 import { HOLDOUT_META_KEY } from "./chapters.ts";
 import { type ChapterJob, translateStep, writeEvalReport } from "./index.ts";
@@ -301,6 +308,7 @@ describe("refusals", () => {
 			terms: [],
 			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
+			basis: [],
 		});
 		const primary = primaryFake("ko");
 		const fallback = fallbackFake("ko");
@@ -324,6 +332,7 @@ test("a chapter whose content check was refused is blocked with its reason and n
 		terms: [],
 		contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: true },
 		model: "claude-haiku-5-5",
+		basis: [],
 	});
 	const primary = primaryFake("zh");
 	const fallback = fallbackFake("zh");
@@ -350,6 +359,7 @@ test("an example whose chapter is flagged or unchecked is absent from every pref
 		terms: [],
 		contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 		model: "claude-haiku-5-5",
+		basis: [],
 	});
 	const example = (n: number) => ({
 		rawIndex: n,
@@ -379,6 +389,7 @@ test("a multi-chapter example is dropped when any raw chapter of its group is fl
 		terms: [],
 		contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 		model: "claude-haiku-5-5",
+		basis: [],
 	});
 	const source = (n: number) => rawChapter("zh", n).text.split("\n\n")[0] ?? "";
 	// The examples file is loaded as untyped JSON; older files have no `raw`.
@@ -468,6 +479,26 @@ test("an example whose raw range is reversed or leaves out its own chapter never
 		expect(call.prefix).not.toContain("Range without 5.");
 		expect(call.prefix).not.toContain("Range from 0.");
 		expect(call.prefix).not.toContain(source);
+	}
+});
+
+test("an example with a fractional rawIndex never passes, even inside a clean range", async () => {
+	const ws = book("zh", { raw: 6, human: 3 });
+	const source = rawChapter("zh", 1).text.split("\n\n")[1] ?? "";
+	writeFileSync(
+		ws.paths.examples,
+		JSON.stringify([
+			{ rawIndex: 1.5, raw: { from: 1, to: 2 }, source, translation: "Fractional index." },
+		]),
+	);
+	expect(isSendable(ws.store, { from: 1, to: 2 })).toBe(true);
+	const primary = primaryFake("zh");
+	const step = translateStep(ws, providerOf(primary), 1, translateOptions(ws));
+	for (const job of step.jobs) await step.worker(job, signal);
+	expect(primary.calls.length).toBeGreaterThan(0);
+	for (const call of primary.calls) {
+		expect(call.prefix).not.toContain("Fractional index.");
+		expect(call.prefix).not.toContain("chapter 1.5");
 	}
 });
 
@@ -644,15 +675,94 @@ describe("prepass terms of a chapter refused later", () => {
 
 	test("a voice learned for the flagged chapter's character leaves the prefix", async () => {
 		const ws = await bookWithTerms();
-		const voices = ws.loadLearned()?.voices ?? [];
+		const learned = ws.loadLearned();
+		const character = learned?.glossary.entries.find((e) => e.source === unique.source);
+		if (!character) throw new Error("no entry for the unique term");
+		const voice = { source: unique.source, name: unique.rendering, voice: "Cold." };
 		ws.saveLearned({
-			voices: [...voices, { source: unique.source, name: unique.rendering, voice: "Cold." }],
+			voices: [
+				...(learned?.voices ?? []),
+				{ ...voice, basis: character.basis },
+				// Its call's other sheets go with it, since each may draw on every character.
+				{
+					...voice,
+					source: "王明",
+					name: "Wang Ming",
+					voice: "Calls the sword cold.",
+					basis: character.basis,
+				},
+			],
 		});
 		flagForMinors(ws, 5);
 		const call = await seventhCall(ws);
 		expect(call?.prefix).toContain("Terse and dry.");
 		expect(call?.prefix).not.toContain("Cold.");
+		expect(call?.prefix).not.toContain("Calls the sword cold.");
 		expect(call?.prefix).not.toContain(unique.source);
+	});
+
+	test("voices learned while chapter 5 supplied a rendering leave the prefix once it is flagged", async () => {
+		// Chapters 5 and 6 render one character differently; the 1-1 tie goes to chapter 5.
+		const ws = book("zh", { raw: 7, human: 3, holdoutFrom: 4 });
+		const frost: Term = { ...unique, type: "character" };
+		setTerms(ws, 5, [frost]);
+		setTerms(ws, 6, [{ ...frost, rendering: "Ice Blade" }]);
+		await prepass(ws);
+		const learner = createFakeEngine({
+			respond: (request) => {
+				if (request.json === TERMS_SCHEMA) return { kind: "ok", text: '{"terms":[]}' };
+				if (request.json === STYLE_SCHEMA) {
+					return { kind: "ok", text: '{"styleGuide":"Plain.","examples":[]}' };
+				}
+				// One sheet per character asked for, named with the rendering it was given.
+				const voices = [...request.body.matchAll(/^## (\S+) → (.+) \(/gmu)].map((m) => ({
+					source: m[1],
+					name: m[2],
+					voice: `Voice of ${m[2]}.`,
+				}));
+				return { kind: "ok", text: JSON.stringify({ voices }) };
+			},
+		});
+		const learning = learnStep(ws, () => ({ kind: "ready", engine: learner }), 1, { holdout: 0 });
+		for (const job of learning.jobs) await learning.worker(job, signal);
+		await learning.finish?.(signal);
+		const voicesCall = learner.calls.find((c) => c.json === VOICES_SCHEMA);
+		expect(voicesCall?.body).toContain(`## ${frost.source} → ${frost.rendering}`);
+		expect(ws.loadLearned()?.voices.map((v) => v.name)).toContain(frost.rendering);
+
+		flagForMinors(ws, 5);
+		const call = await seventhCall(ws);
+		expect(call?.prefix).toContain(`${frost.source} → Ice Blade`);
+		expect(call?.prefix).not.toContain(frost.rendering);
+	});
+
+	test("a retry of a flagged chapter repeats no glossary finding for a rendering flagged since", async () => {
+		// Chapter 5 alone names 竹林, which every chapter's text contains.
+		const ws = book("zh", { raw: 7, human: 3 });
+		const grove: Term = { ...unique, source: "竹林", rendering: "Bamboo Grove", type: "place" };
+		setTerms(ws, 5, [grove]);
+		await prepass(ws);
+		const seven = { ...translateOptions(ws), range: { from: 7, to: 7 } };
+		// Leaves CJK in the output (a flag) and misses the provisional rendering (a warn).
+		const flagging = primaryFake("zh", (text) => ({ kind: "ok", text: `${text} 王明` }));
+		const first = translateStep(ws, providerOf(flagging), 1, seven);
+		for (const job of first.jobs) await first.worker(job, signal);
+		const row = ws.store.currentTranslation(7, "translate");
+		expect(row?.status).toBe("flagged");
+		expect(row?.status === "flagged" && row.findings).toContainEqual(
+			expect.objectContaining({ check: "glossary-missing", expected: grove.rendering }),
+		);
+
+		flagForMinors(ws, 5);
+		const clean = primaryFake("zh");
+		const retry = translateStep(ws, providerOf(clean), 2, { ...seven, retryFlagged: true });
+		for (const job of retry.jobs) await retry.worker(job, signal);
+		expect(clean.calls).toHaveLength(1);
+		const [call] = clean.calls;
+		// The first attempt's prompt carried chapter 5's entry, so none of its findings is repeated.
+		expect(call?.body).not.toContain("The last attempt had these problems");
+		expect(call?.body).not.toContain(grove.rendering);
+		expect(call?.prefix).not.toContain(grove.rendering);
 	});
 
 	test("the content check of a later prepass sends no term of the flagged chapter", async () => {
@@ -808,6 +918,7 @@ describe("job lists", () => {
 			terms: [],
 			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
+			basis: [],
 		});
 		const primary = primaryFake("zh");
 		const step = translateStep(ws, providerOf(primary), 1, translateOptions(ws));
@@ -996,9 +1107,51 @@ describe("eval report", () => {
 		expect(report).toContain("name shortened");
 	});
 
+	const judging = (ws: Workspace) => {
+		const judge = createFakeEngine({
+			id: "openai-api",
+			respond: () => ({
+				kind: "ok",
+				text: JSON.stringify({ accuracy: 4, fluency: 4, styleMatch: 4, mistranslations: [] }),
+			}),
+		});
+		const report = writeEvalReport(ws, 2, {
+			choice: ws.config.translate,
+			judge: {
+				engines: providerOf(judge),
+				choice: ws.config.fallback ?? ws.config.translate,
+				signal,
+			},
+		});
+		return { judge, report };
+	};
+
+	test("a group whose eval prompt carried a chapter flagged since is not sent to the judge", async () => {
+		// One summary and the tail: chapter 4's prompt carries chapter 3, chapter 5's chapter 4.
+		const ws = book("zh", {
+			raw: 7,
+			human: 5,
+			holdoutFrom: 4,
+			config: (c) => ({ ...c, context: { ...c.context, summaries: 1 } }),
+		});
+		const step = translateStep(ws, providerOf(primaryFake("zh")), 1, {
+			...translateOptions(ws),
+			purpose: "eval",
+		});
+		for (const job of step.jobs) await step.worker(job, signal);
+		flagForMinors(ws, 3);
+		const { judge, report } = judging(ws);
+		const { rows } = await report;
+		expect(judge.calls).toHaveLength(1);
+		expect(judge.calls.some((c) => c.body.includes(rawChapter("zh", 4).text.trim()))).toBe(false);
+		expect(rows.find((r) => r.rawIndex === 4)?.judge).toMatchObject({ kind: "failed" });
+		expect(rows.find((r) => r.rawIndex === 5)?.judge).toMatchObject({ kind: "scored" });
+	});
+
 	test("a group flagged after its eval translation is not sent to the judge", async () => {
 		const ws = await evaluated("zh");
-		const notes = ws.store.getNotes(4);
+		// Chapter 5, not 4: chapter 5's eval prompt carried chapter 4, so flagging 4 would hold both.
+		const notes = ws.store.getNotes(5);
 		if (!notes) throw new Error("no notes");
 		ws.store.saveNotes({
 			...notes,
@@ -1020,10 +1173,10 @@ describe("eval report", () => {
 			},
 		});
 		expect(judge.calls).toHaveLength(1);
-		expect(judge.calls.some((c) => c.body.includes(rawChapter("zh", 4).text.trim()))).toBe(false);
-		expect(rows.find((r) => r.rawIndex === 4)?.judge).toMatchObject({ kind: "failed" });
-		expect(rows.find((r) => r.rawIndex === 5)?.judge).toMatchObject({ kind: "scored" });
-		expect(readFileSync(reportPath, "utf8")).toContain("- Raw 4: not sent");
+		expect(judge.calls.some((c) => c.body.includes(rawChapter("zh", 5).text.trim()))).toBe(false);
+		expect(rows.find((r) => r.rawIndex === 5)?.judge).toMatchObject({ kind: "failed" });
+		expect(rows.find((r) => r.rawIndex === 4)?.judge).toMatchObject({ kind: "scored" });
+		expect(readFileSync(reportPath, "utf8")).toContain("- Raw 5: not sent");
 	});
 
 	test("a saved judge verdict is reused only for the same judge effort and thinking", async () => {
@@ -1156,4 +1309,249 @@ test("the run controller drives translateStep over a 6-chapter book, and a secon
 
 	const second = translateStep(ws, engines, ws.store.startRun("translate"), translateOptions(ws));
 	expect(second.jobs).toHaveLength(0);
+});
+
+describe("data derived from a chapter flagged after it was built", () => {
+	// Neither source form occurs in the raw text, so a request names one only through learn.
+	const masterQing: Term = {
+		source: "秘师",
+		rendering: "Master Qing",
+		type: "character",
+		gender: "male",
+		aliases: [],
+	};
+	const wangMing: Term = { ...masterQing, source: "王明", rendering: "Wang Ming" };
+	// Raw 1-3 are aligned 1:1 with human 1-3, the whole training range (no holdout).
+	const trainingBook = () => book("zh", { raw: 8, human: 3 });
+	// Learns for real with `termsFor` as each group's terms reply.
+	async function learnFor(ws: Workspace, termsFor: (group: number) => Term[]) {
+		const learner = createFakeEngine({
+			respond: (request) => {
+				if (request.json === TERMS_SCHEMA) {
+					const group = Number(/^Source chapters (\d+)/.exec(request.body)?.[1]);
+					return { kind: "ok", text: JSON.stringify({ terms: termsFor(group) }) };
+				}
+				if (request.json === STYLE_SCHEMA) {
+					return { kind: "ok", text: '{"styleGuide":"STYLE FROM TRAINING.","examples":[]}' };
+				}
+				const voices = [...request.body.matchAll(/^## (\S+) → (.+) \(/gmu)].map((m) => ({
+					source: m[1],
+					name: m[2],
+					voice: `Voice of ${m[2]}.`,
+				}));
+				return { kind: "ok", text: JSON.stringify({ voices }) };
+			},
+		});
+		const learning = learnStep(ws, () => ({ kind: "ready", engine: learner }), 1, { holdout: 0 });
+		for (const job of learning.jobs) await learning.worker(job, signal);
+		await learning.finish?.(signal);
+		return learner;
+	}
+	// Translates chapter `n` and returns its call.
+	const translated = async (ws: Workspace, n: number) => {
+		const primary = primaryFake("zh");
+		const step = translateStep(ws, providerOf(primary), 2, {
+			...translateOptions(ws),
+			range: { from: n, to: n },
+		});
+		for (const job of step.jobs) await step.worker(job, signal);
+		const call = primary.calls.at(-1);
+		if (!call) throw new Error(`chapter ${n} was not sent`);
+		return call;
+	};
+
+	test("a training chapter flagged after learn takes its human entry, the style guide and the voices with it", async () => {
+		const ws = trainingBook();
+		// Group 2 alone names 秘师; groups 1 and 3 name 王明, whose voice lines are sampled
+		// from every group, 2 included.
+		const learner = await learnFor(ws, (group) => (group === 2 ? [masterQing] : [wangMing]));
+		const voicesCall = learner.calls.find((c) => c.json === VOICES_SCHEMA);
+		expect(voicesCall?.body).toContain("## 秘师 → Master Qing");
+		expect(voicesCall?.body).toContain("Wang Ming met Azure Cloud Sect");
+		const before = await translated(ws, 6);
+		expect(before.prefix).toContain("STYLE FROM TRAINING.");
+		expect(before.prefix).toContain("Voice of Wang Ming.");
+		expect(before.prefix).toContain("Master Qing");
+
+		// A raw reimport and its re-check, or a refusal, flags training chapter 2.
+		flagForMinors(ws, 2);
+		const after = await translated(ws, 7);
+		const sent = `${after.prefix}\n${after.body}`;
+		expect(sent).not.toContain("Master Qing");
+		expect(sent).not.toContain("STYLE FROM TRAINING.");
+		expect(sent).not.toContain("Voice of");
+		// 王明 itself was seen only in chapters 1 and 3, so it stays.
+		expect(after.prefix).toContain("王明 → Wang Ming");
+	});
+
+	test("a learn rerun after the split changes builds no entry from a training group flagged since", async () => {
+		const ws = trainingBook();
+		await learnFor(ws, (group) => (group === 2 ? [masterQing, wangMing] : [wangMing]));
+		ws.store.setMeta("holdout_raw_from", "3");
+		flagForMinors(ws, 2);
+		const learner = await learnFor(ws, () => {
+			throw new Error("stored terms are reused");
+		});
+		for (const call of learner.calls) expect(`${call.prefix}\n${call.body}`).not.toContain("秘师");
+		const sources = ws.loadLearned()?.glossary.entries.map((e) => e.source);
+		expect(sources).toContain("王明");
+		expect(sources).not.toContain("秘师");
+	});
+
+	test("a prepass entry promoted to human by learn leaves every prompt once its chapter is flagged", async () => {
+		const ws = trainingBook();
+		// Chapter 5 alone names 独有名字, with aliases 竹林 and 秘密别名.
+		const unique: Term = { ...masterQing, source: "独有名字", rendering: "Unique Name" };
+		const notes = ws.store.getNotes(5);
+		if (!notes) throw new Error("no notes for chapter 5");
+		ws.store.saveNotes({ ...notes, terms: [{ ...unique, aliases: ["竹林", "秘密别名"] }] });
+		await prepassStep(ws, providerOf(createFakeEngine()), 1, null).finish?.(signal);
+		// Every training chapter reports 竹林, which routes into 独有名字 while chapter 5 is clean.
+		await learnFor(ws, () => [{ ...unique, source: "竹林", rendering: "CleanName" }]);
+		const promoted = ws.loadLearned()?.glossary.entries.find((e) => e.source === unique.source);
+		expect(promoted).toMatchObject({ origin: "human", rendering: "CleanName" });
+		expect((await translated(ws, 7)).prefix).toContain("独有名字 → CleanName");
+
+		flagForMinors(ws, 5);
+		const after = await translated(ws, 8);
+		for (const text of ["独有名字", "秘密别名", "Voice of CleanName"]) {
+			expect(`${after.prefix}\n${after.body}`).not.toContain(text);
+		}
+	});
+
+	test("a retry note quoting a neighbour's summary is not sent once the neighbour is flagged", async () => {
+		const ws = book("zh", { raw: 8, human: 3 });
+		const notes = ws.store.getNotes(7);
+		if (!notes) throw new Error("no notes for chapter 7");
+		ws.store.saveNotes({ ...notes, summary: "秘密摘要内容" });
+		const eight = { ...translateOptions(ws), range: { from: 8, to: 8 } };
+		// The first attempt copies chapter 7's summary, sent as the story so far, untranslated.
+		const echoing = primaryFake("zh", (text) => ({ kind: "ok", text: `${text} 秘密摘要内容` }));
+		const first = translateStep(ws, providerOf(echoing), 1, eight);
+		for (const job of first.jobs) await first.worker(job, signal);
+		expect(echoing.calls[0]?.body).toContain("Chapter 7: 秘密摘要内容");
+		const row = ws.store.currentTranslation(8, "translate");
+		expect(row?.status === "flagged" && row.findings).toContainEqual(
+			expect.objectContaining({ check: "leftover-cjk", samples: ["秘密摘要内容"] }),
+		);
+
+		flagForMinors(ws, 7);
+		const clean = primaryFake("zh");
+		const retry = translateStep(ws, providerOf(clean), 2, { ...eight, retryFlagged: true });
+		for (const job of retry.jobs) await retry.worker(job, signal);
+		expect(clean.calls).toHaveLength(1);
+		expect(clean.calls[0]?.body).not.toContain("秘密摘要内容");
+		expect(clean.calls[0]?.body).not.toContain("The last attempt had these problems");
+	});
+
+	test("learned data and notes without a recorded basis are never sent", async () => {
+		const ws = book("zh", { raw: 7, human: 3 });
+		const learned = ws.loadLearned();
+		if (!learned) throw new Error("nothing learned");
+		// Files and rows an older Tsuzuki wrote: no basis on the entries, the guide or notes 6.
+		const entries = learned.glossary.entries.map(({ basis: _, ...entry }) => entry);
+		writeFileSync(ws.paths.glossary, JSON.stringify({ ...learned.glossary, entries }));
+		ws.saveLearned({ styleBasis: null });
+		const notes = ws.store.getNotes(6);
+		if (!notes) throw new Error("no notes for chapter 6");
+		ws.store.saveNotes({ ...notes, basis: null });
+		const call = await translated(ws, 7);
+		const sent = `${call.prefix}\n${call.body}`;
+		expect(sent).not.toContain(learned.styleGuide);
+		expect(sent).not.toContain(`${TERMS.zh[0][0]} → ${TERMS.zh[0][1]}`);
+		expect(sent).not.toContain("Summary of chapter 6.");
+		expect(sent).toContain("Summary of chapter 5.");
+	});
+});
+
+describe("the content check's prefix", () => {
+	const secret = {
+		source: "秘传",
+		rendering: "Secret Art",
+		type: "skill" as const,
+		gender: "unknown" as const,
+		aliases: [],
+		status: "locked" as const,
+		origin: "human" as const,
+		basis: [{ from: 2, to: 2 }],
+		acceptedRenderings: [],
+		reading: null,
+		allowShort: false,
+		chapterCount: 1,
+		firstSeen: 2,
+		note: null,
+	};
+	// Clean notes for the chapter in the request, with `summary`.
+	const noting = (summary: (rawIndex: number) => string) => (request: EngineRequest) => ({
+		kind: "ok" as const,
+		text: JSON.stringify({
+			summary: summary(Number(/^Chapter (\d+):/.exec(request.body)?.[1])),
+			terms: [],
+			contentFlags: { sexualContent: "none", minorsInSexualContent: false },
+		}),
+	});
+	const withSecret = (ws: Workspace) => {
+		const glossary = ws.loadLearned()?.glossary;
+		if (!glossary) throw new Error("no glossary");
+		ws.saveLearned({ glossary: { ...glossary, entries: [...glossary.entries, secret] } });
+	};
+
+	test("is read before every call, so an entry whose chapter is flagged mid-run leaves the next one", async () => {
+		const ws = book("zh", { raw: 7, human: 3, withoutNotes: [5, 6] });
+		withSecret(ws);
+		const notes = noting(() => "Notes.");
+		const cheap = createFakeEngine({
+			respond: (request, call) => {
+				if (call === 0) flagForMinors(ws, 2);
+				return notes(request);
+			},
+		});
+		const step = prepassStep(ws, providerOf(cheap), 1, { from: 5, to: 6 });
+		for (const job of step.jobs) await step.worker(job, signal);
+		expect(cheap.calls).toHaveLength(2);
+		expect(cheap.calls[0]?.prefix).toContain("秘传 → Secret Art");
+		expect(cheap.calls[1]?.prefix).not.toContain("Secret Art");
+	});
+
+	test("carries no prepass entry", async () => {
+		const ws = book("zh", { raw: 7, human: 3, withoutNotes: [7] });
+		const notes = ws.store.getNotes(5);
+		if (!notes) throw new Error("no notes for chapter 5");
+		const frost: Term = { ...secret, source: "玄冰剑", rendering: "Frost Sword" };
+		ws.store.saveNotes({ ...notes, terms: [frost] });
+		await prepassStep(ws, providerOf(createFakeEngine()), 1, null).finish?.(signal);
+		expect(ws.loadLearned()?.glossary.entries.map((e) => e.source)).toContain(frost.source);
+		const cheap = createFakeEngine({ respond: noting(() => "Notes.") });
+		const step = prepassStep(ws, providerOf(cheap), 1, { from: 7, to: 7 });
+		for (const job of step.jobs) await step.worker(job, signal);
+		expect(cheap.calls[0]?.prefix).toContain(`${TERMS.zh[0][0]} → ${TERMS.zh[0][1]}`);
+		expect(cheap.calls[0]?.prefix).not.toContain("Frost Sword");
+	});
+
+	test("notes written with an entry of a chapter flagged since send no summary", async () => {
+		const ws = book("zh", { raw: 8, human: 3, withoutNotes: [6] });
+		withSecret(ws);
+		const cheap = createFakeEngine({ respond: noting((n) => `Chapter ${n} uses the Secret Art.`) });
+		const step = prepassStep(ws, providerOf(cheap), 1, { from: 6, to: 6 });
+		for (const job of step.jobs) await step.worker(job, signal);
+		expect(ws.store.getNotes(6)?.basis).toEqual([
+			{ from: 2, to: 2 },
+			{ from: 6, to: 6 },
+		]);
+		const bodyOf = async (n: number) => {
+			const primary = primaryFake("zh");
+			const step = translateStep(ws, providerOf(primary), 2, {
+				...translateOptions(ws),
+				range: { from: n, to: n },
+			});
+			for (const job of step.jobs) await step.worker(job, signal);
+			return primary.calls[0]?.body ?? "";
+		};
+		expect(await bodyOf(7)).toContain("Chapter 6 uses the Secret Art.");
+		flagForMinors(ws, 2);
+		const body = await bodyOf(8);
+		expect(body).not.toContain("Secret Art");
+		// Chapter 6 itself is clean, so the summaries around it still go.
+		expect(body).toContain("Chapter 7: ");
+	});
 });

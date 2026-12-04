@@ -399,6 +399,7 @@ describe("learnStep", () => {
 			terms: [],
 			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
+			basis: [],
 		});
 		await runStep(step);
 		expect(step.skipped).toBe(1);
@@ -417,6 +418,7 @@ describe("learnStep", () => {
 			terms: [],
 			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
+			basis: [],
 		});
 		const { fake, engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
 		const step = learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 });
@@ -456,6 +458,7 @@ describe("learnStep", () => {
 						chapterCount: 1,
 						firstSeen: flagged,
 						note: null,
+						basis: [],
 					},
 				],
 			},
@@ -474,6 +477,7 @@ describe("learnStep", () => {
 			],
 			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
+			basis: [],
 		});
 		const { fake, engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
 		await runStep(learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 }));
@@ -483,5 +487,70 @@ describe("learnStep", () => {
 			expect(`${call.prefix}\n${call.body}`).not.toContain("Frost Sword");
 		}
 		expect(workspace.loadLearned()?.voices.map((v) => v.source)).not.toContain("玄冰剑");
+	});
+});
+
+test("a clean training alias of a prepass entry flagged since is not promoted into it", async () => {
+	const { workspace, cleanup } = tempWorkspace("zh");
+	cleanups.push(cleanup);
+	oneToOneBook(workspace, CHAPTERS, 1);
+	const flagged = CHAPTERS + 1;
+	// Raw 11 alone named 独有名字 with alias 竹林 while it was clean; raw 11 was flagged since.
+	const blocked = {
+		source: "独有名字",
+		rendering: "Unique Name",
+		type: "character" as const,
+		gender: "male" as const,
+		aliases: ["竹林"],
+	};
+	workspace.saveLearned({
+		glossary: {
+			version: 1,
+			sourceLang: "zh",
+			entries: [
+				{
+					...blocked,
+					status: "provisional",
+					origin: "prepass",
+					acceptedRenderings: [],
+					reading: null,
+					allowShort: false,
+					chapterCount: 1,
+					firstSeen: flagged,
+					note: null,
+					basis: [],
+				},
+			],
+		},
+	});
+	workspace.store.saveNotes({
+		rawIndex: flagged,
+		summary: "",
+		terms: [blocked],
+		contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
+		model: "claude-haiku-5-5",
+		basis: [],
+	});
+	// Every clean training chapter reports 竹林 as a character of its own.
+	const clean = { ...blocked, source: "竹林", rendering: "CleanName", aliases: [] };
+	const scripted = responder("zh", verbatimExamples("zh"));
+	const { fake, engines } = fakeProvider({
+		respond: (request) =>
+			request.json === TERMS_SCHEMA
+				? { kind: "ok", text: JSON.stringify({ terms: [...LANGUAGES.zh.terms, clean] }) }
+				: scripted(request),
+	});
+	await runStep(learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 }));
+	const voicesCall = fake.calls.find((c) => c.json === VOICES_SCHEMA);
+	expect(voicesCall?.body).toContain("## 竹林 → CleanName");
+	for (const call of fake.calls) {
+		expect(`${call.prefix}\n${call.body}`).not.toContain(blocked.source);
+		expect(`${call.prefix}\n${call.body}`).not.toContain(blocked.rendering);
+	}
+	const entries = workspace.loadLearned()?.glossary.entries ?? [];
+	expect(entries.map((e) => e.source)).not.toContain(blocked.source);
+	expect(entries.find((e) => e.source === "竹林")).toMatchObject({
+		rendering: "CleanName",
+		origin: "human",
 	});
 });

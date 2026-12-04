@@ -7,6 +7,7 @@ import type { Job, Step } from "../core/run.ts";
 import type { Store, Workspace } from "../core/store.ts";
 import type {
 	AlignmentGroup,
+	Basis,
 	ChapterRange,
 	ExamplePassage,
 	Glossary,
@@ -19,7 +20,7 @@ import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import type { Engine, EngineProvider, JsonSchema } from "../engines/engine.ts";
 import { paragraphs } from "../text/index.ts";
 import { mergeTerms } from "./glossary.ts";
-import { contentCheck, sendableGlossary } from "./prepass.ts";
+import { contentCheck } from "./prepass.ts";
 import {
 	type ExampleReply,
 	isStyleReply,
@@ -30,6 +31,7 @@ import {
 	TERMS_SCHEMA,
 	VOICES_SCHEMA,
 } from "./schemas.ts";
+import { basisOf, sendableGlossary } from "./sendable.ts";
 import {
 	DEFAULT_LENGTH_RATIO,
 	emptyGlossary,
@@ -37,6 +39,7 @@ import {
 	estimateUsd,
 	isPaired,
 	isSendable,
+	joinBasis,
 	LANGUAGE,
 	type Paired,
 	rangeLabel,
@@ -73,14 +76,15 @@ export function termsKey(rawFrom: number): string {
  * notes, so a rerun resumes. A job first runs the content check on its
  * unchecked raw chapters, then makes the terms call only when the group is
  * sendable (section 10); otherwise it marks the group `blocked`. `finish`
- * merges all stored terms into the glossary, makes one style-guide call and
- * one voices call on the translate model, saves `learned/`, and then records
- * `meta.holdout_raw_from` (with no holdout, the raw chapter after the last
- * pair), so the meta always names the split the saved glossary was built
- * for. When that split changed, human-origin entries are rebuilt from the
- * current training groups instead of merged into, keeping manual and
- * prepass entries. Only sendable groups give style or voice samples,
- * checked again right before those calls, and `skipped` counts the groups
+ * merges the stored terms of the sendable groups into the glossary as
+ * `sendableGlossary` gives it, makes one style-guide call and one voices
+ * call on the translate model, saves `learned/` with the basis of each part,
+ * and then records `meta.holdout_raw_from` (with no holdout, the raw chapter
+ * after the last pair), so the meta always names the split the saved glossary
+ * was built for. When that split changed, human-origin entries are rebuilt
+ * from the current training groups instead of merged into, keeping manual and
+ * prepass entries. Only sendable groups give terms, style or voice samples,
+ * checked again right before those uses, and `skipped` counts the groups
  * left out so far (blocked, or never checked because their check failed).
  * Throws when an engine is unavailable or there is nothing to learn from;
  * `finish` throws when no training group is sendable.
@@ -104,9 +108,10 @@ export function learnStep(
 	}
 	const training = start === null ? paired : paired.filter((g) => g.raw.to < start);
 	const holdoutFrom = String(start ?? Math.max(...paired.map((g) => g.raw.to)) + 1);
-	// Only sendable groups reach a model; stored terms and the length ratio still use all of
-	// `training`. Rechecked right before every call, since a concurrent translate or prepass
-	// may flag a chapter meanwhile; `blocked` collects every group left out.
+	// Only sendable groups reach a model or the glossary; the length ratio, a number never
+	// sent, still uses all of `training`. Rechecked right before every call, since a
+	// concurrent translate or prepass may flag a chapter meanwhile; `blocked` collects every
+	// group left out.
 	const blocked = new Set<Paired>();
 	const sendableNow = () => {
 		const sendable = training.filter((g) => {
@@ -206,11 +211,21 @@ export function learnStep(
 			return { costUsd: checkUsd + result.costUsd, mark: "done" };
 		},
 		finish: async (signal) => {
-			const observations = training.flatMap((g) =>
-				storedTerms(store, g.raw.from).map((term) => ({ term, rawIndex: g.raw.from })),
+			// Terms only of groups sendable now: stored terms outlive a split change and a flag.
+			const observations = sendableNow().flatMap((g) =>
+				storedTerms(store, g.raw.from).map((term) => ({
+					term,
+					rawIndex: g.raw.from,
+					basis: [g.raw],
+				})),
 			);
-			// Human entries built for another split may carry chapters now held out: rebuild them.
-			const existing = workspace.loadLearned()?.glossary ?? emptyGlossary(lang);
+			// Merged into what may be sent now, so an entry or alias of a chapter flagged since
+			// neither takes in an observation nor is saved again. Human entries built for another
+			// split may carry chapters now held out: rebuild them.
+			const existing = sendableGlossary(
+				store,
+				workspace.loadLearned()?.glossary ?? emptyGlossary(lang),
+			);
 			const splitChanged = store.getMeta("holdout_raw_from") !== holdoutFrom;
 			const glossary = mergeTerms(
 				observations,
@@ -220,14 +235,13 @@ export function learnStep(
 				"human",
 			);
 			const call = callFor(translate, store, config, runId, signal);
-			const { styleGuide, examples } = await learnStyle(store, config, sendableNow(), call);
-			// Characters only from what may be sent now: no prepass term of a chapter flagged since.
+			const style = await learnStyle(store, config, sendableNow(), call);
+			// Read again right before the voices call: a chapter may have been flagged meanwhile.
 			const characters = sendableGlossary(store, glossary);
 			const voices = await learnVoices(store, config, sendableNow(), characters, call);
 			workspace.saveLearned({
 				glossary,
-				styleGuide,
-				examples,
+				...style,
 				voices,
 				lengthRatio: measureLengthRatio(training, sumChars),
 			});
@@ -309,7 +323,7 @@ async function learnStyle(
 	config: NovelConfig,
 	training: Paired[],
 	call: Call,
-): Promise<{ styleGuide: string; examples: ExamplePassage[] }> {
+): Promise<{ styleGuide: string; styleBasis: Basis; examples: ExamplePassage[] }> {
 	const oneToOne = training.filter((g) => g.raw.from === g.raw.to && g.human.from === g.human.to);
 	const samples: Sample[] = spread(oneToOne.length > 0 ? oneToOne : training, STYLE_SAMPLES).map(
 		(g) => ({
@@ -326,7 +340,11 @@ async function learnStyle(
 		.join("\n\n");
 	const instructions = styleInstructions(LANGUAGE[config.book.sourceLang]);
 	const reply = await call(instructions, body, STYLE_SCHEMA, isStyleReply);
-	return { styleGuide: reply.styleGuide.trim(), examples: checkExamples(reply.examples, samples) };
+	return {
+		styleGuide: reply.styleGuide.trim(),
+		styleBasis: joinBasis(...samples.map((s) => [s.range])),
+		examples: checkExamples(reply.examples, samples),
+	};
 }
 
 /**
@@ -399,13 +417,18 @@ async function learnVoices(
 	const lines = sampleLines(store, training, characters);
 	const body = characters
 		.map((c) => {
-			const sampled = (lines.get(c.source) ?? []).map((line) => `- ${line}`).join("\n");
+			const sampled = (lines.get(c.source) ?? []).map(({ line }) => `- ${line}`).join("\n");
 			return `## ${c.source} → ${c.rendering} (${c.gender})\n\n${sampled || "(no lines found)"}`;
 		})
 		.join("\n\n");
 	const instructions = voicesInstructions(LANGUAGE[config.book.sourceLang]);
 	const reply = await call(instructions, body, VOICES_SCHEMA, isVoicesReply);
 	const bySource = new Map(characters.map((c) => [c.source, c]));
+	// Every sheet may draw on every character and line of the call, so each records them all.
+	const basis = joinBasis(
+		...characters.map(basisOf),
+		...[...lines.values()].flat().map(({ raw }) => [raw]),
+	);
 	const voices = new Map<string, VoiceSheet>();
 	for (const voice of reply.voices) {
 		const character = bySource.get(voice.source);
@@ -414,26 +437,29 @@ async function learnVoices(
 			source: voice.source,
 			name: voice.name.trim() || character.rendering,
 			voice: voice.voice.trim(),
+			basis,
 		});
 	}
 	return [...voices.values()];
 }
 
-// Paragraphs of the human training chapters that mention each character, dialogue first, spread over the book.
+// Paragraphs of the human training chapters that mention each character, dialogue first,
+// spread over the book, each with the raw range of its group.
 function sampleLines(
 	store: Store,
 	training: Paired[],
 	characters: GlossaryEntry[],
-): Map<string, string[]> {
+): Map<string, { line: string; raw: ChapterRange }[]> {
+	type Line = { line: string; raw: ChapterRange };
 	const found = new Map(
-		characters.map((c) => [c.source, { dialogue: [] as string[], other: [] as string[] }]),
+		characters.map((c) => [c.source, { dialogue: [] as Line[], other: [] as Line[] }]),
 	);
 	for (const group of training) {
 		for (const paragraph of paragraphs(rangeText(store, "human", group.human))) {
 			for (const character of characters) {
 				if (!paragraph.includes(character.rendering)) continue;
 				const bucket = found.get(character.source);
-				const line = [...paragraph].slice(0, VOICE_LINE_CHARS).join("");
+				const line = { line: [...paragraph].slice(0, VOICE_LINE_CHARS).join(""), raw: group.raw };
 				(DIALOGUE.test(paragraph) ? bucket?.dialogue : bucket?.other)?.push(line);
 			}
 		}

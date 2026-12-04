@@ -21,6 +21,7 @@ function entry(
 		chapterCount: 3,
 		firstSeen: 1,
 		note: null,
+		basis: [],
 		...extra,
 	};
 }

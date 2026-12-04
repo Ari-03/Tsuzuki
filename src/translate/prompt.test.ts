@@ -1,10 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import {
-	type ChapterNotes,
-	DEFAULT_CONFIG,
-	type NovelConfig,
-	type SourceLang,
-} from "../core/types.ts";
+import { DEFAULT_CONFIG, type NovelConfig, type SourceLang } from "../core/types.ts";
+import type { ClearedNotes } from "../knowledge/index.ts";
 import { buildChapterPrompt, buildPrefix } from "./index.ts";
 import { learnedFor, rawChapter, TERMS } from "./test-book.ts";
 
@@ -14,12 +10,13 @@ const configFor = (sourceLang: SourceLang): NovelConfig => ({
 	context: { summaries: 2, tailChars: 20, coreGlossarySize: 1 },
 });
 
-const notes = (rawIndex: number): ChapterNotes => ({
+const notes = (rawIndex: number): ClearedNotes => ({
 	rawIndex,
 	summary: `Summary of chapter ${rawIndex}.`,
 	terms: [],
 	contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
 	model: "claude-haiku-5-5",
+	basis: [],
 });
 
 describe.each(["zh", "ko", "ja"] as const)("%s", (lang) => {

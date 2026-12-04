@@ -5,6 +5,7 @@ import { costUsd, type ModelId } from "../core/pricing.ts";
 import type { Store } from "../core/store.ts";
 import {
 	type AlignmentGroup,
+	type Basis,
 	type ChapterNotes,
 	type ChapterRange,
 	type Glossary,
@@ -153,6 +154,46 @@ export function isSendable(store: Store, range: ChapterRange): boolean {
 	}
 	return true;
 }
+
+/** A range with positive integer bounds in order. Read from untyped JSON, so it takes `unknown`. */
+export const isRange = (value: unknown): value is ChapterRange => {
+	if (typeof value !== "object" || value === null || !("from" in value) || !("to" in value)) {
+		return false;
+	}
+	const { from, to } = value;
+	return (
+		typeof from === "number" &&
+		typeof to === "number" &&
+		Number.isInteger(from) &&
+		Number.isInteger(to) &&
+		from >= 1 &&
+		from <= to
+	);
+};
+
+/**
+ * True when `basis` is a list of valid ranges whose raw chapters are all
+ * sendable now. Bases are read from files and rows older versions wrote, so
+ * anything else (missing, null, malformed) is not cleared.
+ */
+export function isCleared(store: Store, basis: unknown): basis is Basis {
+	return Array.isArray(basis) && basis.every((r) => isRange(r) && isSendable(store, r));
+}
+
+/** The union of `bases`, as sorted ranges with overlapping and adjacent ones joined. */
+export function joinBasis(...bases: Basis[]): Basis {
+	const sorted = bases.flat().toSorted((a, b) => a.from - b.from || a.to - b.to);
+	const joined: Basis = [];
+	for (const range of sorted) {
+		const last = joined.at(-1);
+		if (last && range.from <= last.to + 1) last.to = Math.max(last.to, range.to);
+		else joined.push({ ...range });
+	}
+	return joined;
+}
+
+/** One raw chapter as a basis. */
+export const chapterBasis = (rawIndex: number): Basis => [{ from: rawIndex, to: rawIndex }];
 
 /** A glossary with no entries, used before learn has written one. */
 export function emptyGlossary(sourceLang: SourceLang): Glossary {

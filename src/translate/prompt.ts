@@ -5,7 +5,6 @@
 import { createHash } from "node:crypto";
 import type {
 	Chapter,
-	ChapterNotes,
 	ChapterPrompt,
 	GlossaryEntry,
 	Learned,
@@ -13,6 +12,7 @@ import type {
 	QcFinding,
 	SourceLang,
 } from "../core/types.ts";
+import { basisOf, type ClearedNotes, chapterBasis, joinBasis } from "../knowledge/index.ts";
 import { matchGlossary } from "../text/index.ts";
 
 const LANGUAGE: Record<SourceLang, string> = { zh: "Chinese", ko: "Korean", ja: "Japanese" };
@@ -71,7 +71,10 @@ export function buildPrefix(
 	return { prefix, prefixHash: createHash("sha256").update(prefix).digest("hex") };
 }
 
-/** Everything that goes into one chapter's prompt. `summaries` are the previous chapters' notes. */
+/**
+ * Everything that goes into one chapter's prompt. `summaries` are the previous
+ * chapters' notes, only those whose basis is cleared (`contextOf`).
+ */
 export type ChapterPromptInput = {
 	prefix: string;
 	prefixHash: string;
@@ -79,28 +82,42 @@ export type ChapterPromptInput = {
 	config: NovelConfig;
 	chapter: Chapter;
 	previous: Chapter | null;
-	summaries: ChapterNotes[];
-	/** Findings of the last attempt, for `--retry-flagged`. Empty otherwise. */
+	summaries: ClearedNotes[];
+	/**
+	 * Findings of the last attempt, for `--retry-flagged` (`retryFindingsOf`).
+	 * Empty otherwise. A glossary-missing finding is repeated only for an entry
+	 * this prompt matches with that same rendering, so the note never contradicts
+	 * the glossary it is sent with.
+	 */
 	retryFindings: QcFinding[];
 };
 
 /**
  * The per-chapter prompt: matched glossary entries not in the core, the story
  * so far, the end of the previous raw chapter, the chapter, and for a retry the
- * problems of the last attempt. Empty sections are left out.
+ * problems of the last attempt. Empty sections are left out, and so is a
+ * glossary finding for a rendering `learned` no longer has. `basis` joins
+ * the chapter, the previous chapter when its tail is sent, the summaries'
+ * bases and those of everything `learned` puts in the prefix or the body.
  */
 export function buildChapterPrompt(input: ChapterPromptInput): ChapterPrompt {
 	const { learned, config, chapter, previous } = input;
 	const matched = matchGlossary(chapter.text, learned.glossary);
-	const core = new Set(coreGlossary(learned, config).map((e) => e.source));
+	const coreEntries = coreGlossary(learned, config);
+	const core = new Set(coreEntries.map((e) => e.source));
 	const extra = matched
 		.map((m) => m.entry)
 		.filter((e) => !core.has(e.source))
 		.sort(bySource);
-	const summaries = input.summaries
+	const notes = input.summaries
 		.filter((n) => n.rawIndex < chapter.index)
-		.toSorted((a, b) => a.rawIndex - b.rawIndex)
-		.map((n) => `Chapter ${n.rawIndex}: ${n.summary.trim()}`);
+		.toSorted((a, b) => a.rawIndex - b.rawIndex);
+	const summaries = notes.map((n) => `Chapter ${n.rawIndex}: ${n.summary.trim()}`);
+	const retryFindings = input.retryFindings.filter(
+		(f) =>
+			f.check !== "glossary-missing" ||
+			matched.some(({ entry }) => entry.source === f.source && entry.rendering === f.expected),
+	);
 	const tailChars = config.context.tailChars;
 	const tail = previous && tailChars > 0 ? [...previous.text].slice(-tailChars).join("") : "";
 	const sections = [
@@ -108,10 +125,10 @@ export function buildChapterPrompt(input: ChapterPromptInput): ChapterPrompt {
 		summaries.length > 0 && section("Story so far", summaries.join("\n")),
 		tail.trim().length > 0 && section("End of the previous chapter", tail),
 		`${CHAPTER_HEADING}\n\n${chapter.title}\n\n${chapter.text.trim()}`,
-		input.retryFindings.length > 0 &&
+		retryFindings.length > 0 &&
 			section(
 				"The last attempt had these problems",
-				input.retryFindings.map((f) => `- ${describeFinding(f)}`).join("\n"),
+				retryFindings.map((f) => `- ${describeFinding(f)}`).join("\n"),
 			),
 	].filter((s) => typeof s === "string");
 	return {
@@ -120,6 +137,15 @@ export function buildChapterPrompt(input: ChapterPromptInput): ChapterPrompt {
 		prefixHash: input.prefixHash,
 		body: `${sections.join("\n\n")}\n`,
 		matched,
+		basis: joinBasis(
+			chapterBasis(chapter.index),
+			previous && tail.trim().length > 0 ? chapterBasis(previous.index) : [],
+			...notes.map((n) => n.basis),
+			...[...coreEntries, ...extra].map(basisOf),
+			learned.styleGuide && learned.styleBasis ? learned.styleBasis : [],
+			...learned.examples.map((e) => [e.raw]),
+			...learned.voices.map((v) => v.basis),
+		),
 	};
 }
 

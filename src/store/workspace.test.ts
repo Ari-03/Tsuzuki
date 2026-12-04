@@ -31,6 +31,7 @@ const glossary: Glossary = {
 			chapterCount: 12,
 			firstSeen: 1,
 			note: null,
+			basis: [],
 		},
 	],
 };
@@ -82,10 +83,13 @@ test("loadLearned is null before learn; saveLearned writes only the keys given",
 	expect(ws.loadLearned()).toEqual({
 		glossary,
 		styleGuide: "# Style\n\nKeep honorifics.",
+		styleBasis: null,
 		examples: [],
 		voices: [],
 		lengthRatio: 3,
 	});
+	ws.saveLearned({ styleBasis: [{ from: 1, to: 2 }] });
+	expect(ws.loadLearned()?.styleBasis).toEqual([{ from: 1, to: 2 }]);
 
 	const examples = [
 		{

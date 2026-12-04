@@ -9,7 +9,6 @@ import {
 	type ChapterNotes,
 	type ChapterRange,
 	type EngineId,
-	type Learned,
 	type ModelChoice,
 	type QcFinding,
 	type Translation,
@@ -25,7 +24,13 @@ import {
 } from "../engines/engine.ts";
 import { retrying } from "../engines/factory.ts";
 import { writeChapterFile } from "../ingest/index.ts";
-import { isClean, isSendable, MINORS_REFUSAL, sendableGlossary } from "../knowledge/index.ts";
+import {
+	isClean,
+	isCleared,
+	MINORS_REFUSAL,
+	notesCleared,
+	sendableLearned,
+} from "../knowledge/index.ts";
 import { looksLikeRefusal, runQc, stripRuby } from "../text/index.ts";
 import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
 import { buildChapterPrompt, buildPrefix, type ChapterPromptInput } from "./prompt.ts";
@@ -80,59 +85,6 @@ export const sameChoice = (a: ModelChoice, b: ModelChoice) =>
 	a.effort === b.effort &&
 	a.thinking === b.thinking;
 
-// Saved examples are loaded as untyped JSON; files learned before `raw` existed lack it.
-// A range counts only with positive integer bounds in order.
-const isRange = (value: unknown): value is ChapterRange => {
-	if (typeof value !== "object" || value === null || !("from" in value) || !("to" in value)) {
-		return false;
-	}
-	const { from, to } = value;
-	return (
-		typeof from === "number" &&
-		typeof to === "number" &&
-		Number.isInteger(from) &&
-		Number.isInteger(to) &&
-		from >= 1 &&
-		from <= to
-	);
-};
-
-/**
- * `learned` without the examples that are not sendable: any raw chapter of
- * the example's aligned group flagged, refused by the check, or unchecked, or
- * no valid `raw` range containing the example's own chapter (older learned
- * files have none). The prefix never carries them. Covers workspaces learned
- * before learn checked its chapters, and a chapter flagged after learn.
- */
-function withSendableExamples(store: Store, learned: Learned): Learned {
-	return {
-		...learned,
-		examples: learned.examples.filter(
-			(e) =>
-				isRange(e.raw) &&
-				e.raw.from <= e.rawIndex &&
-				e.rawIndex <= e.raw.to &&
-				isSendable(store, e.raw),
-		),
-	};
-}
-
-/**
- * What of `learned` may be sent right now: the sendable examples, the glossary
- * with its prepass entries rebuilt from clean notes (`sendableGlossary`), and
- * the voices of characters still in that glossary. A term or voice taken from
- * a chapter flagged later never reaches a prompt, even before the next prepass.
- */
-export function sendableLearned(store: Store, learned: Learned): Learned {
-	const glossary = sendableGlossary(store, learned.glossary);
-	const sources = new Set(glossary.entries.map((e) => e.source));
-	return {
-		...withSendableExamples(store, learned),
-		glossary,
-		voices: learned.voices.filter((v) => sources.has(v.source)),
-	};
-}
-
 /**
  * Why a chapter's notes block it, or null when they are clean. Throws when
  * they are missing: such a chapter is never a job, and nothing is sent for it.
@@ -178,10 +130,10 @@ export function translateStep(
 	}
 	const { purpose, choice } = options;
 	// What is sendable right now and its prefix, checked before every attempt: a chapter
-	// flagged mid-run (a minors refusal in an earlier or concurrent job) drops its example,
-	// its prepass terms and their voices from the next attempt. The prefix and its hash are
-	// rebuilt only when the examples, voices or glossary change (rebuilt glossary entries
-	// are new objects each time, so they are compared by content).
+	// flagged mid-run (a minors refusal in an earlier or concurrent job) drops everything
+	// built from it (`sendableLearned`) from the next attempt. The prefix and its hash are
+	// rebuilt only when the style guide, examples, voices or glossary change (rebuilt
+	// glossary entries are new objects each time, so they are compared by content).
 	const sameItems = <T>(a: T[], b: T[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 	const sendableNow = () => {
 		const learned = sendableLearned(store, saved);
@@ -192,6 +144,7 @@ export function translateStep(
 	const prefixNow = () => {
 		const now = sendableNow();
 		const same =
+			now.learned.styleGuide === current.learned.styleGuide &&
 			sameItems(now.learned.examples, current.learned.examples) &&
 			sameItems(now.learned.voices, current.learned.voices) &&
 			now.glossaryKey === current.glossaryKey;
@@ -278,11 +231,9 @@ export function translateStep(
 		if (blockedReason) return saveBlocked(blockedReason, null);
 
 		const previousRow = store.currentTranslation(chapter.index, purpose);
-		const retryFindings: QcFinding[] =
-			options.retryFlagged && previousRow?.status === "flagged" ? previousRow.findings : [];
 		// Built per attempt from what is sendable then: a neighbour or an example's chapter
 		// blocked meanwhile (concurrent jobs) must not reach a retry or the fallback through
-		// the context or the prefix.
+		// the context, the prefix or the retry note.
 		const promptNow = () => {
 			const { learned, prefix, prefixHash } = prefixNow();
 			return buildChapterPrompt({
@@ -292,7 +243,7 @@ export function translateStep(
 				config,
 				chapter,
 				...contextOf(workspace, chapter.index),
-				retryFindings,
+				retryFindings: retryFindingsOf(store, previousRow, options.retryFlagged),
 			});
 		};
 		const expectedChars = [...stripRuby(chapter.text).trim()].length * lengthRatio;
@@ -410,7 +361,10 @@ export function translateStep(
 			qc: config.qc,
 		});
 		const status = findings.some((f) => f.severity === "flag") ? "flagged" : "done";
-		save({ ...totals, status, text, findings, prefixHash: prompt.prefixHash }, results);
+		save(
+			{ ...totals, status, text, findings, prefixHash: prompt.prefixHash, basis: prompt.basis },
+			results,
+		);
 		// The saved row is the result. A failed file write must not rerun the paid call;
 		// export rewrites every chapter file from the saved text.
 		if (purpose === "translate") {
@@ -427,11 +381,29 @@ export function translateStep(
 }
 
 /**
+ * The findings of `row` to repeat in the `--retry-flagged` note: those of a
+ * flagged row whose basis is still cleared, else none. The findings quote that
+ * attempt's output (untranslated runs, glossary renderings), and the output
+ * may echo anything its prompt carried, so they are sent only while all of it
+ * may be. Used by the worker before every attempt and by the dry run.
+ */
+export function retryFindingsOf(
+	store: Store,
+	row: Translation | null,
+	retryFlagged: boolean,
+): QcFinding[] {
+	return retryFlagged && row?.status === "flagged" && isCleared(store, row.basis)
+		? row.findings
+		: [];
+}
+
+/**
  * Context for a chapter's prompt: the previous raw chapter (for its tail) and
- * the previous chapters' notes (for summaries). Leaves out every chapter
- * without clean notes (unchecked, check refused, or flagged for minors by the
- * prepass or a provider's refusal), so blocked text never reaches an engine
- * through a neighbour.
+ * the previous chapters' notes (for summaries). Leaves out the tail of every
+ * chapter without clean notes (unchecked, check refused, or flagged for minors
+ * by the prepass or a provider's refusal), and every summary whose notes'
+ * basis is not cleared, so blocked text never reaches an engine through a
+ * neighbour or through the glossary its notes were written with.
  */
 export function contextOf(
 	workspace: Workspace,
@@ -448,7 +420,7 @@ export function contextOf(
 			summaries > 0 && rawIndex > 1
 				? store
 						.listNotes({ from: Math.max(1, rawIndex - summaries), to: rawIndex - 1 })
-						.filter(isClean)
+						.filter((notes) => notesCleared(store, notes))
 				: [],
 	};
 }

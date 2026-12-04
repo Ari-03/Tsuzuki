@@ -69,6 +69,7 @@ function done(): Translation & { status: "done" } {
 		text: "# One\n\nHello.",
 		findings: [],
 		prefixHash: "h1",
+		basis: [{ from: 1, to: 1 }],
 	};
 }
 
@@ -82,6 +83,7 @@ function translations(): Translation[] {
 			status: "flagged",
 			text: "# Two\n\n王明 left.",
 			prefixHash: "h1",
+			basis: null,
 			findings: [
 				{ severity: "flag", check: "leftover-cjk", samples: ["王明"] },
 				{ severity: "warn", check: "glossary-missing", source: "李", expected: "Li" },
@@ -155,7 +157,7 @@ test("reimport invalidates what was derived from changed or removed chapters onl
 	store.saveAlignment([{ ...group, method: "auto" }]);
 	store.setMeta("learn:terms:1", "[]");
 	store.setMeta("holdout_raw_from", "3");
-	const notes = { summary: "s", terms: [], model: "claude-haiku-5-5" };
+	const notes = { summary: "s", terms: [], model: "claude-haiku-5-5", basis: [] };
 	const flags = {
 		sexualContent: "none",
 		minorsInSexualContent: false,
@@ -221,6 +223,7 @@ test("notes round-trip and list by range", () => {
 			],
 			contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
 			model: "claude-haiku-5-5",
+			basis: [],
 		});
 	}
 	expect(store.getNotes(2)?.terms[0]?.rendering).toBe("Cheolsu");
@@ -305,7 +308,7 @@ test("runs and meta", () => {
 		[second, "eval", null],
 	]);
 	expect(runs[0]?.endedAt).toBeString();
-	expect(store.getMeta("schema_version")).toBe("1");
+	expect(store.getMeta("schema_version")).toBe("2");
 	expect(store.getMeta("missing")).toBeNull();
 	store.setMeta("holdout_raw_from", "301");
 	store.setMeta("holdout_raw_from", "302");
@@ -325,9 +328,41 @@ test("a database file uses WAL, reopens with its data, and a newer schema is ref
 
 		const again = openStore(path);
 		expect(again.getMeta("k")).toBe("v");
-		again.setMeta("schema_version", "2");
+		again.setMeta("schema_version", "3");
 		again.close();
-		expect(() => openStore(path)).toThrow(/schema version 2/);
+		expect(() => openStore(path)).toThrow(/schema version 3/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a schema 1 database is upgraded on open, and its notes read back with no basis", () => {
+	const dir = mkdtempSync(join(tmpdir(), "tsuzuki-db-"));
+	try {
+		const path = join(dir, "tsuzuki.db");
+		const old = new Database(path);
+		old.run("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+		old.run("INSERT INTO meta (key, value) VALUES ('schema_version', '1')");
+		old.run(`CREATE TABLE chapter_notes (
+		  raw_idx INTEGER PRIMARY KEY, summary TEXT NOT NULL,
+		  terms_json TEXT NOT NULL, flags_json TEXT NOT NULL,
+		  model TEXT NOT NULL, created_at TEXT NOT NULL)`);
+		const flags = { sexualContent: "none", minorsInSexualContent: false, checkRefused: false };
+		old.run(
+			"INSERT INTO chapter_notes VALUES (1, 'Old summary.', '[]', ?, 'claude-haiku-5-5', 'then')",
+			[JSON.stringify(flags)],
+		);
+		old.close();
+
+		const upgraded = openStore(path);
+		expect(upgraded.getMeta("schema_version")).toBe("2");
+		expect(upgraded.getNotes(1)).toMatchObject({ summary: "Old summary.", basis: null });
+		const basis = [{ from: 1, to: 2 }];
+		const notes = upgraded.getNotes(1);
+		if (!notes) throw new Error("no notes");
+		upgraded.saveNotes({ ...notes, rawIndex: 2, basis });
+		expect(upgraded.getNotes(2)?.basis).toEqual(basis);
+		upgraded.close();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -365,7 +400,7 @@ describe("while another process writes", () => {
 		const path = join(dir, "tsuzuki.db");
 		const { exited } = await holdWriteLock(path);
 		const opened = openStore(path);
-		expect(opened.getMeta("schema_version")).toBe("1");
+		expect(opened.getMeta("schema_version")).toBe("2");
 		opened.close();
 		await exited;
 	});
@@ -376,7 +411,7 @@ describe("while another process writes", () => {
 		const { exited } = await holdWriteLock(path);
 		const started = Date.now();
 		const opened = openStore(path);
-		expect(opened.getMeta("schema_version")).toBe("1");
+		expect(opened.getMeta("schema_version")).toBe("2");
 		opened.close();
 		expect(Date.now() - started).toBeLessThan(400);
 		await exited;

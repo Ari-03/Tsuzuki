@@ -17,6 +17,7 @@ function entry(source: string, extra: Partial<GlossaryEntry> = {}): GlossaryEntr
 		chapterCount: 1,
 		firstSeen: 1,
 		note: null,
+		basis: [],
 		...extra,
 	};
 }

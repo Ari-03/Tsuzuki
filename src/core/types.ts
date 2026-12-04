@@ -55,6 +55,14 @@ export type ImportResult = {
 export type ChapterRange = { from: number; to: number };
 
 /**
+ * The raw chapters something sent to a provider was derived from, directly or
+ * through other derived data (a glossary entry, notes, a prompt). It may be
+ * sent only while every chapter in it is sendable (`isCleared`, section 10).
+ * Empty: derived from no chapter.
+ */
+export type Basis = ChapterRange[];
+
+/**
  * A run of raw chapters that covers the same story as a run of human chapters.
  * 1:1 is the common case; splits and merges are n:m. A side is null when the
  * other side has no counterpart (translator notes, a skipped chapter).
@@ -97,6 +105,13 @@ export type Term = {
 export type GlossaryEntry = Term & {
 	status: "locked" | "provisional";
 	origin: "human" | "prepass" | "manual";
+	/**
+	 * The raw chapters the entry was built from: the aligned groups of its human
+	 * observations, the prepass chapters of its prepass ones (with their notes'
+	 * basis), and those of the entry it grew from. Ignored for `manual` entries,
+	 * which the owner wrote; any other entry without one is never sent.
+	 */
+	basis: Basis;
 	/** Renderings QC also accepts, e.g. a short form or a possessive. */
 	acceptedRenderings: string[];
 	/** Japanese reading, when known. */
@@ -131,14 +146,20 @@ export type ExamplePassage = {
 	translation: string;
 };
 
-/** How one character speaks, in a few lines. */
-export type VoiceSheet = { source: string; name: string; voice: string };
+/**
+ * How one character speaks, in a few lines. `basis` is that of the whole
+ * voices call (every character entry it was given and every group its lines
+ * were sampled from), since any sheet may draw on any of them.
+ */
+export type VoiceSheet = { source: string; name: string; voice: string; basis: Basis };
 
 /** Everything `learn` produces. Files under `learned/` are the source of truth. */
 export type Learned = {
 	glossary: Glossary;
 	/** One page of markdown. */
 	styleGuide: string;
+	/** The aligned groups the style guide was written from. Null: not recorded, never sent. */
+	styleBasis: Basis | null;
 	examples: ExamplePassage[];
 	voices: VoiceSheet[];
 	/** Median English chars per source char in the training pairs. Calibrates QC. */
@@ -156,13 +177,20 @@ export type ContentFlags = {
 	checkRefused: boolean;
 };
 
-/** Prepass output for one raw chapter, written from the raw text only. */
+/**
+ * Prepass output for one raw chapter, written from the raw text and the
+ * glossary in the content check's prefix. `basis` is the chapter itself plus
+ * that glossary's basis: the summary and terms are sent only while it is
+ * cleared, while the flags alone decide whether the chapter is clean. Null for
+ * notes saved before it was recorded; their summary and terms are never sent.
+ */
 export type ChapterNotes = {
 	rawIndex: number;
 	summary: string;
 	terms: Term[];
 	contentFlags: ContentFlags;
 	model: string;
+	basis: Basis | null;
 };
 
 /**
@@ -177,6 +205,8 @@ export type ChapterPrompt = {
 	body: string;
 	/** Entries found in this chapter. QC checks the locked ones. */
 	matched: GlossaryMatch[];
+	/** Everything the prefix and body were built from, saved with the translation. */
+	basis: Basis;
 };
 
 /**
@@ -244,7 +274,17 @@ type TranslationBase = {
  */
 export type Translation = TranslationBase &
 	(
-		| { status: "done" | "flagged"; text: string; findings: QcFinding[]; prefixHash: string }
+		| {
+				status: "done" | "flagged";
+				text: string;
+				findings: QcFinding[];
+				prefixHash: string;
+				/**
+				 * The prompt's basis: the text and findings derive from it, so they are sent
+				 * again (judge, retry note) only while it is cleared. Null on rows saved before it.
+				 */
+				basis: Basis | null;
+		  }
 		| { status: "refused"; refusedBy: EngineId[]; detail: string }
 		| { status: "blocked"; reason: "minors-in-sexual-content" | "content-check-refused" }
 	);

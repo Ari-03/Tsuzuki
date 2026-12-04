@@ -12,6 +12,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import type { Workspace, WorkspacePaths } from "../core/store.ts";
 import {
+	type Basis,
 	type Book,
 	DEFAULT_CONFIG,
 	type ExamplePassage,
@@ -50,6 +51,7 @@ export function workspacePaths(dir: string, title = "book"): WorkspacePaths {
 		learnedDir,
 		glossary: join(learnedDir, "glossary.json"),
 		styleGuide: join(learnedDir, "style-guide.md"),
+		styleBasis: join(learnedDir, "style-basis.json"),
 		examples: join(learnedDir, "examples.json"),
 		voices: join(learnedDir, "voices.json"),
 		learnedStats: join(learnedDir, "stats.json"),
@@ -209,9 +211,11 @@ function createWorkspace(root: string, initial: NovelConfig, onClose = () => {})
 			const examples: ExamplePassage[] = readJson(p.examples, []);
 			const voices: VoiceSheet[] = readJson(p.voices, []);
 			const stats: { lengthRatio?: number } = readJson(p.learnedStats, {});
+			const styleBasis: Basis | null = readJson(p.styleBasis, null);
 			return {
 				glossary,
 				styleGuide: existsSync(p.styleGuide) ? readFileSync(p.styleGuide, "utf8") : "",
+				styleBasis,
 				examples,
 				voices,
 				lengthRatio: stats.lengthRatio ?? DEFAULT_LENGTH_RATIO,
@@ -222,6 +226,7 @@ function createWorkspace(root: string, initial: NovelConfig, onClose = () => {})
 			const p = paths();
 			if (learned.glossary) writeJson(p.glossary, learned.glossary);
 			if (learned.styleGuide !== undefined) writeFileAtomicSync(p.styleGuide, learned.styleGuide);
+			if (learned.styleBasis !== undefined) writeJson(p.styleBasis, learned.styleBasis);
 			if (learned.examples) writeJson(p.examples, learned.examples);
 			if (learned.voices) writeJson(p.voices, learned.voices);
 			if (learned.lengthRatio !== undefined) {
