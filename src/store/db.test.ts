@@ -48,6 +48,12 @@ const base = {
 	purpose: "translate",
 	engine: "claude-api",
 	model: "claude-sonnet-5-5",
+	requested: {
+		engine: "claude-api",
+		model: "claude-sonnet-5-5",
+		effort: "high",
+		thinking: "adaptive",
+	},
 	attempts: 1,
 	usage,
 	costUsd: 0.04,
@@ -89,6 +95,7 @@ function translations(): Translation[] {
 			status: "refused",
 			engine: "openai-api",
 			model: "gpt-6.2-sol",
+			requested: { ...base.requested, effort: "low", thinking: "off" },
 			attempts: 2,
 			refusedBy: ["claude-api", "openai-api"],
 			detail: "both engines refused",
@@ -135,6 +142,49 @@ test("chapters round-trip for zh, ko and ja, with char counts and ranges", () =>
 	store.replaceChapters("raw", [chapter(1, "新")]);
 	expect(store.chapterCount("raw")).toBe(1);
 	expect(store.chapterCount("human")).toBe(1);
+});
+
+test("reimport invalidates what was derived from changed or removed chapters only", () => {
+	const hashed = (index: number, sha256: string, side: Chapter["side"] = "raw") => ({
+		...chapter(index, `text ${sha256}`, side),
+		sha256,
+	});
+	store.replaceChapters("raw", [hashed(1, "a"), hashed(2, "b"), hashed(3, "c")]);
+	store.replaceChapters("human", [hashed(1, "x", "human")]);
+	const group = { raw: { from: 1, to: 1 }, human: { from: 1, to: 1 }, confidence: 0.9 } as const;
+	store.saveAlignment([{ ...group, method: "auto" }]);
+	store.setMeta("learn:terms:1", "[]");
+	store.setMeta("holdout_raw_from", "3");
+	const notes = { summary: "s", terms: [], model: "claude-haiku-5-5" };
+	const flags = { sexualContent: "none", minorsInSexualContent: false } as const;
+	for (const rawIndex of [1, 2, 3]) {
+		store.saveNotes({ ...notes, rawIndex, contentFlags: flags });
+		store.saveTranslation({ ...done(), rawIndex }, [ledger({ rawIndex })]);
+		store.saveTranslation({ ...done(), rawIndex, purpose: "eval" }, []);
+	}
+
+	// Same hashes plus a new chapter: nothing is invalidated.
+	store.replaceChapters("raw", [hashed(1, "a"), hashed(2, "b"), hashed(3, "c"), hashed(4, "d")]);
+	expect(store.getAlignment()).toHaveLength(1);
+	expect(store.listTranslations("translate")).toHaveLength(3);
+
+	// Chapter 2 changed and chapter 3 is gone.
+	store.replaceChapters("raw", [hashed(1, "a"), hashed(2, "B")]);
+	expect(store.listNotes().map((n) => n.rawIndex)).toEqual([1]);
+	expect(store.listTranslations("translate").map((t) => t.rawIndex)).toEqual([1]);
+	expect(store.listTranslations("eval").map((t) => t.rawIndex)).toEqual([1]);
+	expect(store.getAlignment()).toEqual([]);
+	expect(store.getMeta("learn:terms:1")).toBeNull();
+	expect(store.getMeta("holdout_raw_from")).toBe("3");
+	expect(store.spendByPurpose()).toEqual([
+		expect.objectContaining({ purpose: "translate", calls: 3 }),
+	]);
+
+	// A changed human chapter invalidates the alignment but no raw chapter's rows.
+	store.saveAlignment([{ ...group, method: "auto" }]);
+	store.replaceChapters("human", [hashed(1, "y", "human")]);
+	expect(store.getAlignment()).toEqual([]);
+	expect(store.listTranslations("translate")).toHaveLength(1);
 });
 
 test("alignment round-trips in order, including a null side", () => {

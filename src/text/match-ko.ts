@@ -1,7 +1,11 @@
 import { isHangul } from "./cjk.ts";
 import type { LangMatcher } from "./glossary.ts";
 
-/** Particles that may follow a Korean name (ARCHITECTURE section 10), longest first. */
+/**
+ * Particles that may follow a Korean name (ARCHITECTURE section 10), longest first.
+ * They are only skipped in the text; glossary terms keep their full form, because a
+ * name can end in a particle syllable (김민아, 지은).
+ */
 export const KOREAN_PARTICLES = [
 	"이라고",
 	"에게",
@@ -34,19 +38,6 @@ export const KOREAN_PARTICLES = [
 	"님",
 	"씨",
 ] as const;
-
-const MIN_STEM = 2;
-
-/** Strips one trailing particle, longest first, unless that leaves fewer than 2 syllables. */
-export function stripKoreanParticle(word: string): string {
-	const length = [...word].length;
-	for (const particle of KOREAN_PARTICLES) {
-		if (word.endsWith(particle) && length - particle.length >= MIN_STEM) {
-			return word.slice(0, -particle.length);
-		}
-	}
-	return word;
-}
 
 /**
  * Korean: a form matches at the start of a word, followed by a non-Hangul

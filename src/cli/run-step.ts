@@ -5,6 +5,7 @@ import type { Job, PauseReason, RunSnapshot, Step } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
 import type { ModelChoice } from "../core/types.ts";
 import type { EngineProvider } from "../engines/engine.ts";
+import { BudgetReached, budgetGuard } from "../knowledge/index.ts";
 import { createRunController } from "../run/controller.ts";
 import { type CliContext, formatUsd, print, warn } from "./context.ts";
 import { attachControls } from "./controls.ts";
@@ -36,9 +37,11 @@ const MAX_ATTEMPTS = 2;
  * Records a run, builds the step for it (`build` gets the run id and an engine
  * provider that meters cache use), and drives it with the controller, the
  * status line and the controls. Budget is the novel's total: spend before
- * this run counts. `step.finish` runs only when the controller finishes.
- * Without a TTY nobody can resume, so a pause ends the run as `paused`. A
- * budget raised with `b` is saved to tsuzuki.json.
+ * this run counts. `step.finish` runs only when the controller finishes; its
+ * paid calls go through `budgetGuard`, a call the budget cannot cover ends
+ * the run `paused` with reason budget, and their spend is added to the
+ * outcome's totals. Without a TTY nobody can resume, so a pause ends the run
+ * as `paused`. A budget raised with `b` is saved to tsuzuki.json.
  */
 export async function runStep<J extends Job>(
 	build: (runId: number, engines: EngineProvider) => Step<J>,
@@ -50,7 +53,9 @@ export async function runStep<J extends Job>(
 	let outcome: StepOutcome | null = null;
 	try {
 		const meter = { cacheRead: 0, prompt: 0, estimate: false };
-		const engines: EngineProvider = (id) => {
+		// Null while the controller runs, since it guards the jobs; the budget once `finish` runs.
+		let finishBudget: number | null = null;
+		const metered: EngineProvider = (id) => {
 			const availability = cli.engines(id);
 			if (availability.kind === "unavailable") return availability;
 			const { engine } = availability;
@@ -69,6 +74,7 @@ export async function runStep<J extends Job>(
 				},
 			};
 		};
+		const engines = budgetGuard(metered, store, () => finishBudget);
 
 		const step = build(runId, engines);
 		const estimateBefore = store.spendByPurpose().some((row) => row.hasEstimate);
@@ -78,6 +84,7 @@ export async function runStep<J extends Job>(
 			concurrency: context.concurrency,
 			budgetUsd: workspace.config.budgetUsd,
 			spentBeforeUsd: store.totalSpendUsd(),
+			recordedSpendUsd: () => store.totalSpendUsd(),
 			primeFirst: step.primeFirst,
 			maxAttempts: MAX_ATTEMPTS,
 		});
@@ -145,7 +152,22 @@ export async function runStep<J extends Job>(
 		if (final.budgetUsd !== workspace.config.budgetUsd) {
 			workspace.saveConfig({ ...workspace.config, budgetUsd: final.budgetUsd });
 		}
-		if (final.state.kind === "finished") await step.finish?.(new AbortController().signal);
+		if (final.state.kind === "finished" && step.finish) {
+			finishBudget = final.budgetUsd;
+			const before = store.totalSpendUsd();
+			try {
+				await step.finish(new AbortController().signal);
+			} catch (error) {
+				if (!(error instanceof BudgetReached)) throw error;
+				pausedFor = { kind: "budget", spentUsd: error.spentUsd, budgetUsd: error.budgetUsd };
+			}
+			const extra = store.totalSpendUsd() - before;
+			final = {
+				...final,
+				spentUsd: final.spentUsd + extra,
+				runSpentUsd: final.runSpentUsd + extra,
+			};
+		}
 		rebuild();
 		await rebuilds;
 

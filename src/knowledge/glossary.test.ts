@@ -81,6 +81,18 @@ describe("mergeTerms", () => {
 		]);
 	});
 
+	test("a Korean name is not folded into a shorter name rendered differently", () => {
+		const glossary = mergeTerms(
+			[...seen(term("김민아", "Kim Mina"), 1, 2), ...seen(term("김민", "Kim Min"), 3, 4)],
+			empty("ko"),
+			"human",
+		);
+		expect(glossary.entries.map((e) => [e.source, e.rendering, e.chapterCount])).toEqual([
+			["김민", "Kim Min", 2],
+			["김민아", "Kim Mina", 2],
+		]);
+	});
+
 	test("never alters an existing manual or locked entry", () => {
 		const manual = entry("王明", { status: "provisional", origin: "manual" });
 		const locked = entry("青云宗", { type: "organization", gender: "unknown" });

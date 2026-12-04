@@ -34,12 +34,6 @@ export function holdoutRawIndexes(store: Store): number[] {
 		);
 }
 
-/** The aligned group that contains a raw chapter, when it has a human side. */
-export function humanGroupOf(alignment: AlignmentGroup[], rawIndex: number) {
-	return alignment.find((g) => g.raw && g.human && g.raw.from <= rawIndex && rawIndex <= g.raw.to)
-		?.human;
-}
-
 /** Inclusive integer range; empty when `to < from`. */
 export function rangeOf(from: number, to: number): number[] {
 	return Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => from + i);

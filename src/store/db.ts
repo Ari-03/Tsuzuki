@@ -11,6 +11,7 @@ import type {
 	ContentFlags,
 	EngineId,
 	LedgerEntry,
+	ModelChoice,
 	Purpose,
 	QcFinding,
 	Side,
@@ -50,7 +51,8 @@ CREATE TABLE IF NOT EXISTS translations (
   raw_idx INTEGER NOT NULL, purpose TEXT NOT NULL,
   is_current INTEGER NOT NULL, run_id INTEGER NOT NULL REFERENCES runs(id),
   status TEXT NOT NULL,
-  engine TEXT NOT NULL, model TEXT NOT NULL, attempts INTEGER NOT NULL,
+  engine TEXT NOT NULL, model TEXT NOT NULL, requested_json TEXT NOT NULL,
+  attempts INTEGER NOT NULL,
   text TEXT,
   detail_json TEXT NOT NULL,
   usage_json TEXT NOT NULL, cost_usd REAL NOT NULL, cost_is_estimate INTEGER NOT NULL,
@@ -103,6 +105,7 @@ type TranslationRow = {
 	status: TranslationStatus;
 	engine: EngineId;
 	model: string;
+	requested_json: string;
 	attempts: number;
 	text: string | null;
 	detail_json: string;
@@ -204,7 +207,33 @@ function createStore(db: Database): Store {
 	return {
 		close: () => db.close(),
 
+		// Chapters that existed before with another hash, or are gone, invalidate what was
+		// derived from them: the alignment and learned terms, and for raw chapters their notes
+		// and current translations (older rows and the ledger are kept). New chapters invalidate nothing.
 		replaceChapters: db.transaction((side: Side, chapters: Chapter[]) => {
+			const incoming = new Map(chapters.map((c) => [c.index, c.sha256]));
+			const changed = db
+				.query<{ idx: number; sha256: string }, Bindings>(
+					"SELECT idx, sha256 FROM chapters WHERE side = $side",
+				)
+				.all({ side })
+				.filter((row) => incoming.get(row.idx) !== row.sha256)
+				.map((row) => row.idx);
+			if (changed.length > 0) {
+				db.run("DELETE FROM alignment");
+				db.run("DELETE FROM meta WHERE key LIKE 'learn:terms:%'");
+			}
+			if (side === "raw") {
+				for (const rawIdx of changed) {
+					exec("DELETE FROM chapter_notes WHERE raw_idx = $rawIdx", { rawIdx });
+					exec(
+						"UPDATE translations SET is_current = 0 WHERE raw_idx = $rawIdx AND is_current = 1",
+						{
+							rawIdx,
+						},
+					);
+				}
+			}
 			exec("DELETE FROM chapters WHERE side = $side", { side });
 			const insert = db.query<unknown, Bindings>(
 				`INSERT INTO chapters (side, idx, title, text, char_count, source_ref, sha256)
@@ -323,9 +352,10 @@ function createStore(db: Database): Store {
 			);
 			exec(
 				`INSERT INTO translations (raw_idx, purpose, is_current, run_id, status, engine, model,
-				   attempts, text, detail_json, usage_json, cost_usd, cost_is_estimate, created_at)
+				   requested_json, attempts, text, detail_json, usage_json, cost_usd, cost_is_estimate,
+				   created_at)
 				 VALUES ($rawIdx, $purpose, 1, $runId, $status, $engine, $model,
-				   $attempts, $text, $detail, $usage, $costUsd, $costIsEstimate, $createdAt)`,
+				   $requested, $attempts, $text, $detail, $usage, $costUsd, $costIsEstimate, $createdAt)`,
 				{
 					rawIdx: t.rawIndex,
 					purpose: t.purpose,
@@ -333,6 +363,7 @@ function createStore(db: Database): Store {
 					status: t.status,
 					engine: t.engine,
 					model: t.model,
+					requested: JSON.stringify(t.requested),
 					attempts: t.attempts,
 					text,
 					detail: JSON.stringify(detail),
@@ -484,12 +515,14 @@ function splitTranslation(t: Translation) {
 // Rebuilds a Translation from its row. detail_json was written by splitTranslation.
 function toTranslation(row: TranslationRow): Translation {
 	const usage: Usage = JSON.parse(row.usage_json);
+	const requested: ModelChoice = JSON.parse(row.requested_json);
 	const base = {
 		rawIndex: row.raw_idx,
 		purpose: row.purpose,
 		runId: row.run_id,
 		engine: row.engine,
 		model: row.model,
+		requested,
 		attempts: row.attempts,
 		usage,
 		costUsd: row.cost_usd,

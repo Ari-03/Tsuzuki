@@ -80,7 +80,7 @@ export type Gender = "male" | "female" | "other" | "unknown";
 
 /** A term as a model reports it for one chapter (learn and prepass output). */
 export type Term = {
-	/** Source-language form with particles stripped and ruby removed. */
+	/** Source-language form with ruby removed (Korean particles are not stripped). */
 	source: string;
 	rendering: string;
 	type: TermType;
@@ -208,6 +208,12 @@ type TranslationBase = {
 	/** Engine and model that produced the stored result (the fallback, if it was used). */
 	engine: EngineId;
 	model: string;
+	/**
+	 * The primary choice the chapter was requested with, before any fallback.
+	 * Eval identifies a configuration by this, so changing effort or thinking reruns it
+	 * and a fallback answer still counts as done for the requested configuration.
+	 */
+	requested: ModelChoice;
 	/** Engine calls made for this chapter in this run, including a fallback. */
 	attempts: number;
 	/** Summed over all attempts. */

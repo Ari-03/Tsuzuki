@@ -47,10 +47,13 @@ type Settled = { ok: true; result: JobResult } | { ok: false; error: unknown };
 
 /**
  * Builds a controller over `options.jobs`. Nothing runs until `start()`.
+ * `recordedSpendUsd` reads the novel's recorded spend (the ledger total) live,
+ * so a call counts as soon as it is saved, even when its job then fails;
+ * without it the controller adds up what finished workers report.
  * `clock` replaces real time in tests.
  */
 export function createRunController<J extends Job>(
-	options: RunOptions<J>,
+	options: RunOptions<J> & { recordedSpendUsd?: () => number },
 	clock: RunClock = REAL_CLOCK,
 ): RunController {
 	type Entry = { job: J; attempts: number; requeues: number };
@@ -68,7 +71,7 @@ export function createRunController<J extends Job>(
 	let budgetUsd = options.budgetUsd;
 	let concurrency = Math.max(1, Math.floor(options.concurrency));
 	let effective = concurrency;
-	let runSpentUsd = 0;
+	let reportedUsd = 0;
 	let resultCount = 0;
 	let primed = !options.primeFirst;
 	let cooldownUntil = 0;
@@ -76,8 +79,10 @@ export function createRunController<J extends Job>(
 	let streak = 0;
 	let startedAt = 0;
 
-	const spentUsd = () => options.spentBeforeUsd + runSpentUsd;
-	const avgCostUsd = () => (resultCount > 0 ? runSpentUsd / resultCount : null);
+	const spentUsd = options.recordedSpendUsd ?? (() => options.spentBeforeUsd + reportedUsd);
+	const runSpentUsd = () => spentUsd() - options.spentBeforeUsd;
+	// This run's spend, failed jobs' calls included, per finished job.
+	const avgCostUsd = () => (resultCount > 0 ? runSpentUsd() / resultCount : null);
 	const reserveFor = (job: J) => RESERVE_FACTOR * Math.max(job.estimateUsd, avgCostUsd() ?? 0);
 
 	const snapshot = (): RunSnapshot => {
@@ -93,7 +98,7 @@ export function createRunController<J extends Job>(
 			inFlight: flights.size,
 			...counts,
 			spentUsd: spentUsd(),
-			runSpentUsd,
+			runSpentUsd: runSpentUsd(),
 			budgetUsd,
 			avgCostUsd: avg,
 			projectedUsd: spentUsd() + remaining,
@@ -174,8 +179,9 @@ export function createRunController<J extends Job>(
 	};
 
 	const settle = (flight: Flight, settled: Settled) => {
-		// Stop discards whatever an aborted job produced; it stays pending in the database.
-		if (flight.abort.signal.aborted) {
+		// A worker that resolved has committed its result, so it counts even after a stop.
+		// Stop discards only an aborted job that failed; it stays pending in the database.
+		if (!settled.ok && flight.abort.signal.aborted) {
 			counts.aborted += 1;
 			return;
 		}
@@ -183,7 +189,7 @@ export function createRunController<J extends Job>(
 			const { result } = settled;
 			primed = true;
 			streak = 0;
-			runSpentUsd += result.costUsd;
+			reportedUsd += result.costUsd;
 			resultCount += 1;
 			counts[result.mark] += 1;
 			effective = Math.min(concurrency, effective + 1);
@@ -215,7 +221,8 @@ export function createRunController<J extends Job>(
 		}
 		entry.attempts += 1;
 		if (entry.attempts < options.maxAttempts) {
-			queue.push(entry);
+			// Retry ahead of untouched jobs, so a systematic error fails jobs one at a time.
+			queue.unshift(entry);
 			return;
 		}
 		fail(message);

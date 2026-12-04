@@ -1,7 +1,7 @@
 // `tsuzuki align`: pair raw and human chapters, optionally checked by the cheap model.
 
 import type { AlignmentGroup, ChapterRange } from "../../core/types.ts";
-import { type AlignOverride, align } from "../../knowledge/index.ts";
+import { type AlignOverride, align, budgetGuard } from "../../knowledge/index.ts";
 import { type Command, parseFlags, print, UsageError, withWorkspace } from "../context.ts";
 
 const OVERRIDE = /^raw:(\d+)(?:-(\d+))?=human:(\d+)(?:-(\d+))?$/;
@@ -32,6 +32,7 @@ export const alignCommand: Command = {
 Pairs raw and human chapters by length and chapter numbers. Free unless --verify is given.
 
   --verify            Ask the cheap model whether weak groups and the last group match
+                      (stops checking when budgetUsd in tsuzuki.json is reached)
   --set <override>    Set a group by hand, e.g. --set raw:112=human:118-119 (repeatable)
   --show              Print every group`,
 	async run(args, cli) {
@@ -56,20 +57,30 @@ Pairs raw and human chapters by length and chapter numbers. Free unless --verify
 					verify:
 						runId === null
 							? null
-							: { engines: cli.engines, runId, signal: new AbortController().signal },
+							: {
+									engines: budgetGuard(cli.engines, store, () => workspace.config.budgetUsd),
+									runId,
+									signal: new AbortController().signal,
+								},
 				});
 				if (runId !== null) store.endRun(runId, "finished");
 			} catch (error) {
 				if (runId !== null) store.endRun(runId, "error");
 				throw error;
 			}
-			const { groups, weak, firstUntranslatedRaw } = result;
+			const { groups, weak, firstUntranslatedRaw, unverified } = result;
 			const paired = groups.filter((g) => g.raw && g.human).length;
 			print(cli, `${groups.length} groups, ${paired} with both sides.`);
 			if (values.show) for (const g of groups) print(cli, `  ${describe(g)}`);
 			if (weak.length > 0) {
 				print(cli, `${weak.length} low-confidence groups (check them, fix with --set):`);
 				for (const g of weak) print(cli, `  ${describe(g)}`);
+			}
+			if (unverified > 0) {
+				print(
+					cli,
+					`Budget reached: ${unverified} groups were not checked. Raise budgetUsd in tsuzuki.json and run \`tsuzuki align --verify\` again.`,
+				);
 			}
 			print(cli, `Translation starts at raw chapter ${firstUntranslatedRaw}.`);
 			print(cli, "Next: tsuzuki learn");

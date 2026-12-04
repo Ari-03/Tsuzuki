@@ -51,7 +51,11 @@ export type RunRecord = {
 export interface Store {
 	close(): void;
 
-	/** Replaces every chapter on one side. Used by import. */
+	/**
+	 * Replaces every chapter on one side. Used by import. A chapter whose hash
+	 * changed or that is gone invalidates the alignment, learned terms, and (raw)
+	 * its notes and current translations; the ledger is kept.
+	 */
 	replaceChapters(side: Side, chapters: Chapter[]): void;
 	chapterCount(side: Side): number;
 	getChapter(side: Side, index: number): Chapter | null;

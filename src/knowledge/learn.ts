@@ -2,6 +2,7 @@
 // then glossary, style guide, examples, voices and length ratio in `finish`
 // (ARCHITECTURE section 4). The holdout never reaches the engine.
 
+import { createHash } from "node:crypto";
 import type { Job, Step } from "../core/run.ts";
 import type { Store, Workspace } from "../core/store.ts";
 import type {
@@ -64,12 +65,16 @@ export function termsKey(rawFrom: number): string {
 }
 
 /**
- * Builds the learn step. Records `meta.holdout_raw_from` (with no holdout,
- * the raw chapter after the last pair). Jobs are the paired groups wholly
- * before the holdout whose terms are not stored yet, so a rerun resumes.
- * `finish` merges all stored terms into the glossary, makes one style-guide
- * call and one voices call on the translate model, and saves `learned/`.
- * Throws when an engine is unavailable or there is nothing to learn from.
+ * Builds the learn step. Jobs are the paired groups wholly before the
+ * holdout whose terms are not stored yet, so a rerun resumes. `finish`
+ * merges all stored terms into the glossary, makes one style-guide call and
+ * one voices call on the translate model, saves `learned/`, and then records
+ * `meta.holdout_raw_from` (with no holdout, the raw chapter after the last
+ * pair), so the meta always names the split the saved glossary was built
+ * for. When that split changed, human-origin entries are rebuilt from the
+ * current training groups instead of merged into, keeping manual and
+ * prepass entries. Throws when an engine is unavailable or there is nothing
+ * to learn from.
  */
 export function learnStep(
 	workspace: Workspace,
@@ -89,8 +94,7 @@ export function learnStep(
 		);
 	}
 	const training = start === null ? paired : paired.filter((g) => g.raw.to < start);
-	const afterPairs = Math.max(...paired.map((g) => g.raw.to)) + 1;
-	store.setMeta("holdout_raw_from", String(start ?? afterPairs));
+	const holdoutFrom = String(start ?? Math.max(...paired.map((g) => g.raw.to)) + 1);
 
 	const lang = config.book.sourceLang;
 	const prefix = termsInstructions(LANGUAGE[lang]);
@@ -152,9 +156,14 @@ export function learnStep(
 			const observations = training.flatMap((g) =>
 				storedTerms(store, g.raw.from).map((term) => ({ term, rawIndex: g.raw.from })),
 			);
+			// Human entries built for another split may carry chapters now held out: rebuild them.
+			const existing = workspace.loadLearned()?.glossary ?? emptyGlossary(lang);
+			const splitChanged = store.getMeta("holdout_raw_from") !== holdoutFrom;
 			const glossary = mergeTerms(
 				observations,
-				workspace.loadLearned()?.glossary ?? emptyGlossary(lang),
+				splitChanged
+					? { ...existing, entries: existing.entries.filter((e) => e.origin !== "human") }
+					: existing,
 				"human",
 			);
 			const call = callFor(translate, store, config, runId, signal);
@@ -167,6 +176,7 @@ export function learnStep(
 				voices,
 				lengthRatio: measureLengthRatio(training, sumChars),
 			});
+			store.setMeta("holdout_raw_from", holdoutFrom);
 		},
 	};
 }
@@ -189,6 +199,7 @@ type Call = <T>(
 ) => Promise<T>;
 
 // One structured call on the translate choice, booked in the ledger under purpose `learn`.
+// The parsed reply is kept in meta under a hash of model and prompt, so a resume skips it.
 function callFor(
 	engine: Engine,
 	store: Store,
@@ -197,6 +208,13 @@ function callFor(
 	signal: AbortSignal,
 ): Call {
 	return async (prefix, body, json, isValid) => {
+		const hash = createHash("sha256").update(`${config.translate.model}\n${prefix}\n${body}`);
+		const key = `learn:reply:${hash.digest("hex")}`;
+		const saved = store.getMeta(key);
+		if (saved !== null) {
+			const value: unknown = JSON.parse(saved);
+			if (isValid(value)) return value;
+		}
 		const result = await engine.complete(
 			requestFor(config.translate, {
 				purpose: "learn",
@@ -209,7 +227,9 @@ function callFor(
 			signal,
 		);
 		store.addLedger([ledgerEntry(result, { runId, purpose: "learn", rawIndex: null })]);
-		return parseJsonReply(result, isValid);
+		const reply = parseJsonReply(result, isValid);
+		store.setMeta(key, JSON.stringify(reply));
+		return reply;
 	};
 }
 

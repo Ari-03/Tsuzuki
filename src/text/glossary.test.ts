@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Glossary, GlossaryEntry, SourceLang } from "../core/types.ts";
-import { matchGlossary, normalizeTerm, stripKoreanParticle } from "./index.ts";
+import { matchGlossary, normalizeTerm } from "./index.ts";
 
 function entry(source: string, extra: Partial<GlossaryEntry> = {}): GlossaryEntry {
 	return {
@@ -41,11 +41,10 @@ describe("Korean", () => {
 		expect(counts("철수레 왔다", g)).toEqual([]);
 		expect(counts("김철수가 왔다", g)).toEqual([]);
 	});
-	test("stripKoreanParticle", () => {
-		expect(stripKoreanParticle("영희는")).toBe("영희");
-		expect(stripKoreanParticle("철수에게")).toBe("철수");
-		expect(stripKoreanParticle("나는")).toBe("나는");
-		expect(normalizeTerm(" 영희는 ", "ko")).toBe("영희");
+	test("a name ending in a particle syllable keeps its full form", () => {
+		const key = normalizeTerm(" 김민아 ", "ko");
+		expect(key).toBe("김민아");
+		expect(counts("김민아는 웃었다.", glossary("ko", [entry(key)]))).toEqual([["김민아", 1]]);
 	});
 });
 

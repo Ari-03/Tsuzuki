@@ -1,7 +1,7 @@
 import type { Glossary, GlossaryEntry, GlossaryMatch, SourceLang } from "../core/types.ts";
 import { stripRuby } from "./cjk.ts";
 import { jaMatcher } from "./match-ja.ts";
-import { koMatcher, stripKoreanParticle } from "./match-ko.ts";
+import { koMatcher } from "./match-ko.ts";
 import { zhMatcher } from "./match-zh.ts";
 
 /** Per-language rules that the shared longest-first scanner applies. */
@@ -16,14 +16,16 @@ export type LangMatcher = {
 
 const MATCHERS: Record<SourceLang, LangMatcher> = { zh: zhMatcher, ko: koMatcher, ja: jaMatcher };
 
-/** Normalizes a source term into a glossary key: trim, NFC, then ruby (ja) or particle (ko) removal. */
+/**
+ * Normalizes a source term into a glossary key: trim, NFC, then ruby removal (ja).
+ * Korean particles are not stripped: that would shorten names like 김민아 to 김민.
+ */
 export function normalizeTerm(source: string, lang: SourceLang): string {
 	const base = source.normalize("NFC").trim();
 	switch (lang) {
 		case "ja":
 			return stripRuby(base).trim();
 		case "ko":
-			return stripKoreanParticle(base);
 		case "zh":
 			return base;
 	}

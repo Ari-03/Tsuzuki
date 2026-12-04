@@ -7,7 +7,7 @@ import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import type { EngineProvider, EngineResult } from "../engines/engine.ts";
 import { alignChapters } from "../text/index.ts";
 import { isSameReply, SAME_SCHEMA } from "./schemas.ts";
-import { engineFor, isPaired, LANGUAGE, rangeLabel, rangeText } from "./shared.ts";
+import { BudgetReached, engineFor, isPaired, LANGUAGE, rangeLabel, rangeText } from "./shared.ts";
 
 /** Groups below this confidence are listed for review and checked by `--verify`. */
 export const WEAK_CONFIDENCE = 0.6;
@@ -30,12 +30,20 @@ export type AlignOptions = {
  * checks the weakest groups (at most 30) and the last paired group: a yes
  * marks a group `verified` with confidence at least 0.9; a no leaves it, and
  * it stays in `weak`. `firstUntranslatedRaw` is the raw chapter after the last
- * group that has a human side, where translation starts.
+ * group that has a human side, where translation starts. A check the
+ * budget cannot cover (BudgetReached from a `budgetGuard` provider) ends
+ * verifying: the rest stay unchecked, counted in `unverified`, and the
+ * alignment is still saved.
  */
 export async function align(
 	workspace: Workspace,
 	options: AlignOptions,
-): Promise<{ groups: AlignmentGroup[]; weak: AlignmentGroup[]; firstUntranslatedRaw: number }> {
+): Promise<{
+	groups: AlignmentGroup[];
+	weak: AlignmentGroup[];
+	firstUntranslatedRaw: number;
+	unverified: number;
+}> {
 	const { store, config } = workspace;
 	const engine = options.verify ? engineFor(options.verify.engines, config.cheap) : null;
 	const counts = { raw: store.chapterCount("raw"), human: store.chapterCount("human") };
@@ -47,6 +55,7 @@ export async function align(
 	}
 
 	const rejected = new Set<AlignmentGroup>();
+	let unverified = 0;
 	if (options.verify && engine) {
 		const { runId, signal } = options.verify;
 		const paired = groups.filter(isPaired).filter((g) => g.method === "auto");
@@ -55,25 +64,37 @@ export async function align(
 			.sort((a, b) => a.confidence - b.confidence)
 			.slice(0, MAX_VERIFIED);
 		const last = groups.filter(isPaired).at(-1);
-		const toCheck = new Set(last?.method === "auto" ? [...weakest, last] : weakest);
-		for (const group of toCheck) {
-			const result = await engine.complete(
-				requestFor(config.cheap, {
-					purpose: "align",
-					prefix: verifyInstructions(LANGUAGE[config.book.sourceLang]),
-					body: [
-						excerpt(`Source chapters ${rangeLabel(group.raw)}`, rangeText(store, "raw", group.raw)),
-						excerpt(
-							`Translation chapters ${rangeLabel(group.human)}`,
-							rangeText(store, "human", group.human),
-						),
-					].join("\n\n"),
-					json: SAME_SCHEMA,
-					maxOutputTokens: config.maxOutputTokens,
-					cacheTtl: config.cacheTtl,
-				}),
-				signal,
-			);
+		const toCheck = [...new Set(last?.method === "auto" ? [...weakest, last] : weakest)];
+		for (const [i, group] of toCheck.entries()) {
+			const result = await engine
+				.complete(
+					requestFor(config.cheap, {
+						purpose: "align",
+						prefix: verifyInstructions(LANGUAGE[config.book.sourceLang]),
+						body: [
+							excerpt(
+								`Source chapters ${rangeLabel(group.raw)}`,
+								rangeText(store, "raw", group.raw),
+							),
+							excerpt(
+								`Translation chapters ${rangeLabel(group.human)}`,
+								rangeText(store, "human", group.human),
+							),
+						].join("\n\n"),
+						json: SAME_SCHEMA,
+						maxOutputTokens: config.maxOutputTokens,
+						cacheTtl: config.cacheTtl,
+					}),
+					signal,
+				)
+				.catch((error: unknown) => {
+					if (error instanceof BudgetReached) return null;
+					throw error;
+				});
+			if (result === null) {
+				unverified = toCheck.length - i;
+				break;
+			}
 			store.addLedger([ledgerEntry(result, { runId, purpose: "align", rawIndex: group.raw.from })]);
 			if (sameEvents(result)) {
 				const verified: AlignmentGroup = {
@@ -93,7 +114,7 @@ export async function align(
 		(g) => g.method === "auto" && (g.confidence < WEAK_CONFIDENCE || rejected.has(g)),
 	);
 	const lastRaw = Math.max(0, ...groups.filter(isPaired).map((g) => g.raw.to));
-	return { groups, weak, firstUntranslatedRaw: lastRaw + 1 };
+	return { groups, weak, firstUntranslatedRaw: lastRaw + 1, unverified };
 }
 
 // A reply that is not a clean `{ same }` counts as "not confirmed"; the call is already in the ledger.

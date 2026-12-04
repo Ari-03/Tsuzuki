@@ -1,4 +1,5 @@
-// Small helpers shared by align, learn and prepass.
+// Small helpers shared by align, learn and prepass, and the budget guard
+// for paid calls made outside the run controller.
 
 import { costUsd, type ModelId } from "../core/pricing.ts";
 import type { Store } from "../core/store.ts";
@@ -11,7 +12,7 @@ import {
 	type SourceLang,
 	ZERO_USAGE,
 } from "../core/types.ts";
-import type { Engine, EngineProvider } from "../engines/engine.ts";
+import type { Engine, EngineProvider, EngineRequest } from "../engines/engine.ts";
 
 /** English names of the source languages, for prompts. */
 export const LANGUAGE: Record<SourceLang, string> = {
@@ -59,6 +60,58 @@ export function estimateUsd(
 		),
 		output: Math.ceil((1.3 * parts.sourceChars * parts.lengthRatio) / CHARS_PER_TOKEN),
 	});
+}
+
+/** Thrown by a budget-guarded engine instead of starting a call the budget cannot cover. */
+export class BudgetReached extends Error {
+	constructor(
+		readonly spentUsd: number,
+		readonly budgetUsd: number,
+	) {
+		super(`Budget reached: $${spentUsd.toFixed(4)} of $${budgetUsd.toFixed(2)} spent`);
+	}
+}
+
+/**
+ * Wraps `engines` for paid calls the run controller does not dispatch (align
+ * --verify, learn's style and voices calls, the eval judge). A call starts
+ * only when the novel's recorded spend plus 1.5 times its estimate (all
+ * prompt text as uncached input, a reply a quarter that long) stays within
+ * `budgetUsd()`; otherwise it rejects with BudgetReached. Null means no
+ * budget. Callers book each answered call in the ledger before the next one.
+ */
+export function budgetGuard(
+	engines: EngineProvider,
+	store: Store,
+	budgetUsd: () => number | null,
+): EngineProvider {
+	const estimate = (request: EngineRequest) => {
+		const input = Math.ceil((request.prefix.length + request.body.length) / CHARS_PER_TOKEN);
+		return costUsd(request.model, {
+			...ZERO_USAGE,
+			inputUncached: input,
+			output: Math.min(request.maxOutputTokens, Math.ceil(input / 4)),
+		});
+	};
+	return (id) => {
+		const availability = engines(id);
+		if (availability.kind === "unavailable") return availability;
+		const { engine } = availability;
+		return {
+			kind: "ready",
+			engine: {
+				id: engine.id,
+				async complete(request, signal) {
+					const budget = budgetUsd();
+					const spent = store.totalSpendUsd();
+					if (budget !== null && spent + 1.5 * estimate(request) > budget) {
+						throw new BudgetReached(spent, budget);
+					}
+					return engine.complete(request, signal);
+				},
+			},
+		};
+	};
 }
 
 /** The text of a run of chapters on one side, joined by blank lines. */

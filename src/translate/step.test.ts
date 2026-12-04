@@ -1,14 +1,21 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Step } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
-import type { NovelConfig, SourceLang } from "../core/types.ts";
+import type { AlignmentGroup, NovelConfig, SourceLang } from "../core/types.ts";
 import type { EngineRequest } from "../engines/engine.ts";
 import { createFakeEngine, type FakeReply } from "../engines/fake.ts";
 import { createRunController } from "../run/controller.ts";
 import { type ChapterJob, translateStep, writeEvalReport } from "./index.ts";
-import { chapterInBody, cleanTranslation, makeBook, providerOf, TERMS } from "./test-book.ts";
+import {
+	chapterInBody,
+	cleanTranslation,
+	makeBook,
+	providerOf,
+	rawChapter,
+	TERMS,
+} from "./test-book.ts";
 
 const signal = new AbortController().signal;
 const cleanups: (() => void)[] = [];
@@ -23,6 +30,8 @@ function book(
 		human: number;
 		holdoutFrom?: number;
 		config?: (c: NovelConfig) => NovelConfig;
+		withoutNotes?: number[];
+		alignment?: AlignmentGroup[];
 	},
 ) {
 	const { ws, cleanup } = makeBook(lang, options);
@@ -188,6 +197,42 @@ describe("refusals", () => {
 		expect(fallback.calls).toHaveLength(1);
 	});
 
+	test("a refusal that names minors is saved blocked with its cost and no fallback", async () => {
+		const ws = book("ko", { raw: 4, human: 3 });
+		const primary = primaryFake("ko", () => ({
+			kind: "refusal",
+			category: "Sexual content involving MINORS",
+		}));
+		const fallback = fallbackFake("ko");
+		const { result, saved } = await runFirst(
+			ws,
+			translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws)),
+		);
+		expect(result.mark).toBe("blocked");
+		expect(saved?.status).toBe("blocked");
+		expect(fallback.calls).toHaveLength(0);
+		expect(saved?.attempts).toBe(1);
+		expect(result.costUsd).toBeGreaterThan(0);
+		expect(result.costUsd).toBeCloseTo(ws.store.totalSpendUsd(), 12);
+	});
+
+	test("an OpenAI primary does not fall back to the same OpenAI engine", async () => {
+		const ws = book("zh", { raw: 4, human: 3 });
+		const primary = fallbackFake("zh", () => ({ kind: "refusal" }));
+		const step = translateStep(ws, providerOf(primary), 1, {
+			...translateOptions(ws),
+			choice: {
+				engine: "openai-api",
+				model: "gpt-6.2-sol",
+				effort: "medium",
+				thinking: "adaptive",
+			},
+		});
+		const { saved } = await runFirst(ws, step);
+		expect(saved?.status).toBe("refused");
+		expect(primary.calls).toHaveLength(1);
+	});
+
 	test("a chapter flagged minorsInSexualContent is blocked without any engine call", async () => {
 		const ws = book("ko", { raw: 4, human: 3 });
 		ws.store.saveNotes({
@@ -231,6 +276,65 @@ describe("job lists", () => {
 		expect(clean.calls[0]?.body).toContain("The last attempt had these problems");
 		expect(clean.calls[0]?.body).toContain("untranslated text left in the output: 王明");
 		expect(saved?.status).toBe("done");
+	});
+
+	test("chapters without prepass notes are not jobs and are listed in needsPrepass", () => {
+		const ws = book("zh", { raw: 6, human: 3, holdoutFrom: 2, withoutNotes: [2, 5] });
+		const engines = providerOf(primaryFake("zh"));
+		const step = translateStep(ws, engines, 1, translateOptions(ws));
+		expect(step.jobs.map((j) => j.rawIndex)).toEqual([4, 6]);
+		expect(step.needsPrepass).toEqual([5]);
+		const evalStep = translateStep(ws, engines, 1, { ...translateOptions(ws), purpose: "eval" });
+		expect(evalStep.jobs.map((j) => j.rawIndex)).toEqual([3]);
+		expect(evalStep.needsPrepass).toEqual([2]);
+	});
+
+	test("a blocked or unchecked previous chapter sends neither its tail nor its summary", async () => {
+		const ws = book("zh", { raw: 6, human: 3, withoutNotes: [5] });
+		ws.store.saveNotes({
+			rawIndex: 3,
+			summary: "Summary of the blocked chapter.",
+			terms: [],
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+			model: "claude-haiku-5-5",
+		});
+		const primary = primaryFake("zh");
+		const step = translateStep(ws, providerOf(primary), 1, translateOptions(ws));
+		expect(step.jobs.map((j) => j.rawIndex)).toEqual([4, 6]);
+		for (const job of step.jobs) await step.worker(job, signal);
+		const [four, six] = primary.calls.map((c) => c.body);
+		expect(four).not.toContain("Summary of the blocked chapter.");
+		expect(four).not.toContain("End of the previous chapter");
+		expect(four).toContain("Summary of chapter 2.");
+		expect(six).not.toContain("End of the previous chapter");
+		expect(six).toContain("Summary of chapter 4.");
+	});
+
+	test("a failed chapter file write still completes the saved chapter", async () => {
+		const ws = book("zh", { raw: 4, human: 3 });
+		rmSync(ws.paths.chaptersDir, { recursive: true, force: true });
+		writeFileSync(ws.paths.chaptersDir, "not a directory");
+		const { result, saved } = await runFirst(
+			ws,
+			translateStep(ws, providerOf(primaryFake("zh")), 1, translateOptions(ws)),
+		);
+		expect(result.mark).toBe("done");
+		expect(saved?.status).toBe("done");
+	});
+
+	test("eval pending rows follow the requested choice, not the answering engine", async () => {
+		const ws = book("ja", { raw: 5, human: 4, holdoutFrom: 4 });
+		const primary = primaryFake("ja", () => ({ kind: "refusal" }));
+		const engines = providerOf(primary, fallbackFake("ja"));
+		const evalOptions = { ...translateOptions(ws), purpose: "eval" as const };
+		const first = translateStep(ws, engines, 1, evalOptions);
+		for (const job of first.jobs) await first.worker(job, signal);
+		expect(ws.store.currentTranslation(4, "eval")?.engine).toBe("openai-api");
+		expect(translateStep(ws, engines, 2, evalOptions).jobs).toEqual([]);
+		const high = { ...ws.config.translate, effort: "high" as const };
+		const higher = translateStep(ws, engines, 2, { ...evalOptions, choice: high });
+		expect(higher.jobs.map((j) => j.rawIndex)).toEqual([4]);
+		expect((await writeEvalReport(ws, 2, { choice: high, judge: null })).rows).toEqual([]);
 	});
 
 	test("limit and range narrow the job list", () => {
@@ -278,7 +382,10 @@ describe("eval report", () => {
 
 	test("writes the report and side-by-side files with chrF, glossary adherence and projected cost", async () => {
 		const ws = await evaluated("zh");
-		const { reportPath, rows } = await writeEvalReport(ws, 1, { judge: null });
+		const { reportPath, rows } = await writeEvalReport(ws, 1, {
+			choice: ws.config.translate,
+			judge: null,
+		});
 		expect(rows.map((r) => r.rawIndex)).toEqual([4, 5]);
 		for (const row of rows) {
 			expect(row.chrF).toBeGreaterThan(0.5);
@@ -315,6 +422,7 @@ describe("eval report", () => {
 			}),
 		});
 		const { reportPath, rows } = await writeEvalReport(ws, 2, {
+			choice: ws.config.translate,
 			judge: {
 				engines: providerOf(judge),
 				choice: ws.config.fallback ?? ws.config.translate,
@@ -336,6 +444,72 @@ describe("eval report", () => {
 		expect(report).toContain("4 / 5 / 3");
 		expect(report).toContain("name shortened");
 	});
+});
+
+test("two raw chapters aligned to one human chapter are scored and judged once as a group", async () => {
+	const group = (raw: [number, number], human: number): AlignmentGroup => ({
+		raw: { from: raw[0], to: raw[1] },
+		human: { from: human, to: human },
+		confidence: 1,
+		method: "auto",
+	});
+	const alignment = [group([1, 1], 1), group([2, 2], 2), group([3, 3], 3), group([4, 5], 4)];
+	const ws = book("zh", { raw: 5, human: 4, holdoutFrom: 4, alignment });
+	// The human chapter covers both raw chapters.
+	const both = [4, 5].map((i) => cleanTranslation("zh", rawChapter("zh", i).text, "x"));
+	ws.store.replaceChapters("human", [
+		...[1, 2, 3].flatMap((i) => {
+			const c = ws.store.getChapter("human", i);
+			return c ? [c] : [];
+		}),
+		{
+			side: "human",
+			index: 4,
+			title: "Chapter 4",
+			text: both.map((t) => t.replace(/^# x\n\n/, "")).join("\n\n"),
+			sourceRef: "human/4.txt",
+			sha256: "human-4-merged",
+		},
+	]);
+	ws.store.saveAlignment(alignment);
+	const step = translateStep(ws, providerOf(primaryFake("zh")), 1, {
+		...translateOptions(ws),
+		purpose: "eval",
+	});
+	for (const job of step.jobs) await step.worker(job, signal);
+	const judge = createFakeEngine({
+		id: "openai-api",
+		respond: () => ({
+			kind: "ok",
+			text: JSON.stringify({ accuracy: 5, fluency: 5, styleMatch: 5, mistranslations: [] }),
+		}),
+	});
+	const { rows } = await writeEvalReport(ws, 2, {
+		choice: ws.config.translate,
+		judge: {
+			engines: providerOf(judge),
+			choice: ws.config.fallback ?? ws.config.translate,
+			signal,
+		},
+	});
+	expect(rows.map((r) => r.rawIndex)).toEqual([4, 5]);
+	expect(judge.calls).toHaveLength(1);
+	expect(rows[0]?.chrF).toBeCloseTo(1, 5);
+	expect(rows[1]?.chrF).toBe(rows[0]?.chrF ?? -1);
+	expect(rows[0]?.lengthRatio).toBeCloseTo(1, 1);
+	expect(rows[0]?.costUsd).not.toBe(0);
+
+	// A resumed report reuses the saved verdict instead of paying the judge again.
+	const again = await writeEvalReport(ws, 3, {
+		choice: ws.config.translate,
+		judge: {
+			engines: providerOf(judge),
+			choice: ws.config.fallback ?? ws.config.translate,
+			signal,
+		},
+	});
+	expect(judge.calls).toHaveLength(1);
+	expect(again.rows[0]?.judge).toEqual(rows[0]?.judge ?? null);
 });
 
 test("the run controller drives translateStep over a 6-chapter book, and a second run has no jobs", async () => {

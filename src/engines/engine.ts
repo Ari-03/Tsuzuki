@@ -54,7 +54,7 @@ export type EngineResult = Billed &
  * - rate-limited, overloaded: the provider wants us to slow down.
  * - aborted: we cancelled it (stop).
  * - invalid-request: the provider rejected this request (bad parameter, prompt too long).
- * - transient: network or server error left after the SDK's own retries.
+ * - transient: network or server error left after the factory's own retries (withRetries).
  */
 export type EngineErrorKind =
 	| "credit-exhausted"

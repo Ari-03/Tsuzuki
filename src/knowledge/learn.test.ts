@@ -93,10 +93,10 @@ describe("learnStep", () => {
 			const runId = workspace.store.startRun("learn");
 			const step = learnStep(workspace, engines, runId, { holdout: HOLDOUT });
 
-			expect(workspace.store.getMeta("holdout_raw_from")).toBe("9");
 			expect(step.jobs).toHaveLength(CHAPTERS - HOLDOUT);
 			for (const job of step.jobs) expect(job.estimateUsd).toBeGreaterThan(0);
 			await runStep(step);
+			expect(workspace.store.getMeta("holdout_raw_from")).toBe("9");
 
 			expect(existsSync(workspace.paths.glossary)).toBe(true);
 			const learned = workspace.loadLearned();
@@ -153,6 +153,52 @@ describe("learnStep", () => {
 		const done = first.jobs.slice(0, 3).map((j) => j.id);
 		expect(second.jobs).toHaveLength(CHAPTERS - HOLDOUT - 3);
 		for (const job of second.jobs) expect(done).not.toContain(job.id);
+	});
+
+	test("a larger holdout rebuilds human entries without the chapters now held out", async () => {
+		const workspace = book("zh");
+		const { terms } = LANGUAGES.zh;
+		const late = { ...terms[0], source: "李华", rendering: "Li Hua", aliases: [] };
+		const base = responder("zh", verbatimExamples("zh"));
+		// Chapters 7 and 8 also name a character no other chapter has.
+		const { engines } = fakeProvider({
+			respond: (request) =>
+				request.json === TERMS_SCHEMA && /第[78]天/.test(request.body)
+					? { kind: "ok", text: JSON.stringify({ terms: [...terms, late] }) }
+					: base(request),
+		});
+		const learn = (holdout: number) =>
+			runStep(learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout }));
+		await learn(HOLDOUT);
+		expect(workspace.loadLearned()?.glossary.entries.map((e) => e.source)).toContain("李华");
+		await learn(HOLDOUT + 2);
+		expect(workspace.store.getMeta("holdout_raw_from")).toBe("7");
+		const entries = workspace.loadLearned()?.glossary.entries ?? [];
+		expect(entries.map((e) => e.source)).not.toContain("李华");
+		expect(entries.find((e) => e.source === terms[0]?.source)?.chapterCount).toBe(6);
+	});
+
+	test("a resumed finish reuses the style reply it already paid for", async () => {
+		const workspace = book("zh");
+		const base = responder("zh", verbatimExamples("zh"));
+		const credit = new EngineError("credit-exhausted", "Your credit balance is too low", {
+			engine: "claude-api",
+		});
+		const { fake, engines } = fakeProvider({
+			respond: (request) =>
+				request.json === VOICES_SCHEMA ? { kind: "error", error: credit } : base(request),
+		});
+		const step = learnStep(workspace, engines, workspace.store.startRun("learn"), {
+			holdout: HOLDOUT,
+		});
+		await expect(runStep(step)).rejects.toMatchObject({ kind: "credit-exhausted" });
+		const again = fakeProvider({ respond: base });
+		await runStep(
+			learnStep(workspace, again.engines, workspace.store.startRun("learn"), { holdout: HOLDOUT }),
+		);
+		expect(fake.calls.filter((c) => c.json === STYLE_SCHEMA)).toHaveLength(1);
+		expect(again.fake.calls.map((c) => c.json)).toEqual([VOICES_SCHEMA]);
+		expect(workspace.loadLearned()?.styleGuide).toContain("Plain and direct.");
 	});
 
 	test("an example that is not a verbatim substring is replaced by the fallback passage", async () => {

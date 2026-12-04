@@ -6,6 +6,7 @@ import { costUsd } from "../core/pricing.ts";
 import type { Job, Step, Worker } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
 import {
+	type ChapterNotes,
 	type ChapterRange,
 	type EngineId,
 	type ModelChoice,
@@ -24,7 +25,7 @@ import {
 import { writeChapterFile } from "../ingest/index.ts";
 import { looksLikeRefusal, runQc, stripRuby } from "../text/index.ts";
 import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
-import { buildChapterPrompt, buildPrefix } from "./prompt.ts";
+import { buildChapterPrompt, buildPrefix, type ChapterPromptInput } from "./prompt.ts";
 
 /** A translate or eval job: one raw chapter. */
 export type ChapterJob = Job & { rawIndex: number };
@@ -69,6 +70,16 @@ const sumUsage = (results: EngineResult[]): Usage =>
 		ZERO_USAGE,
 	);
 
+/** True when two choices name the same configuration: engine, model, effort and thinking. */
+export const sameChoice = (a: ModelChoice, b: ModelChoice) =>
+	a.engine === b.engine &&
+	a.model === b.model &&
+	a.effort === b.effort &&
+	a.thinking === b.thinking;
+
+// A refusal that says the content involves minors. Such a chapter is blocked, never retried.
+const MINORS_REFUSAL = /\b(minors?|child(ren)?|underage|under-age)\b/i;
+
 /** Resolves an engine or throws `auth`, which pauses the run with the reason. */
 function readyEngine(engines: EngineProvider, id: EngineId): Engine {
 	const availability = engines(id);
@@ -77,19 +88,21 @@ function readyEngine(engines: EngineProvider, id: EngineId): Engine {
 }
 
 /**
- * Packages translate or eval for the run controller. Jobs are the pending
- * chapters: in range and without a current row for the purpose (with
- * `retryFlagged`, flagged rows count as pending too). For eval, a current row
- * made by a different engine or model also counts as pending, so a second
- * eval with another model translates the holdout again. Throws when learn has
- * not run.
+ * Packages translate or eval for the run controller. Pending chapters are in
+ * range and without a current row for the purpose (with `retryFlagged`,
+ * flagged rows count as pending too). For eval, a current row requested with
+ * a different choice (engine, model, effort or thinking) also counts as
+ * pending, so a second eval with another configuration translates the holdout
+ * again. Jobs are the pending chapters the prepass has checked; pending
+ * chapters without notes are left out and listed in `needsPrepass`, because
+ * the minors check has not run on them. Throws when learn has not run.
  */
 export function translateStep(
 	workspace: Workspace,
 	engines: EngineProvider,
 	runId: number,
 	options: TranslateStepOptions,
-): Step<ChapterJob> {
+): Step<ChapterJob> & { needsPrepass: number[] } {
 	const { store, config, paths } = workspace;
 	const learned = workspace.loadLearned();
 	if (!learned) throw new Error('Nothing learned yet. Run "tsuzuki learn" first.');
@@ -110,9 +123,11 @@ export function translateStep(
 	const isPending = (current: Translation | null) =>
 		current === null ||
 		(options.retryFlagged && current.status === "flagged") ||
-		(purpose === "eval" && (current.engine !== choice.engine || current.model !== choice.model));
+		(purpose === "eval" && !sameChoice(current.requested, choice));
 	const pending = inRange.filter((i) => isPending(store.currentTranslation(i, purpose)));
-	const selected = options.limit === null ? pending : pending.slice(0, Math.max(0, options.limit));
+	const needsPrepass = pending.filter((i) => store.getNotes(i) === null);
+	const checked = pending.filter((i) => !needsPrepass.includes(i));
+	const selected = options.limit === null ? checked : checked.slice(0, Math.max(0, options.limit));
 
 	const prefixTokens = estimateTokens(prefix);
 	const bodyOverhead =
@@ -141,15 +156,18 @@ export function translateStep(
 	const worker: Worker<ChapterJob> = async (job, signal) => {
 		const chapter = store.getChapter("raw", job.rawIndex);
 		if (!chapter) throw new Error(`Raw chapter ${job.rawIndex} is not in the database`);
+		const notes = store.getNotes(chapter.index);
+		if (!notes) throw new Error(`Raw chapter ${job.rawIndex} has no prepass notes`);
 		const base = {
 			rawIndex: chapter.index,
 			purpose,
 			runId,
+			requested: choice,
 			createdAt: new Date().toISOString(),
 		};
 
 		// Never sent to any engine, primary or fallback (section 10).
-		if (store.getNotes(chapter.index)?.contentFlags.minorsInSexualContent) {
+		if (notes.contentFlags.minorsInSexualContent) {
 			save(
 				{
 					...base,
@@ -170,19 +188,13 @@ export function translateStep(
 		const previousRow = store.currentTranslation(chapter.index, purpose);
 		const retryFindings: QcFinding[] =
 			options.retryFlagged && previousRow?.status === "flagged" ? previousRow.findings : [];
-		const { summaries, tailChars } = config.context;
 		const prompt = buildChapterPrompt({
 			prefix,
 			prefixHash,
 			learned,
 			config,
 			chapter,
-			previous:
-				chapter.index > 1 && tailChars > 0 ? store.getChapter("raw", chapter.index - 1) : null,
-			summaries:
-				summaries > 0 && chapter.index > 1
-					? store.listNotes({ from: Math.max(1, chapter.index - summaries), to: chapter.index - 1 })
-					: [],
+			...contextOf(workspace, chapter.index),
 			retryFindings,
 		});
 		const parts = {
@@ -212,10 +224,21 @@ export function translateStep(
 			}
 		};
 
+		// A refusal that names minors is final: no fallback, and the chapter is saved as blocked.
+		const minorsRefusal = (r: EngineResult) => {
+			const refusal = refusalOf(r, expectedChars);
+			return refusal !== null && MINORS_REFUSAL.test(r.kind === "ok" ? r.text : refusal);
+		};
 		let result = await call(choice, readyEngine(engines, choice.engine));
-		if (refusalOf(result, expectedChars) !== null && config.fallback) {
-			const fallback = engines(config.fallback.engine);
-			if (fallback.kind === "ready") result = await call(config.fallback, fallback.engine);
+		const fallbackChoice = config.fallback;
+		if (
+			refusalOf(result, expectedChars) !== null &&
+			!minorsRefusal(result) &&
+			fallbackChoice &&
+			fallbackChoice.engine !== choice.engine
+		) {
+			const fallback = engines(fallbackChoice.engine);
+			if (fallback.kind === "ready") result = await call(fallbackChoice, fallback.engine);
 		}
 
 		const totals = {
@@ -228,6 +251,10 @@ export function translateStep(
 			costIsEstimate: results.some((r) => r.costIsEstimate),
 		};
 
+		if (results.some(minorsRefusal)) {
+			save({ ...totals, status: "blocked", reason: "minors-in-sexual-content" }, results);
+			return { costUsd: totals.costUsd, mark: "blocked" };
+		}
 		const refusal = refusalOf(result, expectedChars);
 		if (result.kind === "refusal" || refusal !== null) {
 			save(
@@ -255,17 +282,47 @@ export function translateStep(
 		});
 		const status = findings.some((f) => f.severity === "flag") ? "flagged" : "done";
 		save({ ...totals, status, text, findings, prefixHash }, results);
+		// The saved row is the result. A failed file write must not rerun the paid call;
+		// export rewrites every chapter file from the saved text.
 		if (purpose === "translate") {
 			await writeChapterFile(
 				paths.chaptersDir,
 				{ index: chapter.index, title: chapter.title, markdown: text },
 				rawCount,
-			);
+			).catch(() => undefined);
 		}
 		return { costUsd: totals.costUsd, mark: status };
 	};
 
-	return { jobs, worker, primeFirst: true };
+	return { jobs, worker, primeFirst: true, needsPrepass };
+}
+
+/**
+ * Context for a chapter's prompt: the previous raw chapter (for its tail) and
+ * the previous chapters' notes (for summaries). Leaves out anything the
+ * prepass has not checked or flagged for minors, so blocked text never reaches
+ * an engine through a neighbour.
+ */
+export function contextOf(
+	workspace: Workspace,
+	rawIndex: number,
+): Pick<ChapterPromptInput, "previous" | "summaries"> {
+	const { store, config } = workspace;
+	const { summaries, tailChars } = config.context;
+	const sendable = (notes: ChapterNotes | null) =>
+		notes !== null && !notes.contentFlags.minorsInSexualContent;
+	return {
+		previous:
+			rawIndex > 1 && tailChars > 0 && sendable(store.getNotes(rawIndex - 1))
+				? store.getChapter("raw", rawIndex - 1)
+				: null,
+		summaries:
+			summaries > 0 && rawIndex > 1
+				? store
+						.listNotes({ from: Math.max(1, rawIndex - summaries), to: rawIndex - 1 })
+						.filter(sendable)
+				: [],
+	};
 }
 
 /**

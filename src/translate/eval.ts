@@ -1,16 +1,24 @@
 // The eval report (ARCHITECTURE section 11): cost, deterministic scores and
 // optional judge scores for the holdout, plus side-by-side files to read.
 
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { writeFileAtomic } from "../core/fs.ts";
 import type { Workspace } from "../core/store.ts";
-import type { ModelChoice, QcFinding, Translation, TranslationStatus } from "../core/types.ts";
+import type {
+	ChapterRange,
+	ModelChoice,
+	QcFinding,
+	Translation,
+	TranslationStatus,
+} from "../core/types.ts";
 import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import { EngineError, type EngineProvider, type JsonSchema } from "../engines/engine.ts";
 import { chapterFileName } from "../ingest/index.ts";
 import { chrF, matchGlossary, stripRuby } from "../text/index.ts";
-import { holdoutRawIndexes, humanGroupOf, rangeOf, translateStart } from "./chapters.ts";
+import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
 import { describeFinding } from "./prompt.ts";
+import { sameChoice } from "./step.ts";
 
 /** One mistranslation the judge pointed out. */
 export type Mistranslation = { source: string; machine: string; problem: string };
@@ -26,9 +34,16 @@ export type JudgeScores = {
 /** The judge's verdict, or why there is none for a chapter that was judged. */
 export type JudgeOutcome = ({ kind: "scored" } & JudgeScores) | { kind: "failed"; error: string };
 
-/** One holdout chapter in the eval report. Text-based scores are null without text. */
+/**
+ * One holdout chapter in the eval report. Length ratio, chrF and the judge are
+ * scored once per aligned group (all its raw chapters against all its human
+ * chapters) and repeated on each of the group's rows; they are null unless
+ * every raw chapter of the group has text.
+ */
 export type EvalRow = {
 	rawIndex: number;
+	/** Raw chapters of the aligned group this chapter belongs to. */
+	group: ChapterRange;
 	title: string;
 	status: TranslationStatus;
 	engine: string;
@@ -47,8 +62,12 @@ export type EvalRow = {
 	judge: JudgeOutcome | null;
 };
 
-/** Options of `writeEvalReport`. `judge` null skips the paid judge calls. */
+/**
+ * Options of `writeEvalReport`. Only rows requested with `choice` are scored.
+ * `judge` null skips the paid judge calls.
+ */
 export type EvalReportOptions = {
+	choice: ModelChoice;
 	judge: { engines: EngineProvider; choice: ModelChoice; signal: AbortSignal } | null;
 };
 
@@ -118,10 +137,11 @@ const pct = (value: number | null) => (value === null ? "–" : `${Math.round(va
 const num = (value: number | null, digits = 2) => (value === null ? "–" : value.toFixed(digits));
 
 /**
- * Scores the current eval translations of the holdout and writes
- * `eval/report-<runId>.md` and `eval/<runId>/NNNN.md`. With `judge`, asks the
- * judge model about every chapter that has text and a human counterpart, and
- * records those calls in the ledger as `eval-judge`.
+ * Scores the current eval translations of the holdout that were requested
+ * with `options.choice`, and writes `eval/report-<runId>.md` and one
+ * `eval/<runId>/NNNN.md` per aligned group (named by its first raw chapter).
+ * With `judge`, asks the judge model once about every group whose raw
+ * chapters all have text, and records those calls in the ledger as `eval-judge`.
  */
 export async function writeEvalReport(
 	workspace: Workspace,
@@ -132,13 +152,7 @@ export async function writeEvalReport(
 	const glossary = workspace.loadLearned()?.glossary ?? null;
 	const alignment = store.getAlignment();
 	const rawCount = store.chapterCount("raw");
-	const humanText = (rawIndex: number) => {
-		const group = humanGroupOf(alignment, rawIndex);
-		if (!group) return null;
-		return rangeOf(group.from, group.to)
-			.map((i) => store.getChapter("human", i)?.text ?? "")
-			.join("\n\n");
-	};
+	const holdout = new Set(holdoutRawIndexes(store));
 	const judge = options.judge;
 	const judgeEngine = judge ? judge.engines(judge.choice.engine) : null;
 	if (judgeEngine?.kind === "unavailable") {
@@ -148,74 +162,119 @@ export async function writeEvalReport(
 	const rows: EvalRow[] = [];
 	const sideBySide: { rawIndex: number; content: string }[] = [];
 	const translations: Translation[] = [];
-	for (const rawIndex of holdoutRawIndexes(store)) {
-		const translation = store.currentTranslation(rawIndex, "eval");
-		const chapter = store.getChapter("raw", rawIndex);
-		if (!translation || !chapter) continue;
-		translations.push(translation);
-		const text =
-			translation.status === "done" || translation.status === "flagged" ? translation.text : null;
-		const findings =
-			translation.status === "done" || translation.status === "flagged" ? translation.findings : [];
-		const human = humanText(rawIndex);
-		const sourceChars = chars(stripRuby(chapter.text));
+	for (const { raw, human: humanRange } of alignment) {
+		if (!raw || !humanRange || !holdout.has(raw.from)) continue;
+		const human = rangeOf(humanRange.from, humanRange.to)
+			.map((i) => store.getChapter("human", i)?.text ?? "")
+			.join("\n\n");
+		const groupRows: EvalRow[] = [];
+		const sources: string[] = [];
+		const machine: (string | null)[] = [];
+		for (const rawIndex of rangeOf(raw.from, raw.to)) {
+			const found = store.currentTranslation(rawIndex, "eval");
+			const translation = found && sameChoice(found.requested, options.choice) ? found : null;
+			const chapter = store.getChapter("raw", rawIndex);
+			if (!chapter) continue;
+			sources.push(chapter.text.trim());
+			const text =
+				translation?.status === "done" || translation?.status === "flagged"
+					? translation.text
+					: null;
+			machine.push(text);
+			if (!translation) continue;
+			translations.push(translation);
+			const findings =
+				translation.status === "done" || translation.status === "flagged"
+					? translation.findings
+					: [];
+			const sourceChars = chars(stripRuby(chapter.text));
+			const locked = glossary
+				? matchGlossary(chapter.text, glossary).filter((m) => m.entry.status === "locked").length
+				: 0;
+			const missing = findings.filter(
+				(f) => f.check === "glossary-missing" && f.severity === "flag",
+			).length;
+			const rendered = text === null ? 0 : Math.max(0, locked - missing);
+			groupRows.push({
+				rawIndex,
+				group: raw,
+				title: chapter.title,
+				status: translation.status,
+				engine: translation.engine,
+				model: translation.model,
+				findings,
+				glossary: {
+					locked,
+					rendered,
+					share: text !== null && locked > 0 ? rendered / locked : null,
+				},
+				lengthRatio: null,
+				chrF: null,
+				sourceChars,
+				costUsd: translation.costUsd,
+				costPer1kChars: sourceChars > 0 ? (translation.costUsd / sourceChars) * 1000 : null,
+				judge: null,
+			});
+		}
+		if (groupRows.length === 0) continue;
 
-		const locked = glossary
-			? matchGlossary(chapter.text, glossary).filter((m) => m.entry.status === "locked").length
-			: 0;
-		const missing = findings.filter(
-			(f) => f.check === "glossary-missing" && f.severity === "flag",
-		).length;
-		const rendered = text === null ? 0 : Math.max(0, locked - missing);
-
+		// Group scores: only when every raw chapter of the group has text.
+		const complete = machine.length === raw.to - raw.from + 1 && machine.every((t) => t !== null);
+		const machineText = machine.flatMap((t) => (t === null ? [] : [withoutTitle(t).trim()]));
+		const joined = machineText.join("\n\n");
+		const sourceText = sources.join("\n\n");
 		let verdict: JudgeOutcome | null = null;
-		if (judge && judgeEngine?.kind === "ready" && text !== null && human !== null) {
-			const result = await judgeEngine.engine.complete(
-				requestFor(judge.choice, {
-					purpose: "eval-judge",
-					prefix: JUDGE_PREFIX,
-					body: `## Source\n\n${chapter.text.trim()}\n\n## Human translation\n\n${human.trim()}\n\n## Machine translation\n\n${text.trim()}\n`,
-					json: JUDGE_SCHEMA,
-					maxOutputTokens: JUDGE_MAX_OUTPUT_TOKENS,
-					cacheTtl: config.cacheTtl,
-				}),
-				judge.signal,
-			);
-			store.addLedger([ledgerEntry(result, { runId, purpose: "eval-judge", rawIndex })]);
-			try {
-				verdict = { kind: "scored", ...parseJsonReply(result, isJudgeScores) };
-			} catch (error) {
-				if (!(error instanceof EngineError)) throw error;
-				verdict = { kind: "failed", error: error.message };
+		if (judge && judgeEngine?.kind === "ready" && complete) {
+			const body = `## Source\n\n${sourceText}\n\n## Human translation\n\n${human.trim()}\n\n## Machine translation\n\n${joined}\n`;
+			// A parsed verdict is kept in meta, so an eval resumed after a budget pause skips it.
+			const key = `eval-judge:${createHash("sha256").update(`${judge.choice.model}\n${JUDGE_PREFIX}\n${body}`).digest("hex")}`;
+			const saved = store.getMeta(key);
+			const savedScores: unknown = saved === null ? null : JSON.parse(saved);
+			if (isJudgeScores(savedScores)) {
+				verdict = { kind: "scored", ...savedScores };
+			} else {
+				const result = await judgeEngine.engine.complete(
+					requestFor(judge.choice, {
+						purpose: "eval-judge",
+						prefix: JUDGE_PREFIX,
+						body,
+						json: JUDGE_SCHEMA,
+						maxOutputTokens: JUDGE_MAX_OUTPUT_TOKENS,
+						cacheTtl: config.cacheTtl,
+					}),
+					judge.signal,
+				);
+				store.addLedger([
+					ledgerEntry(result, { runId, purpose: "eval-judge", rawIndex: raw.from }),
+				]);
+				try {
+					const scores = parseJsonReply(result, isJudgeScores);
+					store.setMeta(key, JSON.stringify(scores));
+					verdict = { kind: "scored", ...scores };
+				} catch (error) {
+					if (!(error instanceof EngineError)) throw error;
+					verdict = { kind: "failed", error: error.message };
+				}
 			}
 		}
-
-		rows.push({
-			rawIndex,
-			title: chapter.title,
-			status: translation.status,
-			engine: translation.engine,
-			model: translation.model,
-			findings,
-			glossary: { locked, rendered, share: text !== null && locked > 0 ? rendered / locked : null },
-			lengthRatio:
-				text !== null && human !== null && chars(human) > 0
-					? chars(withoutTitle(text)) / chars(human)
-					: null,
-			chrF: text !== null && human !== null ? chrF(withoutTitle(text), human) : null,
-			sourceChars,
-			costUsd: translation.costUsd,
-			costPer1kChars: sourceChars > 0 ? (translation.costUsd / sourceChars) * 1000 : null,
+		const scores = {
+			lengthRatio: complete && chars(human) > 0 ? chars(joined) / chars(human) : null,
+			chrF: complete ? chrF(joined, human) : null,
 			judge: verdict,
-		});
+		};
+		rows.push(...groupRows.map((row) => ({ ...row, ...scores })));
+
+		const first = store.getChapter("raw", raw.from);
+		const label = raw.to > raw.from ? `raw ${raw.from}–${raw.to}` : `raw ${raw.from}`;
+		const models = [...new Set(groupRows.map((r) => `${r.engine} · ${r.model} · ${r.status}`))];
 		sideBySide.push({
-			rawIndex,
+			rawIndex: raw.from,
 			content: [
-				`# ${chapter.title} (raw ${rawIndex})`,
+				`# ${first?.title ?? "Chapter"} (${label})`,
 				"## Human",
-				human?.trim() || "(no human version)",
-				`## Machine (${translation.engine} · ${translation.model} · ${translation.status})`,
-				text?.trim() || "(no text)",
+				human.trim() || "(no human version)",
+				`## Machine (${models.join(", ")})`,
+				machine.map((t) => t?.trim() || "(no text)").join("\n\n"),
 			].join("\n\n"),
 		});
 	}
@@ -313,14 +372,19 @@ function renderReport(input: {
 			for (const f of r.findings) lines.push(`- ${f.severity}: ${describeFinding(f)}`);
 		}
 	}
+	// The judge scores a whole group, so its mistranslations are listed once, under the group.
 	const withMistakes = rows.filter(
-		(r) => r.judge?.kind === "scored" && r.judge.mistranslations.length > 0,
+		(r) =>
+			r.rawIndex === r.group.from &&
+			r.judge?.kind === "scored" &&
+			r.judge.mistranslations.length > 0,
 	);
 	if (withMistakes.length > 0) {
 		lines.push("", "## Mistranslations (judge)");
 		for (const r of withMistakes) {
 			if (r.judge?.kind !== "scored") continue;
-			lines.push("", `### Raw ${r.rawIndex}`, "");
+			const label = r.group.to > r.group.from ? `${r.group.from}–${r.group.to}` : r.group.from;
+			lines.push("", `### Raw ${label}`, "");
 			for (const m of r.judge.mistranslations) {
 				lines.push(`- \`${m.source}\` → "${m.machine}": ${m.problem}`);
 			}

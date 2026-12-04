@@ -116,7 +116,9 @@ CREATE TABLE translations (
   raw_idx INTEGER NOT NULL, purpose TEXT NOT NULL,          -- translate | eval
   is_current INTEGER NOT NULL, run_id INTEGER NOT NULL REFERENCES runs(id),
   status TEXT NOT NULL,                                     -- done | flagged | refused | blocked
-  engine TEXT NOT NULL, model TEXT NOT NULL, attempts INTEGER NOT NULL,
+  engine TEXT NOT NULL, model TEXT NOT NULL,
+  requested_json TEXT NOT NULL,                             -- ModelChoice requested before any fallback
+  attempts INTEGER NOT NULL,
   text TEXT,                                                -- NULL for refused and blocked
   detail_json TEXT NOT NULL,                                -- the status-specific fields of Translation
   usage_json TEXT NOT NULL, cost_usd REAL NOT NULL, cost_is_estimate INTEGER NOT NULL,
@@ -133,6 +135,8 @@ CREATE TABLE ledger (
 ```
 
 `saveTranslation` inserts the translation, clears the previous `is_current` row and appends the ledger rows in one transaction. That is the "save each chapter atomically" rule. Old translations are kept so a retranslation can be compared with what it replaced.
+
+Reimporting a side compares chapter sha256: a changed or removed chapter clears the alignment and `learn:terms:*` meta, and for raw chapters their notes and current translations; the ledger and older translation rows are kept; new chapters invalidate nothing.
 
 There is no "running" or "failed" state in the database. A chapter is finished when it has a current row; otherwise it is pending. A crash therefore needs no recovery step.
 
@@ -153,7 +157,7 @@ Deterministic and free by default. A dynamic program walks both chapter lists in
 
 ### learn
 
-Uses aligned groups that lie wholly before the holdout. The holdout is the last `holdout` groups that have both sides; `learn` records its first raw index in `meta.holdout_raw_from`.
+Uses aligned groups that lie wholly before the holdout. The holdout is the last `holdout` groups that have both sides; `learn` records its first raw index in `meta.holdout_raw_from` when it finishes, so the meta always names the split the saved glossary was built for. When the split changed since the last learn, human-origin glossary entries are rebuilt from the current training groups; manual and prepass entries are kept. The style and voices replies are checkpointed in `meta`, so a resumed learn does not pay for them again.
 
 1. **Terms** (cheap model, one call per aligned group, through the run controller): given the raw and human text, return `Term[]` as structured output. Results are stored in `meta` under `learn:terms:<rawFrom>`, so a rerun skips finished groups.
 2. **Glossary** (no model): merge all terms by normalized source form. The most frequent rendering wins. An entry is `locked` when it was seen in at least 2 chapters and its winning rendering has at least 80% of the votes; otherwise `provisional` with the alternatives in `note`. Existing `manual` entries are never overwritten.
@@ -173,7 +177,7 @@ A chapter whose flags say `minorsInSexualContent` is recorded as `blocked` by tr
 
 For each pending raw chapter: build the prompt, call the engine, run QC, save, write the markdown file. Details are in sections 5, 9 and 10.
 
-Pending means: in range, with no current `translate` row. With `--retry-flagged`, chapters whose current row is `flagged` are also pending, and their previous QC findings are appended to the body as "the last attempt had these problems". The default range starts at the first raw chapter after the last aligned group with a human side.
+Pending means: in range, with no current `translate` row. With `--retry-flagged`, chapters whose current row is `flagged` are also pending, and their previous QC findings are appended to the body as "the last attempt had these problems". The default range starts at the first raw chapter after the last aligned group with a human side. A pending chapter without prepass notes is not dispatched, because the minors check has not run on it; the command lists it as needing a successful `tsuzuki prepass`.
 
 ### export
 
@@ -244,7 +248,7 @@ If a provider reports a cache-write total without the per-lifetime split, the ad
 
 Field names below were checked against `@anthropic-ai/sdk` 1.17.0 typings.
 
-- Client: `new Anthropic({ maxRetries: 4 })`. The zero-argument constructor resolves `ANTHROPIC_API_KEY`, then an `ant auth login` profile.
+- Client: `new Anthropic({ maxRetries: 0 })`, wrapped by `withRetries` (`src/engines/factory.ts`), which retries only `rate-limited`, `overloaded` and `transient` up to 4 times, so credit, spend-limit and auth errors surface on the first response. The zero-argument constructor resolves `ANTHROPIC_API_KEY`, then an `ant auth login` profile.
 - Call: `client.messages.stream({...}, { signal }).finalMessage()`. Streaming keeps long chapters clear of HTTP timeouts.
 - `system`: one text block holding `prefix`, with `cache_control: { type: "ephemeral", ttl: "5m" | "1h" }`. Omitted when `prefix` is empty.
 - `messages`: one user message holding `body`. No assistant prefill.
@@ -274,7 +278,7 @@ Field names below were checked against `@anthropic-ai/sdk` 1.17.0 typings.
 
 Field names checked against `openai` 7.69.0 typings.
 
-- Client: `new OpenAI({ apiKey, maxRetries: 4 })`. Unavailable when `OPENAI_API_KEY` is not set.
+- Client: `new OpenAI({ apiKey, maxRetries: 0 })`, wrapped by `withRetries`. Unavailable when `OPENAI_API_KEY` is not set.
 - Call: Responses API with `store: false`.
 - `input`: a leading `developer` message whose `input_text` part holds `prefix` and carries `prompt_cache_breakpoint: { mode: "explicit", ttl: "30m" | "12h" }`, then a `user` message holding `body`. Top-level `instructions` is not used, because it is never cached on GPT-6.2+.
 - `reasoning: { effort }`. Thinking `off` maps to effort `"none"`.
@@ -328,17 +332,17 @@ running ─no jobs left─▶ finished
 ```
 
 - **Pause is drain.** No new job starts. In-flight jobs finish and are saved, because an aborted Anthropic request is billed anyway. `resume` works from `draining` and from `paused`.
-- **Stop is abort.** Every in-flight job's `AbortSignal` fires. Their results are discarded and they stay pending. They are counted as `aborted` in the snapshot, with a note that the provider may still bill them; the meter cannot see that spend.
+- **Stop is abort.** Every in-flight job's `AbortSignal` fires. Their results are discarded and they stay pending, except a job whose worker already resolved: its row is committed, so it counts as finished. They are counted as `aborted` in the snapshot, with a note that the provider may still bill them; the meter cannot see that spend.
 - **Resume across processes** needs no controller state. The next invocation builds its job list from what the database says is unfinished.
 
 ### Dispatch rules
 
 - **Concurrency:** at most `concurrency` jobs in flight (default 4, changeable while running).
 - **Cache priming:** with `primeFirst`, the first job runs alone. Once it has finished, the rest fan out and read the prefix it wrote. Without this, the first N parallel requests would each pay the cache-write price.
-- **Budget guard:** the budget is a cap on the novel's total recorded spend, across all purposes and runs. `spentUsd = spentBeforeUsd + this run`. Before starting a job the controller reserves `1.5 × max(job.estimateUsd, average cost so far)` for it and for every job in flight. If `spentUsd + reserves > budgetUsd`, the job does not start. When nothing is in flight and the next job still does not fit, the run pauses with reason `budget`. The owner can raise the budget and resume. Provider spend limits remain the backstop.
+- **Budget guard:** the budget is a cap on the novel's total recorded spend, across all purposes and runs. Spend is read from the ledger as each call is recorded, so a call counts even when its job then fails. Before starting a job the controller reserves `1.5 × max(job.estimateUsd, average cost so far)` for it and for every job in flight. If `spentUsd + reserves > budgetUsd`, the job does not start. When nothing is in flight and the next job still does not fit, the run pauses with reason `budget`. The owner can raise the budget and resume. Provider spend limits remain the backstop. Paid calls outside the controller (align --verify, learn's style and voices calls, the eval judge) start only when recorded spend + 1.5 × the call's estimate fits the budget; one that does not fit ends the run `paused` with reason `budget`.
 - **Pausing errors:** `credit-exhausted`, `spend-limit` and `auth` put the job back at the front of the queue without counting an attempt and move the run to `draining`, then `paused`, with the provider's message. Nothing fails silently halfway through a book.
-- **Slow-down errors:** `rate-limited` and `overloaded` (after the SDK's own retries) put the job back at the front, drop effective concurrency to 1 and wait `retryAfterMs` or 30 s before the next dispatch. Each success raises effective concurrency by 1 up to the configured value. A job requeued this way 5 times counts as failed.
-- **Other errors:** `transient`, `invalid-request` and non-engine exceptions use up one of the job's `maxAttempts` (default 2). After that the job is `failed` for this run and stays pending in the database.
+- **Slow-down errors:** `rate-limited` and `overloaded` (after the factory's own retries) put the job back at the front, drop effective concurrency to 1 and wait `retryAfterMs` or 30 s before the next dispatch. Each success raises effective concurrency by 1 up to the configured value. A job requeued this way 5 times counts as failed.
+- **Other errors:** `transient`, `invalid-request` and non-engine exceptions use up one of the job's `maxAttempts` (default 2); a failed attempt retries ahead of untouched jobs. After that the job is `failed` for this run and stays pending in the database.
 - **Failure streak:** 5 jobs failing in a row with no success between them pauses the run with reason `failures`, so a systematic problem does not walk through the whole book.
 
 ### Cost estimates before the first result
@@ -391,18 +395,18 @@ Flagged chapters keep their text and appear in the output. `translate --retry-fl
 All languages: forms are tried longest first, scanning left to right, and a matched span is consumed, so a short form inside a longer match is not counted.
 
 - **Chinese:** forms shorter than 2 characters never match unless the entry sets `allowShort`. Longest-first is what stops 王明 from firing inside 王明月 when both are entries.
-- **Korean:** a form matches only at the start of a word (the character before it is not Hangul) and only when it is followed by a non-Hangul character or by one of a fixed list of particles and then a non-Hangul character (이/가, 은/는, 을/를, 의, 에, 에게, 에서, 와/과, 도, 만, 로/으로, 부터, 까지, 처럼, 보다, 한테, 께, 께서, 야/아, 이다, 라고/이라고, 님, 씨). So 철수가 and 철수는 match 철수, and 철수레 does not. Minimum 2 syllables unless `allowShort`. `stripKoreanParticle` applies the same list to terms the models return, so glossary keys are bare stems.
+- **Korean:** a form matches only at the start of a word (the character before it is not Hangul) and only when it is followed by a non-Hangul character or by one of a fixed list of particles and then a non-Hangul character (이/가, 은/는, 을/를, 의, 에, 에게, 에서, 와/과, 도, 만, 로/으로, 부터, 까지, 처럼, 보다, 한테, 께, 께서, 야/아, 이다, 라고/이라고, 님, 씨). So 철수가 and 철수는 match 철수, and 철수레 does not. Minimum 2 syllables unless `allowShort`. Glossary terms keep their full observed form (names such as 김민아 end in a particle syllable); particles are only skipped in the text. When merging, a form that is another observed form plus a particle with the same rendering (철수가 next to 철수) counts for that form.
 - **Japanese:** matching runs on the text with readings removed (`強敵[とも]` is matched as 強敵); the prompt still shows `base[reading]`. A katakana form must not touch more katakana on either side (アル does not match inside アルバート). Minimum 2 characters unless `allowShort`.
 
 ### Refusals
 
 1. **Detect.** An `EngineResult` of kind `refusal` (Anthropic `stop_reason: "refusal"`, OpenAI refusal part or content filter), or a `refusal-text` QC finding on an `ok` result.
-2. **Retry once on the fallback engine,** if one is configured and usable, with the identical prompt.
+2. **Retry once on the fallback engine,** if one is configured and usable and is not the primary's engine, with the identical prompt. A refusal whose explanation names minors, children or underage content is final: no fallback, and the chapter is saved as `blocked` with the cost of the calls made.
 3. **Flag and continue.** If the fallback also refuses, or there is none, the chapter is saved as `refused` with the engines that refused it, and the run moves on. Every call, including the refused ones, is in the ledger.
 
 The hard rule: Tsuzuki never tries to get around a refusal. It does not reword the prompt, split the chapter, add framing, or try further models. The one fallback retry exists because providers draw the line for ordinary adult fiction in different places, not to defeat a refusal.
 
-Sexual content involving minors is never sent for translation at all. The prepass sets `minorsInSexualContent` from the raw text, and translate saves such a chapter as `blocked` without calling any engine, primary or fallback. There is no flag or config option to override this.
+Sexual content involving minors is never sent for translation at all. The prepass sets `minorsInSexualContent` from the raw text, and translate saves such a chapter as `blocked` without calling any engine, primary or fallback. Neither its raw tail nor its summary goes into a neighbouring chapter's context, and nor does an unchecked chapter's tail. There is no flag or config option to override this.
 
 ## 11. Eval
 
@@ -411,11 +415,11 @@ The holdout is the last `holdout` (default 8) aligned groups with a human side. 
 `tsuzuki eval` runs the holdout's raw chapters through exactly the translate pipeline (same prompt builder, worker, QC and refusal handling) with purpose `eval`, then writes `eval/report-<runId>.md`:
 
 - **Cost:** measured dollars per chapter and per 1,000 source characters, cache hit share, and the projected cost of the rest of the book. This is the first real number the owner sees.
-- **Deterministic scores per chapter:** QC findings, share of locked glossary entries rendered correctly, length ratio against the human version, and chrF (character n-gram F-score, n = 1..6, implemented locally) against the human version.
-- **Judge scores** (`--judge`, optional, costs money): one call per chapter with the raw text, the human version and the machine version. Structured output: accuracy, fluency and style match on 1–5, and a list of specific mistranslations (source snippet, machine rendering, what is wrong). The owner cannot read the source, so this is the accuracy signal.
+- **Deterministic scores per chapter:** QC findings and share of locked glossary entries rendered correctly. Length ratio, chrF and the judge are scored once per aligned group (its machine chapters joined, against its human chapters): length ratio against the human version, and chrF (character n-gram F-score, n = 1..6, implemented locally) against the human version.
+- **Judge scores** (`--judge`, optional, costs money): one call per aligned group with the raw text, the human version and the machine version. Structured output: accuracy, fluency and style match on 1–5, and a list of specific mistranslations (source snippet, machine rendering, what is wrong). The owner cannot read the source, so this is the accuracy signal.
 - **Side by side:** `eval/<runId>/NNNN.md` with the human and machine versions for the owner to read.
 
-Running `eval` again with `--engine`, `--model` or `--effort` produces a second report to compare. chrF and judge scores are rough; they are for comparing two configurations on the same chapters, not absolute quality.
+Running `eval` again with `--engine`, `--model` or `--effort` produces a second report to compare; rows are matched by the requested choice, so a fallback answer still counts for the configuration that asked for it. Judge verdicts are checkpointed in `meta`, so a resumed eval does not pay for them again. chrF and judge scores are rough; they are for comparing two configurations on the same chapters, not absolute quality.
 
 ## 12. EPUB dependency spike
 

@@ -345,3 +345,69 @@ test("setConcurrency takes effect immediately", async () => {
 	}
 	expect((await run).done).toBe(6);
 });
+
+test("a job that resolves after stop counts as finished, not aborted", async () => {
+	const { gates, worker } = gatedWorker();
+	const controller = createRunController(options({ jobs: jobs(1), concurrency: 1, worker }));
+	watch(controller);
+	const run = controller.start();
+	await flush();
+	// The worker resolves (its row is committed), and stop lands before the controller settles it.
+	gates[0]?.resolve({ costUsd: 0.1, mark: "done" });
+	controller.stop();
+	const final = await run;
+	expect(final.done).toBe(1);
+	expect(final.aborted).toBe(0);
+	expect(final.runSpentUsd).toBeCloseTo(0.1);
+});
+
+test("spend recorded by a failed job counts toward the budget and the snapshot", async () => {
+	let ledgerUsd = 0.5;
+	const controller = createRunController({
+		...options({
+			jobs: jobs(4, 0.1),
+			concurrency: 1,
+			maxAttempts: 1,
+			budgetUsd: 2.6,
+			spentBeforeUsd: 0.5,
+			worker: async () => {
+				// The worker saves its answered call to the ledger, then the reply turns out invalid.
+				ledgerUsd += 1;
+				throw new Error("invalid reply");
+			},
+		}),
+		recordedSpendUsd: () => ledgerUsd,
+	});
+	watch(controller);
+	void controller.start();
+	await until(controller, (s) => s.state.kind === "paused");
+	const paused = controller.snapshot();
+	expect(paused.state).toEqual({
+		kind: "paused",
+		reason: { kind: "budget", spentUsd: 2.5, budgetUsd: 2.6 },
+	});
+	expect(paused.runSpentUsd).toBe(2);
+	expect(paused.failed).toBe(2);
+	controller.stop();
+});
+
+test("a failed attempt is retried before untouched jobs start", async () => {
+	const calls: string[] = [];
+	const controller = createRunController(
+		options({
+			jobs: jobs(7),
+			concurrency: 1,
+			maxAttempts: 2,
+			worker: async (job) => {
+				calls.push(job.id);
+				throw new Error("bad request");
+			},
+		}),
+	);
+	watch(controller);
+	void controller.start();
+	await until(controller, (s) => s.state.kind === "paused");
+	expect(calls).toEqual(jobs(5).flatMap((job) => [job.id, job.id]));
+	expect(controller.snapshot().pending).toBe(2);
+	controller.stop();
+});

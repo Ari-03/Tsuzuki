@@ -1,7 +1,7 @@
 // Merging per-chapter term observations into the glossary (ARCHITECTURE section 4, learn step 2).
 
 import type { Glossary, GlossaryEntry, Term } from "../core/types.ts";
-import { normalizeTerm } from "../text/index.ts";
+import { KOREAN_PARTICLES, normalizeTerm } from "../text/index.ts";
 
 /** One term as a model reported it for one raw chapter. */
 export type TermObservation = { term: Term; rawIndex: number };
@@ -18,7 +18,9 @@ const byString = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  * most voted rendering wins. With origin `human` an entry is locked when seen
  * in at least 2 chapters with at least 80% of the votes; otherwise, and always
  * for `prepass`, it is provisional. `note` lists every rendering seen when
- * there was more than one.
+ * there was more than one. A Korean form that is another known form plus a
+ * particle, with the same rendering (철수가 next to 철수), counts for that
+ * form; a form is never shortened to one nobody observed (김민아 stays).
  *
  * Existing entries that are locked or manual are never changed, and prepass
  * never changes a human entry. Other existing entries are recomputed from the
@@ -37,11 +39,29 @@ export function mergeTerms(
 		for (const alias of entry.aliases) aliasOwner.set(normalize(alias), entry.source);
 	}
 
+	// Renderings seen per form, so a particle-suffixed form folds only into a known form.
+	const renderings = new Map<string, Set<string>>();
+	const know = (form: string, rendering: string) =>
+		renderings.set(form, (renderings.get(form) ?? new Set()).add(rendering));
+	for (const entry of existing.entries) know(entry.source, entry.rendering);
+	for (const { term } of observations) know(normalize(term.source), term.rendering.trim());
+	const stemOf = (form: string, rendering: string) => {
+		if (lang !== "ko") return form;
+		const particle = KOREAN_PARTICLES.find(
+			(p) =>
+				form.length > p.length &&
+				form.endsWith(p) &&
+				renderings.get(form.slice(0, -p.length))?.has(rendering),
+		);
+		return particle ? form.slice(0, -particle.length) : form;
+	};
+
 	const groups = new Map<string, TermObservation[]>();
 	const ordered = [...observations].sort((a, b) => a.rawIndex - b.rawIndex);
 	for (const observation of ordered) {
-		const form = normalize(observation.term.source);
-		if (form.length === 0 || observation.term.rendering.trim().length === 0) continue;
+		const rendering = observation.term.rendering.trim();
+		const form = stemOf(normalize(observation.term.source), rendering);
+		if (form.length === 0 || rendering.length === 0) continue;
 		const key = bySource.has(form) ? form : (aliasOwner.get(form) ?? form);
 		groups.set(key, [...(groups.get(key) ?? []), observation]);
 	}

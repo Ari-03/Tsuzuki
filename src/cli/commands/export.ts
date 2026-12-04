@@ -1,7 +1,14 @@
 // `tsuzuki export`: rewrite out/chapters/*.md and rebuild the EPUB from the database.
 
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import type { Workspace } from "../../core/store.ts";
-import { buildEpub, type OutputChapter, writeChapterFile } from "../../ingest/index.ts";
+import {
+	buildEpub,
+	chapterFileName,
+	type OutputChapter,
+	writeChapterFile,
+} from "../../ingest/index.ts";
 import { translateStart } from "../../translate/index.ts";
 import { type Command, parseFlags, print, withWorkspace } from "../context.ts";
 
@@ -14,7 +21,7 @@ const HEADING = /^\s*#\s+([^\n]+)/;
  * Writes a markdown file for every current `done` or `flagged` translation
  * and builds the EPUB from all current translate rows, in raw order. Refused
  * and blocked chapters get a one-line placeholder in the EPUB so a gap is
- * never silent. `withHuman` puts the human chapters first, followed by the
+ * never silent, and lose any chapter file left from an earlier translation. `withHuman` puts the human chapters first, followed by the
  * translations after the human translation ends. Builds nothing when there
  * are no translations.
  */
@@ -30,6 +37,10 @@ export async function exportBook(
 		const chapter = store.getChapter("raw", info.rawIndex);
 		if (!translation || !chapter) continue;
 		const fallbackTitle = chapter.title;
+		if (translation.status === "refused" || translation.status === "blocked") {
+			// A chapter refused or blocked on retry may still have the file of its earlier translation.
+			await rm(join(paths.chaptersDir, chapterFileName(chapter.index, rawCount)), { force: true });
+		}
 		switch (translation.status) {
 			case "done":
 			case "flagged": {

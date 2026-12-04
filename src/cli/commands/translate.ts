@@ -6,7 +6,7 @@ import type { QcFinding } from "../../core/types.ts";
 import {
 	buildChapterPrompt,
 	buildPrefix,
-	type ChapterJob,
+	contextOf,
 	type TranslateStepOptions,
 	translateStep,
 } from "../../translate/index.ts";
@@ -68,6 +68,7 @@ export function applyRunFlags(
 function dryRun(cli: CliContext, workspace: Workspace, options: TranslateStepOptions): number {
 	const { store, config } = workspace;
 	const step = translateStep(workspace, cli.engines, 0, options);
+	warnNeedsPrepass(cli, step.needsPrepass);
 	const total = step.jobs.reduce((sum, job) => sum + job.estimateUsd, 0);
 	const { choice } = options;
 	print(
@@ -88,19 +89,13 @@ function dryRun(cli: CliContext, workspace: Workspace, options: TranslateStepOpt
 	const previousRow = store.currentTranslation(chapter.index, "translate");
 	const retryFindings: QcFinding[] =
 		options.retryFlagged && previousRow?.status === "flagged" ? previousRow.findings : [];
-	const { summaries, tailChars } = config.context;
 	const prompt = buildChapterPrompt({
 		prefix,
 		prefixHash,
 		learned,
 		config,
 		chapter,
-		previous:
-			chapter.index > 1 && tailChars > 0 ? store.getChapter("raw", chapter.index - 1) : null,
-		summaries:
-			summaries > 0 && chapter.index > 1
-				? store.listNotes({ from: Math.max(1, chapter.index - summaries), to: chapter.index - 1 })
-				: [],
+		...contextOf(workspace, chapter.index),
 		retryFindings,
 	});
 	print(cli, `\nPrompt for raw chapter ${chapter.index}:\n`);
@@ -111,13 +106,15 @@ function dryRun(cli: CliContext, workspace: Workspace, options: TranslateStepOpt
 	return 0;
 }
 
-/** Warns, without failing, about chapters that the prepass has not read. */
-function warnMissingNotes(cli: CliContext, workspace: Workspace, jobs: ChapterJob[]): void {
-	const missing = jobs.filter((job) => workspace.store.getNotes(job.rawIndex) === null);
-	if (missing.length === 0) return;
+/**
+ * Warns, without failing, about pending chapters left out because the prepass
+ * has not checked them. Translate and eval never send an unchecked chapter.
+ */
+export function warnNeedsPrepass(cli: CliContext, needsPrepass: number[]): void {
+	if (needsPrepass.length === 0) return;
 	warn(
 		cli,
-		`Warning: ${missing.length} chapters in range have no prepass notes, so they get no story summary and no content check. Run \`tsuzuki prepass\` to add them.`,
+		`Warning: ${needsPrepass.length} chapters in range have no prepass notes and were skipped until a successful \`tsuzuki prepass\` checks them: ${needsPrepass.join(", ")}`,
 	);
 }
 
@@ -164,7 +161,7 @@ ${RUN_FLAGS_HELP}
 			const outcome = await runStep(
 				(runId, engines) => {
 					const step = translateStep(workspace, engines, runId, options);
-					warnMissingNotes(cli, workspace, step.jobs);
+					warnNeedsPrepass(cli, step.needsPrepass);
 					return step;
 				},
 				{

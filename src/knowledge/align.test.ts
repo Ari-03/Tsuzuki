@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Workspace } from "../core/store.ts";
 import type { Chapter, Side } from "../core/types.ts";
 import { EngineError } from "../engines/engine.ts";
-import { align, SAME_SCHEMA } from "./index.ts";
+import { align, budgetGuard, SAME_SCHEMA } from "./index.ts";
 import { fakeProvider, tempWorkspace } from "./test-books.ts";
 
 // Text of exactly `length` characters, cut from a repeated sentence and split into paragraphs.
@@ -107,6 +107,22 @@ describe("align", () => {
 		expect(workspace.store.getAlignment().filter((g) => g.method === "verified")).toHaveLength(3);
 		const [spend] = workspace.store.spendByPurpose();
 		expect(spend).toMatchObject({ purpose: "align", calls: 3 });
+	});
+
+	test("verify through a budget guard stops before a call the budget cannot cover", async () => {
+		const runId = workspace.store.startRun("align");
+		const { fake, engines } = fakeProvider({
+			respond: () => ({ kind: "ok", text: JSON.stringify({ same: true }) }),
+		});
+		const guarded = budgetGuard(engines, workspace.store, () => 0);
+		const signal = new AbortController().signal;
+		const result = await align(workspace, {
+			verify: { engines: guarded, runId, signal },
+			overrides: [],
+		});
+		expect(fake.calls).toHaveLength(0);
+		expect(result.unverified).toBe(3);
+		expect(workspace.store.getAlignment()).toEqual(result.groups);
 	});
 
 	test("a no keeps the group weak and unverified", async () => {

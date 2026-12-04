@@ -157,7 +157,11 @@ export function chapterInBody(body: string): { title: string; text: string } {
 	return { title, text: rest.join("\n\n") };
 }
 
-/** A temp workspace holding a synthetic book. `human` chapters are aligned 1:1 with raw 1..human. */
+/**
+ * A temp workspace holding a synthetic book. `human` chapters are aligned 1:1
+ * with raw 1..human unless `alignment` is given. Every raw chapter has clean
+ * prepass notes except those in `withoutNotes`.
+ */
 export function makeBook(
 	lang: SourceLang,
 	options: {
@@ -165,6 +169,8 @@ export function makeBook(
 		human: number;
 		holdoutFrom?: number;
 		config?: (config: NovelConfig) => NovelConfig;
+		withoutNotes?: number[];
+		alignment?: AlignmentGroup[];
 	},
 ): { ws: Workspace; cleanup: () => void } {
 	const dir = mkdtempSync(join(tmpdir(), `tsuzuki-translate-${lang}-`));
@@ -184,15 +190,26 @@ export function makeBook(
 		range(options.human).map((i) => humanChapter(lang, i)),
 	);
 	ws.store.saveAlignment(
-		range(options.human).map(
-			(i): AlignmentGroup => ({
-				raw: { from: i, to: i },
-				human: { from: i, to: i },
-				confidence: 1,
-				method: "auto",
-			}),
-		),
+		options.alignment ??
+			range(options.human).map(
+				(i): AlignmentGroup => ({
+					raw: { from: i, to: i },
+					human: { from: i, to: i },
+					confidence: 1,
+					method: "auto",
+				}),
+			),
 	);
+	for (const i of range(options.raw)) {
+		if (options.withoutNotes?.includes(i)) continue;
+		ws.store.saveNotes({
+			rawIndex: i,
+			summary: `Summary of chapter ${i}.`,
+			terms: [],
+			contentFlags: { sexualContent: "none", minorsInSexualContent: false },
+			model: "claude-haiku-5-5",
+		});
+	}
 	ws.saveLearned(learnedFor(lang));
 	if (options.holdoutFrom !== undefined) {
 		ws.store.setMeta(HOLDOUT_META_KEY, String(options.holdoutFrom));

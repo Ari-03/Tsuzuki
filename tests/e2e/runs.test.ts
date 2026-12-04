@@ -106,6 +106,47 @@ describe("eval", () => {
 		expect(fake.calls.every((c) => c.purpose === "eval")).toBe(true);
 		expect(readdirSync(join(novel, "out", "chapters"))).toEqual([]);
 	});
+
+	test("--judge calls start only within the budget and count in the run's spend", async () => {
+		const novel = await novelWithLearned();
+		expect((await tsuzuki(["eval", "-C", novel], fakeEngines("zh").engines)).code).toBe(0);
+		const spent = (await statusJson(novel)).spend.totalUsd;
+		const low = fakeEngines("zh");
+		const paused = await tsuzuki(
+			["eval", "-C", novel, "--judge", "--budget", String(spent)],
+			low.engines,
+		);
+		expect(paused.code).toBe(0);
+		expect(paused.stdout).toContain("eval paused: budget reached");
+		expect(low.fake.calls).toHaveLength(0);
+
+		const high = fakeEngines("zh");
+		const judged = await tsuzuki(["eval", "-C", novel, "--judge", "--budget", "100"], high.engines);
+		expect(high.fake.calls.map((c) => c.purpose)).toEqual(["eval-judge", "eval-judge"]);
+		expect(judged.stdout).toContain("eval finished");
+		expect(judged.stdout).not.toContain("spent $0.00 this run");
+	});
+});
+
+describe("export", () => {
+	test("a flagged chapter refused on retry loses its old chapter file", async () => {
+		const novel = await novelWithLearned();
+		const truncated = fakeEngines("zh", (request) => {
+			const ok = reply("zh", request);
+			return request.purpose === "translate" && ok.kind === "ok" && request.body.includes("第11章")
+				? { kind: "truncated", text: ok.text }
+				: ok;
+		});
+		expect((await tsuzuki(["translate", "-C", novel], truncated.engines)).code).toBe(0);
+		const file = join(novel, "out", "chapters", "0011.md");
+		expect(existsSync(file)).toBe(true);
+
+		const refusing = fakeEngines("zh", () => ({ kind: "refusal" }));
+		const retry = await tsuzuki(["translate", "-C", novel, "--retry-flagged"], refusing.engines);
+		expect(retry.stdout).toContain("refused 1");
+		expect((await tsuzuki(["export", "-C", novel])).code).toBe(0);
+		expect(existsSync(file)).toBe(false);
+	});
 });
 
 describe("preconditions", () => {

@@ -4,7 +4,7 @@ import type { ModelChoice } from "../../core/types.ts";
 import { holdoutRawIndexes, translateStep, writeEvalReport } from "../../translate/index.ts";
 import { type Command, parseFlags, print, requireEngine, withWorkspace } from "../context.ts";
 import { reportOutcome, runStep } from "../run-step.ts";
-import { applyRunFlags, RUN_FLAGS, RUN_FLAGS_HELP } from "./translate.ts";
+import { applyRunFlags, RUN_FLAGS, RUN_FLAGS_HELP, warnNeedsPrepass } from "./translate.ts";
 
 /** Translates the holdout through the translate pipeline and writes eval/report-<runId>.md. */
 export const evalCommand: Command = {
@@ -42,11 +42,12 @@ ${RUN_FLAGS_HELP}
 						retryFlagged: false,
 						choice,
 					});
+					warnNeedsPrepass(cli, step.needsPrepass);
 					return {
 						...step,
 						finish: async (signal: AbortSignal) => {
 							const judge = values.judge ? { engines, choice: judgeChoice, signal } : null;
-							reportPath = (await writeEvalReport(workspace, runId, { judge })).reportPath;
+							reportPath = (await writeEvalReport(workspace, runId, { choice, judge })).reportPath;
 						},
 					};
 				},

@@ -17,4 +17,9 @@ export {
 	coreGlossary,
 	describeFinding,
 } from "./prompt.ts";
-export { type ChapterJob, type TranslateStepOptions, translateStep } from "./step.ts";
+export {
+	type ChapterJob,
+	contextOf,
+	type TranslateStepOptions,
+	translateStep,
+} from "./step.ts";
