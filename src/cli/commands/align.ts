@@ -2,7 +2,14 @@
 
 import type { AlignmentGroup, ChapterRange } from "../../core/types.ts";
 import { type AlignOverride, align, budgetGuard } from "../../knowledge/index.ts";
-import { type Command, parseFlags, print, UsageError, withWorkspace } from "../context.ts";
+import {
+	type Command,
+	markFakeUse,
+	parseFlags,
+	print,
+	UsageError,
+	withWorkspace,
+} from "../context.ts";
 
 const OVERRIDE = /^raw:(\d+)(?:-(\d+))?=human:(\d+)(?:-(\d+))?$/;
 
@@ -62,7 +69,11 @@ Groups set by hand or checked by --verify are kept when you run it again.
 						runId === null
 							? null
 							: {
-									engines: budgetGuard(cli.engines, store, () => workspace.config.budgetUsd),
+									engines: budgetGuard(
+										markFakeUse(workspace, cli.engines),
+										store,
+										() => workspace.config.budgetUsd,
+									),
 									runId,
 									signal: new AbortController().signal,
 								},

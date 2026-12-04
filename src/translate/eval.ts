@@ -15,6 +15,7 @@ import type {
 import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import { EngineError, type EngineProvider, type JsonSchema } from "../engines/engine.ts";
 import { chapterFileName } from "../ingest/index.ts";
+import { isSendable } from "../knowledge/index.ts";
 import { chrF, matchGlossary, stripRuby } from "../text/index.ts";
 import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
 import { describeFinding } from "./prompt.ts";
@@ -141,7 +142,9 @@ const num = (value: number | null, digits = 2) => (value === null ? "–" : valu
  * with `options.choice`, and writes `eval/report-<runId>.md` and one
  * `eval/<runId>/NNNN.md` per aligned group (named by its first raw chapter).
  * With `judge`, asks the judge model once about every group whose raw
- * chapters all have text, and records those calls in the ledger as `eval-judge`.
+ * chapters all have text and are sendable, and records those calls in the
+ * ledger as `eval-judge`. A group with text that is not sendable is not sent;
+ * its verdict is `failed` with the reason.
  */
 export async function writeEvalReport(
 	workspace: Workspace,
@@ -224,7 +227,14 @@ export async function writeEvalReport(
 		const joined = machineText.join("\n\n");
 		const sourceText = sources.join("\n\n");
 		let verdict: JudgeOutcome | null = null;
-		if (judge && judgeEngine?.kind === "ready" && complete) {
+		if (judge && judgeEngine?.kind === "ready" && complete && !isSendable(store, raw)) {
+			// A saved eval translation is no clearance: notes flagged after it are honoured.
+			verdict = {
+				kind: "failed",
+				error:
+					"not sent: a raw chapter of the group is flagged, refused by the content check, or unchecked",
+			};
+		} else if (judge && judgeEngine?.kind === "ready" && complete) {
 			const body = `## Source\n\n${sourceText}\n\n## Human translation\n\n${human.trim()}\n\n## Machine translation\n\n${joined}\n`;
 			// A parsed verdict is kept in meta, so an eval resumed after a budget pause skips it.
 			// The key names the whole judge choice: another effort or thinking mode judges anew.
@@ -390,6 +400,17 @@ function renderReport(input: {
 			for (const m of r.judge.mistranslations) {
 				lines.push(`- \`${m.source}\` → "${m.machine}": ${m.problem}`);
 			}
+		}
+	}
+	const judgeFailures = rows.filter(
+		(r) => r.rawIndex === r.group.from && r.judge?.kind === "failed",
+	);
+	if (judgeFailures.length > 0) {
+		lines.push("", "## Judge failures", "");
+		for (const r of judgeFailures) {
+			if (r.judge?.kind !== "failed") continue;
+			const label = r.group.to > r.group.from ? `${r.group.from}–${r.group.to}` : r.group.from;
+			lines.push(`- Raw ${label}: ${r.judge.error}`);
 		}
 	}
 	lines.push(

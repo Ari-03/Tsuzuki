@@ -45,8 +45,9 @@ export const RUN_FLAGS_HELP = `  --engine <id>       claude-api or openai-api, f
   --concurrency <n>   Chapters in flight at once, for this run`;
 
 /**
- * Applies RUN_FLAGS: validates the model choice and concurrency, and saves
- * `--budget` to tsuzuki.json because the budget belongs to the novel.
+ * Applies RUN_FLAGS: validates the model choice, concurrency and budget, and
+ * saves `--budget` to tsuzuki.json because the budget belongs to the novel.
+ * A dry run passes `save: false`: it holds no lock and changes nothing.
  */
 export function applyRunFlags(
 	workspace: Workspace,
@@ -57,11 +58,12 @@ export function applyRunFlags(
 		budget?: string;
 		concurrency?: string;
 	},
+	{ save = true } = {},
 ) {
 	const choice = overrideChoice(workspace.config, values);
 	const concurrency = intFlag(values.concurrency, "concurrency") ?? workspace.config.concurrency;
 	const budgetUsd = usdFlag(values.budget, "budget");
-	if (budgetUsd !== undefined) workspace.saveConfig({ ...workspace.config, budgetUsd });
+	if (save && budgetUsd !== undefined) workspace.saveConfig({ ...workspace.config, budgetUsd });
 	return { choice, concurrency };
 }
 
@@ -149,7 +151,9 @@ ${RUN_FLAGS_HELP}
 			if (!workspace.loadLearned()) {
 				throw new Error("No glossary yet. Run `tsuzuki learn` first.");
 			}
-			const { choice, concurrency } = applyRunFlags(workspace, values);
+			const { choice, concurrency } = applyRunFlags(workspace, values, {
+				save: !values["dry-run"],
+			});
 			const options: TranslateStepOptions = {
 				purpose: "translate",
 				range: rangeFlags(values, workspace.store.chapterCount("raw")),

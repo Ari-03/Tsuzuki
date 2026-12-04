@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Step } from "../core/run.ts";
@@ -349,6 +350,7 @@ test("an example whose chapter is flagged or unchecked is absent from every pref
 	});
 	const example = (n: number) => ({
 		rawIndex: n,
+		raw: { from: n, to: n },
 		source: rawChapter("zh", n).text.split("\n\n")[0] ?? "",
 		translation: `Example from chapter ${n}.`,
 	});
@@ -364,6 +366,70 @@ test("an example whose chapter is flagged or unchecked is absent from every pref
 		expect(call.prefix).not.toContain(example(2).source);
 		expect(call.prefix).not.toContain(example(3).source);
 	}
+});
+
+test("a multi-chapter example is dropped when any raw chapter of its group is flagged, or it has no raw range", async () => {
+	const ws = book("zh", { raw: 6, human: 3 });
+	ws.store.saveNotes({
+		rawIndex: 3,
+		summary: "",
+		terms: [],
+		contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
+		model: "claude-haiku-5-5",
+	});
+	const source = (n: number) => rawChapter("zh", n).text.split("\n\n")[0] ?? "";
+	// The examples file is loaded as untyped JSON; older files have no `raw`.
+	writeFileSync(
+		ws.paths.examples,
+		JSON.stringify([
+			{ rawIndex: 1, raw: { from: 1, to: 1 }, source: source(1), translation: "Clean one." },
+			{ rawIndex: 2, raw: { from: 2, to: 3 }, source: source(2), translation: "Group 2-3." },
+			{ rawIndex: 1, source: source(1), translation: "Legacy one." },
+		]),
+	);
+	const primary = primaryFake("zh");
+	const step = translateStep(ws, providerOf(primary), 1, translateOptions(ws));
+	for (const job of step.jobs) await step.worker(job, signal);
+	expect(primary.calls.length).toBeGreaterThan(0);
+	for (const call of primary.calls) {
+		expect(call.prefix).toContain("Clean one.");
+		expect(call.prefix).not.toContain("Group 2-3.");
+		expect(call.prefix).not.toContain(source(2));
+		expect(call.prefix).not.toContain("Legacy one.");
+	}
+});
+
+test("an example whose chapter is blocked mid-run leaves the prefix of every later call", async () => {
+	const ws = book("zh", { raw: 6, human: 3 });
+	ws.saveLearned({
+		examples: [
+			{
+				rawIndex: 4,
+				raw: { from: 4, to: 4 },
+				source: rawChapter("zh", 4).text.split("\n\n")[0] ?? "",
+				translation: "Example from chapter 4.",
+			},
+		],
+	});
+	const translate = translating("zh");
+	const primary = createFakeEngine({
+		id: "claude-api",
+		respond: (request) =>
+			chapterInBody(request.body).title === rawChapter("zh", 4).title
+				? { kind: "refusal", category: "involves a minor" }
+				: translate(request),
+	});
+	const step = translateStep(ws, providerOf(primary), 1, translateOptions(ws));
+	for (const job of step.jobs) await step.worker(job, signal);
+	expect(ws.store.currentTranslation(4, "translate")?.status).toBe("blocked");
+	const [first, ...later] = primary.calls;
+	expect(first?.prefix).toContain("Example from chapter 4.");
+	expect(later).toHaveLength(2);
+	for (const call of later) expect(call.prefix).not.toContain("Example from chapter 4.");
+	// The saved row carries the hash of the prefix its call actually used.
+	const five = ws.store.currentTranslation(5, "translate");
+	const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+	expect(five).toMatchObject({ status: "done", prefixHash: sha(later[0]?.prefix ?? "") });
 });
 
 describe("job lists", () => {
@@ -593,6 +659,36 @@ describe("eval report", () => {
 		const report = readFileSync(reportPath, "utf8");
 		expect(report).toContain("4 / 5 / 3");
 		expect(report).toContain("name shortened");
+	});
+
+	test("a group flagged after its eval translation is not sent to the judge", async () => {
+		const ws = await evaluated("zh");
+		const notes = ws.store.getNotes(4);
+		if (!notes) throw new Error("no notes");
+		ws.store.saveNotes({
+			...notes,
+			contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+		});
+		const judge = createFakeEngine({
+			id: "openai-api",
+			respond: () => ({
+				kind: "ok",
+				text: JSON.stringify({ accuracy: 4, fluency: 4, styleMatch: 4, mistranslations: [] }),
+			}),
+		});
+		const { reportPath, rows } = await writeEvalReport(ws, 2, {
+			choice: ws.config.translate,
+			judge: {
+				engines: providerOf(judge),
+				choice: ws.config.fallback ?? ws.config.translate,
+				signal,
+			},
+		});
+		expect(judge.calls).toHaveLength(1);
+		expect(judge.calls.some((c) => c.body.includes(rawChapter("zh", 4).text.trim()))).toBe(false);
+		expect(rows.find((r) => r.rawIndex === 4)?.judge).toMatchObject({ kind: "failed" });
+		expect(rows.find((r) => r.rawIndex === 5)?.judge).toMatchObject({ kind: "scored" });
+		expect(readFileSync(reportPath, "utf8")).toContain("- Raw 4: not sent");
 	});
 
 	test("a saved judge verdict is reused only for the same judge effort and thinking", async () => {

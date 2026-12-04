@@ -110,26 +110,53 @@ export function rangeFlags(
 	return range;
 }
 
-/** Meta key set on a novel folder the first time a mutating command runs with TSUZUKI_ENGINE=fake. */
+/** Meta key set on a novel folder the first time an engine is called with TSUZUKI_ENGINE=fake. */
 export const FAKE_ENGINE_META_KEY = "fake_engine_used";
 
 /**
  * The fake engine's content checks always come back clean, so its notes must never
- * clear a chapter for a real model. A mutating command under TSUZUKI_ENGINE=fake marks
- * the folder; a mutating command without it refuses to run on a marked folder.
+ * clear a chapter for a real model. A mutating command without TSUZUKI_ENGINE=fake
+ * refuses to run on a folder `markFakeUse` marked.
  */
 function guardFakeMarker(workspace: Workspace, env: NodeJS.ProcessEnv = process.env): void {
-	const marked = workspace.store.getMeta(FAKE_ENGINE_META_KEY) !== null;
-	if (env.TSUZUKI_ENGINE === "fake") {
-		if (!marked) workspace.store.setMeta(FAKE_ENGINE_META_KEY, new Date().toISOString());
-		return;
-	}
-	if (marked) {
+	if (env.TSUZUKI_ENGINE === "fake") return;
+	if (workspace.store.getMeta(FAKE_ENGINE_META_KEY) !== null) {
 		throw new Error(
 			"This novel folder was used with TSUZUKI_ENGINE=fake, so its content checks are fake. " +
 				'Start a new folder with "tsuzuki init" before using a real engine.',
 		);
 	}
+}
+
+/**
+ * Under TSUZUKI_ENGINE=fake, wraps `engines` so the folder is marked right before
+ * its first engine call; otherwise returns `engines` as is. Every command that
+ * calls an engine passes its provider through here while it holds the novel's lock.
+ */
+export function markFakeUse(
+	workspace: Workspace,
+	engines: EngineProvider,
+	env: NodeJS.ProcessEnv = process.env,
+): EngineProvider {
+	if (env.TSUZUKI_ENGINE !== "fake") return engines;
+	const { store } = workspace;
+	return (id) => {
+		const availability = engines(id);
+		if (availability.kind === "unavailable") return availability;
+		const { engine } = availability;
+		return {
+			kind: "ready",
+			engine: {
+				id: engine.id,
+				complete(request, signal) {
+					if (store.getMeta(FAKE_ENGINE_META_KEY) === null) {
+						store.setMeta(FAKE_ENGINE_META_KEY, new Date().toISOString());
+					}
+					return engine.complete(request, signal);
+				},
+			},
+		};
+	};
 }
 
 /**

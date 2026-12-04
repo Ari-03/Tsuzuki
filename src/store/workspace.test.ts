@@ -87,7 +87,14 @@ test("loadLearned is null before learn; saveLearned writes only the keys given",
 		lengthRatio: 3,
 	});
 
-	const examples = [{ rawIndex: 3, source: "철수가 웃었다.", translation: "Cheolsu laughed." }];
+	const examples = [
+		{
+			rawIndex: 3,
+			raw: { from: 3, to: 3 },
+			source: "철수가 웃었다.",
+			translation: "Cheolsu laughed.",
+		},
+	];
 	ws.saveLearned({ examples, lengthRatio: 2.4 });
 	expect(ws.loadLearned()).toMatchObject({ examples, lengthRatio: 2.4, voices: [] });
 	ws.close();

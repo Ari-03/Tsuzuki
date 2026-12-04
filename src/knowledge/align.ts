@@ -40,8 +40,10 @@ export type AlignOptions = {
 
 /**
  * Aligns the imported chapters and saves the result. Saved `manual` groups
- * are applied again first, then the new overrides (which win where they
- * overlap); each replaces every group it overlaps and is marked `manual`. A
+ * and the new overrides are resolved first, the new ones winning where they
+ * overlap, so a dropped manual group gives its chapters back to the automatic
+ * alignment; each winner then replaces every automatic group it overlaps and
+ * is marked `manual`. A
  * recomputed group with the same ranges as a saved `verified` one stays
  * verified, so `--verify` does not pay for it again. With `verify`, the cheap model
  * checks the weakest groups (at most 30) and the last paired group: a yes
@@ -69,15 +71,23 @@ export async function align(
 	const counts = { raw: store.chapterCount("raw"), human: store.chapterCount("human") };
 	// A reimport clears the saved alignment, so saved groups always fit the current chapters.
 	const saved = options.reset ? [] : store.getAlignment();
-	let groups = alignChapters(store.listChapters("raw"), store.listChapters("human"));
-	for (const group of saved) {
-		if (group.method === "manual" && isPaired(group)) groups = applyOverride(groups, group);
-	}
 	for (const override of options.overrides) {
 		checkRange(override.raw, counts.raw, "raw");
 		checkRange(override.human, counts.human, "human");
-		groups = applyOverride(groups, override);
 	}
+	// Later overrides drop the earlier ones they overlap; the winners never overlap each other.
+	let winners: AlignOverride[] = [];
+	const manual = saved.filter((g) => g.method === "manual").filter(isPaired);
+	for (const override of [...manual, ...options.overrides]) {
+		winners = [
+			...winners.filter(
+				(w) => !overlaps(w.raw, override.raw) && !overlaps(w.human, override.human),
+			),
+			{ raw: override.raw, human: override.human },
+		];
+	}
+	let groups = alignChapters(store.listChapters("raw"), store.listChapters("human"));
+	for (const override of winners) groups = applyOverride(groups, override);
 	const verifiedBefore = saved.filter((g) => g.method === "verified");
 	groups = groups.map((g) =>
 		g.method === "auto"

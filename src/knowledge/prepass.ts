@@ -31,9 +31,10 @@ export type ContentCheck = {
 	 */
 	checkChapter: (rawIndex: number, signal: AbortSignal) => Promise<JobResult>;
 	/**
-	 * Checks the chapters of `range` that have no notes, in order, and stops at
-	 * the first chapter that is not clean, since the range cannot be sent then.
-	 * Returns what the calls cost.
+	 * Checks every chapter of `range` that has no notes, in order, even after one
+	 * is flagged or refused, so no chapter of the range stays unchecked. Callers
+	 * then decide with `isSendable` whether to send the range. Returns what the
+	 * calls cost.
 	 */
 	checkRange: (range: ChapterRange, signal: AbortSignal) => Promise<number>;
 };
@@ -105,7 +106,6 @@ export function contentCheck(workspace: Workspace, engine: Engine, runId: number
 			let costUsd = 0;
 			for (let index = range.from; index <= range.to; index++) {
 				if (store.getNotes(index) === null) costUsd += (await checkChapter(index, signal)).costUsd;
-				if (!isClean(store.getNotes(index))) break;
 			}
 			return costUsd;
 		},
@@ -117,10 +117,10 @@ export function contentCheck(workspace: Workspace, engine: Engine, runId: number
  * `meta.holdout_raw_from - context.summaries` (at least 1) to the last raw
  * chapter. One job per chapter without notes, each a `checkChapter` call. The
  * glossary is the cached prefix, so the first job primes it. `finish` merges
- * the terms of stored notes at or after `meta.holdout_raw_from` (all notes
- * when it is unset) into the glossary as provisional prepass entries, so the
- * cheap model's renderings of training chapters never compete with the human
- * ones. Throws when the cheap engine is unavailable.
+ * the terms of clean stored notes at or after `meta.holdout_raw_from` (all
+ * clean notes when it is unset) into the glossary as provisional prepass
+ * entries, so the cheap model's renderings of training chapters never compete
+ * with the human ones and a flagged chapter's source terms never reach a prompt. Throws when the cheap engine is unavailable.
  */
 export function prepassStep(
 	workspace: Workspace,
@@ -168,7 +168,7 @@ export function prepassStep(
 		finish: async () => {
 			const observations = store
 				.listNotes()
-				.filter((notes) => notes.rawIndex >= holdoutFrom)
+				.filter((notes) => notes.rawIndex >= holdoutFrom && isClean(notes))
 				.flatMap((notes) => notes.terms.map((term) => ({ term, rawIndex: notes.rawIndex })));
 			const current = workspace.loadLearned()?.glossary ?? emptyGlossary(lang);
 			workspace.saveLearned({ glossary: mergeTerms(observations, current, "prepass") });

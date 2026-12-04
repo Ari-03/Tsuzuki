@@ -129,7 +129,8 @@ const isSchema = (value: unknown): value is JsonSchema =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 
 // The simplest value matching `schema`: first enum value, empty arrays, "FAKE"
-// strings, zeros and false. False means a fake content check flags nothing.
+// strings, the minimum (else 1, the lowest judge score) for numbers, and false.
+// False means a fake content check flags nothing.
 function sampleOf(schema: JsonSchema): unknown {
 	if (Array.isArray(schema.enum)) return schema.enum[0];
 	switch (schema.type) {
@@ -148,7 +149,7 @@ function sampleOf(schema: JsonSchema): unknown {
 			return "FAKE";
 		case "integer":
 		case "number":
-			return 0;
+			return typeof schema.minimum === "number" ? schema.minimum : 1;
 		case "boolean":
 			return false;
 		default:

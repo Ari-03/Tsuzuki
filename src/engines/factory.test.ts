@@ -152,15 +152,20 @@ describe("TSUZUKI_ENGINE=fake", () => {
 				["learn", "-C", novel, "--holdout", "1"],
 				["prepass", "-C", novel],
 				["translate", "-C", novel],
+				["eval", "-C", novel, "--judge"],
 				["status", "-C", novel],
 			];
+			let report = "";
 			for (const args of steps) {
 				const run = Bun.spawnSync([process.execPath, main, ...args], { env });
 				const stderr = run.stderr.toString();
 				expect({ args, code: run.exitCode, stderr }).toMatchObject({ code: 0 });
 				const usesEngines = !["init", "import", "align"].includes(args[0] ?? "");
 				expect(stderr.split(FAKE_ENGINE_WARNING).length - 1).toBe(usesEngines ? 1 : 0);
+				report ||= /Report: (\S+)/.exec(run.stdout.toString())?.[1] ?? "";
 			}
+			// The judge's fake scores are valid (1-5), so the holdout chapter is scored.
+			expect(readFileSync(report, "utf8")).toMatch(/\| 1 \/ 1 \/ 1 \|/);
 			const chapter = readFileSync(join(novel, "out", "chapters", "0004.md"), "utf8");
 			expect(chapter).toContain(FAKE_TEXT);
 		}),

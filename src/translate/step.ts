@@ -78,18 +78,26 @@ export const sameChoice = (a: ModelChoice, b: ModelChoice) =>
 	a.effort === b.effort &&
 	a.thinking === b.thinking;
 
+// Saved examples are loaded as untyped JSON; files learned before `raw` existed lack it.
+const isRange = (value: unknown): value is ChapterRange =>
+	typeof value === "object" &&
+	value !== null &&
+	"from" in value &&
+	"to" in value &&
+	Number.isInteger(value.from) &&
+	Number.isInteger(value.to);
+
 /**
- * `learned` without the examples whose raw chapter is not sendable (flagged,
- * refused by the check, or unchecked), so the prefix never carries them.
- * Covers workspaces learned before learn checked its chapters, and a chapter
- * flagged after learn.
+ * `learned` without the examples that are not sendable: any raw chapter of
+ * the example's aligned group flagged, refused by the check, or unchecked, or
+ * no `raw` range saved at all (older learned files). The prefix never carries
+ * them. Covers workspaces learned before learn checked its chapters, and a
+ * chapter flagged after learn.
  */
 export function withSendableExamples(store: Store, learned: Learned): Learned {
 	return {
 		...learned,
-		examples: learned.examples.filter((e) =>
-			isSendable(store, { from: e.rawIndex, to: e.rawIndex }),
-		),
+		examples: learned.examples.filter((e) => isRange(e.raw) && isSendable(store, e.raw)),
 	};
 }
 
@@ -126,7 +134,18 @@ export function translateStep(
 		throw new Error('The human chapters are not aligned. Run "tsuzuki align" first.');
 	}
 	const { purpose, choice } = options;
-	const { prefix, prefixHash } = buildPrefix(learned, config);
+	// The prefix with the examples sendable right now, checked before every call: a chapter
+	// flagged mid-run (a minors refusal in an earlier or concurrent job) drops its example
+	// from the next call. Rebuilt, with its hash, only when the example set changes.
+	let current = { examples: learned.examples, ...buildPrefix(learned, config) };
+	const prefixNow = () => {
+		const { examples } = withSendableExamples(store, saved);
+		const same =
+			examples.length === current.examples.length &&
+			examples.every((e, i) => e === current.examples[i]);
+		if (!same) current = { examples, ...buildPrefix({ ...learned, examples }, config) };
+		return current;
+	};
 	const rawCount = store.chapterCount("raw");
 
 	const candidates =
@@ -148,7 +167,7 @@ export function translateStep(
 	const checked = pending.filter((i) => !needsPrepass.includes(i));
 	const selected = options.limit === null ? checked : checked.slice(0, Math.max(0, options.limit));
 
-	const prefixTokens = estimateTokens(prefix);
+	const prefixTokens = estimateTokens(current.prefix);
 	const bodyOverhead =
 		config.context.tailChars * TOKENS_PER_SOURCE_CHAR +
 		config.context.summaries * TOKENS_PER_SUMMARY +
@@ -212,10 +231,11 @@ export function translateStep(
 		const previousRow = store.currentTranslation(chapter.index, purpose);
 		const retryFindings: QcFinding[] =
 			options.retryFlagged && previousRow?.status === "flagged" ? previousRow.findings : [];
-		// Built per call: a neighbour blocked while the primary call ran (concurrent jobs)
-		// must not reach the fallback through the context.
-		const promptNow = () =>
-			buildChapterPrompt({
+		// Built per call: a neighbour or an example's chapter blocked while the primary call
+		// ran (concurrent jobs) must not reach the fallback through the context or the prefix.
+		const promptNow = () => {
+			const { prefix, prefixHash } = prefixNow();
+			return buildChapterPrompt({
 				prefix,
 				prefixHash,
 				learned,
@@ -224,6 +244,7 @@ export function translateStep(
 				...contextOf(workspace, chapter.index),
 				retryFindings,
 			});
+		};
 		const partsOf = (p: ReturnType<typeof promptNow>) => ({
 			purpose,
 			prefix: p.prefix,
@@ -233,6 +254,8 @@ export function translateStep(
 			cacheTtl: config.cacheTtl,
 		});
 		const prompt = promptNow();
+		// The prefix hash of the call whose result is saved.
+		let prefixHash = prompt.prefixHash;
 		const expectedChars = [...stripRuby(chapter.text).trim()].length * learned.lengthRatio;
 
 		const results: EngineResult[] = [];
@@ -270,7 +293,9 @@ export function translateStep(
 			flaggedMeanwhile = store.getNotes(chapter.index)?.contentFlags.minorsInSexualContent === true;
 			const fallback = engines(fallbackChoice.engine);
 			if (fallback.kind === "ready" && !flaggedMeanwhile) {
-				result = await call(fallbackChoice, fallback.engine, partsOf(promptNow()));
+				const fallbackPrompt = promptNow();
+				prefixHash = fallbackPrompt.prefixHash;
+				result = await call(fallbackChoice, fallback.engine, partsOf(fallbackPrompt));
 			}
 		}
 

@@ -4,6 +4,7 @@ import type { GlossaryEntry } from "../core/types.ts";
 import { EngineError } from "../engines/engine.ts";
 import type { FakeReply } from "../engines/fake.ts";
 import { NOTES_SCHEMA, prepassStep } from "./index.ts";
+import { contentCheck } from "./prepass.ts";
 import { fakeProvider, oneToOneBook, runStep, tempWorkspace } from "./test-books.ts";
 
 const wangMing: GlossaryEntry = {
@@ -140,6 +141,46 @@ describe("prepassStep", () => {
 			minorsInSexualContent: true,
 			checkRefused: false,
 		});
+	});
+
+	test("terms from a chapter flagged for minors never reach the glossary", async () => {
+		const flaggedReply = JSON.stringify({
+			summary: "Flagged.",
+			terms: [
+				{ source: "禁词", rendering: "Banned", type: "place", gender: "unknown", aliases: [] },
+			],
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+		});
+		const { engines } = fakeProvider({
+			respond: (request): FakeReply => ({
+				kind: "ok",
+				text: request.body.startsWith("Chapter 12:") ? flaggedReply : notesReply,
+			}),
+		});
+		await runStep(
+			prepassStep(workspace, engines, workspace.store.startRun("prepass"), { from: 11, to: 13 }),
+		);
+		expect(workspace.store.getNotes(12)?.terms.map((t) => t.source)).toEqual(["禁词"]);
+		const entries = workspace.loadLearned()?.glossary.entries ?? [];
+		expect(entries.map((e) => e.source)).not.toContain("禁词");
+		expect(entries.map((e) => e.source)).toContain("师父");
+	});
+
+	test("checkRange checks every unchecked chapter, even after a refused one", async () => {
+		const { fake } = fakeProvider({
+			respond: (request): FakeReply =>
+				request.body.startsWith("Chapter 11:")
+					? { kind: "refusal" }
+					: { kind: "ok", text: notesReply },
+		});
+		const check = contentCheck(workspace, fake, workspace.store.startRun("learn"));
+		await check.checkRange({ from: 11, to: 13 }, signal);
+		expect(fake.calls).toHaveLength(3);
+		expect([11, 12, 13].map((n) => workspace.store.getNotes(n) !== null)).toEqual([
+			true,
+			true,
+			true,
+		]);
 	});
 
 	test("an explicit range limits the jobs", () => {

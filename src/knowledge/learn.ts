@@ -7,6 +7,7 @@ import type { Job, Step } from "../core/run.ts";
 import type { Store, Workspace } from "../core/store.ts";
 import type {
 	AlignmentGroup,
+	ChapterRange,
 	ExamplePassage,
 	Glossary,
 	GlossaryEntry,
@@ -289,7 +290,8 @@ function callFor(
 	};
 }
 
-type Sample = { rawIndex: number; raw: string; human: string };
+// `range` is every raw chapter of the sample's group, so an example from it records them all.
+type Sample = { rawIndex: number; range: ChapterRange; raw: string; human: string };
 
 /** Up to `count` items spread evenly over `items`, first and last included. */
 function spread<T>(items: T[], count: number): T[] {
@@ -310,6 +312,7 @@ async function learnStyle(
 	const samples: Sample[] = spread(oneToOne.length > 0 ? oneToOne : training, STYLE_SAMPLES).map(
 		(g) => ({
 			rawIndex: g.raw.from,
+			range: g.raw,
 			raw: rangeText(store, "raw", g.raw),
 			human: rangeText(store, "human", g.human),
 		}),
@@ -326,7 +329,7 @@ async function learnStyle(
 
 /**
  * Keeps the proposed examples that are verbatim substrings of their sample
- * chapter (source and translation), up to 3. Each failed one is replaced by
+ * group (source and translation), up to 3, each with its group's raw range. Each failed one is replaced by
  * the opening paragraphs of a 1:1 pair, preferring its own chapter, and the
  * list is topped up to 2 the same way.
  */
@@ -340,6 +343,7 @@ function checkExamples(proposed: ExampleReply[], samples: Sample[]): ExamplePass
 		usedFallbacks.add(sample.rawIndex);
 		return {
 			rawIndex: sample.rawIndex,
+			raw: sample.range,
 			source: opening(sample.raw),
 			translation: opening(sample.human),
 		};
@@ -357,7 +361,7 @@ function checkExamples(proposed: ExampleReply[], samples: Sample[]): ExamplePass
 			sample.raw.includes(source) &&
 			sample.human.includes(translation);
 		const passage = verbatim
-			? { rawIndex: example.rawIndex, source, translation }
+			? { rawIndex: example.rawIndex, raw: sample.range, source, translation }
 			: fallback(example.rawIndex);
 		if (passage) examples.push(passage);
 	}

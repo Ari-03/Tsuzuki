@@ -255,9 +255,40 @@ describe("learnStep", () => {
 			learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: HOLDOUT }),
 		);
 		expect(workspace.loadLearned()?.examples).toEqual([
-			{ rawIndex: 1, source: raw(1).join("\n\n"), translation: human(1).join("\n\n") },
-			{ rawIndex: 8, source: raw(8).join("\n\n"), translation: human(8).join("\n\n") },
+			{
+				rawIndex: 1,
+				raw: { from: 1, to: 1 },
+				source: raw(1).join("\n\n"),
+				translation: human(1).join("\n\n"),
+			},
+			{
+				rawIndex: 8,
+				raw: { from: 8, to: 8 },
+				source: raw(8).join("\n\n"),
+				translation: human(8).join("\n\n"),
+			},
 		]);
+	});
+
+	test("an example from a multi-chapter group records every raw chapter of the group", async () => {
+		const workspace = book("zh");
+		// Pairs of chapters: raw 1–2 = human 1–2, raw 3–4 = human 3–4, …
+		workspace.store.saveAlignment(
+			Array.from({ length: CHAPTERS / 2 }, (_, i) => ({
+				raw: { from: 2 * i + 1, to: 2 * i + 2 },
+				human: { from: 2 * i + 1, to: 2 * i + 2 },
+				confidence: 0.9,
+				method: "auto" as const,
+			})),
+		);
+		const { engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
+		await runStep(learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 }));
+		const examples = workspace.loadLearned()?.examples ?? [];
+		expect(examples.length).toBeGreaterThan(0);
+		expect(examples[0]).toMatchObject({ rawIndex: 1, raw: { from: 1, to: 2 } });
+		for (const example of examples) {
+			expect(example.raw).toEqual({ from: example.rawIndex, to: example.rawIndex + 1 });
+		}
 	});
 
 	test("a worker propagates credit-exhausted and saves nothing", async () => {

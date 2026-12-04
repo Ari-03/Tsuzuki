@@ -119,8 +119,17 @@ export type Glossary = {
 /** A glossary entry found in a chapter, with how often. */
 export type GlossaryMatch = { entry: GlossaryEntry; count: number };
 
-/** A short source passage with the human translator's version. */
-export type ExamplePassage = { rawIndex: number; source: string; translation: string };
+/**
+ * A short source passage with the human translator's version. `raw` is every raw
+ * chapter of the aligned group the passage was taken from; an example is sendable
+ * only when all of them are. Saved examples without `raw` predate it and are dropped.
+ */
+export type ExamplePassage = {
+	rawIndex: number;
+	raw: ChapterRange;
+	source: string;
+	translation: string;
+};
 
 /** How one character speaks, in a few lines. */
 export type VoiceSheet = { source: string; name: string; voice: string };

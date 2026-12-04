@@ -7,7 +7,7 @@ import type { ModelChoice } from "../core/types.ts";
 import { EngineError, type EngineProvider, pausesRun } from "../engines/engine.ts";
 import { BudgetReached, budgetGuard } from "../knowledge/index.ts";
 import { createRunController } from "../run/controller.ts";
-import { type CliContext, formatUsd, print, warn } from "./context.ts";
+import { type CliContext, formatUsd, markFakeUse, print, warn } from "./context.ts";
 import { attachControls } from "./controls.ts";
 import { countsText, createStatusWriter, describePause, savedOf } from "./status-line.ts";
 
@@ -47,7 +47,8 @@ const MAX_ATTEMPTS = 2;
  * this run counts. `step.finish` runs only when the controller finishes; its
  * paid calls go through `budgetGuard`, a call the budget cannot cover ends
  * the run `paused` with reason budget, and their spend is added to the
- * outcome's totals. Without a TTY nobody can resume, so a pause ends the run
+ * outcome's totals. Any other error from `finish` is rethrown after the
+ * failed jobs are printed. Without a TTY nobody can resume, so a pause ends the run
  * as `paused`. A budget raised with `b` is saved to tsuzuki.json.
  */
 export async function runStep<J extends Job>(
@@ -62,8 +63,9 @@ export async function runStep<J extends Job>(
 		const meter = { cacheRead: 0, prompt: 0, estimate: false };
 		// Null while the controller runs, since it guards the jobs; the budget once `finish` runs.
 		let finishBudget: number | null = null;
+		const source = markFakeUse(workspace, cli.engines);
 		const metered: EngineProvider = (id) => {
-			const availability = cli.engines(id);
+			const availability = source(id);
 			if (availability.kind === "unavailable") return availability;
 			const { engine } = availability;
 			return {
@@ -180,7 +182,11 @@ export async function runStep<J extends Job>(
 			try {
 				await step.finish(new AbortController().signal);
 			} catch (error) {
-				if (!(error instanceof BudgetReached)) throw error;
+				if (!(error instanceof BudgetReached)) {
+					// The error ends the command before reportOutcome: name the failed jobs first.
+					printFailures(cli, [...failures.values()]);
+					throw error;
+				}
 				pausedFor = { kind: "budget", spentUsd: error.spentUsd, budgetUsd: error.budgetUsd };
 			}
 			const extra = store.totalSpendUsd() - before;
@@ -235,8 +241,11 @@ export function reportOutcome(cli: CliContext, command: string, outcome: StepOut
 			);
 			break;
 	}
-	if (s.failed > 0) {
-		for (const { label, message } of outcome.failures) print(cli, `  failed: ${label}: ${message}`);
-	}
+	if (s.failed > 0) printFailures(cli, outcome.failures);
 	return 0;
+}
+
+/** One line per failed job: its label and last error. */
+function printFailures(cli: CliContext, failures: JobFailure[]): void {
+	for (const { label, message } of failures) print(cli, `  failed: ${label}: ${message}`);
 }

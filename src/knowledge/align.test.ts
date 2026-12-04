@@ -299,6 +299,22 @@ describe("align", () => {
 		expect(pairs(groups.filter((g) => g.method === "manual"))).toEqual([["3-3", "3-4"]]);
 	});
 
+	test("narrowing a saved manual group gives its other chapters back to the automatic alignment", async () => {
+		await align(workspace, {
+			verify: null,
+			overrides: [{ raw: { from: 1, to: 2 }, human: { from: 1, to: 2 } }],
+		});
+		const { groups } = await align(workspace, {
+			verify: null,
+			overrides: [{ raw: { from: 1, to: 1 }, human: { from: 1, to: 1 } }],
+		});
+		expect(pairs(groups.slice(0, 2))).toEqual([
+			["1-1", "1-1"],
+			["2-2", "2-2"],
+		]);
+		expect(groups.map((g) => g.method).slice(0, 2)).toEqual(["manual", "auto"]);
+	});
+
 	test("verify after a budget stop calls only for the groups not yet verified", async () => {
 		const runId = workspace.store.startRun("align");
 		const signal = new AbortController().signal;

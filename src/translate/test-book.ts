@@ -116,7 +116,12 @@ export function learnedFor(lang: SourceLang): Learned {
 		glossary: { version: 1, sourceLang: lang, entries: [0, 1, 2].map((i) => entry(lang, i)) },
 		styleGuide: "Keep honorifics out. Short sentences in action scenes.",
 		examples: [
-			{ rawIndex: 1, source: PARAGRAPHS[lang](1)[0] ?? "", translation: "Example rendering." },
+			{
+				rawIndex: 1,
+				raw: { from: 1, to: 1 },
+				source: PARAGRAPHS[lang](1)[0] ?? "",
+				translation: "Example rendering.",
+			},
 		],
 		voices: [
 			{

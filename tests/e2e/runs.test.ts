@@ -2,14 +2,22 @@
 // eval, preconditions, status without keys, and help.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
 import { COMMANDS } from "../../src/cli/main.ts";
 import { EngineError } from "../../src/engines/engine.ts";
 import { createFakeEngine } from "../../src/engines/fake.ts";
 import { NOTES_SCHEMA } from "../../src/knowledge/index.ts";
-import { fakeEngines, makeFixtures, prepareNovel, reply, statusJson, tsuzuki } from "./helpers.ts";
+import {
+	fakeEngines,
+	HUMAN,
+	makeFixtures,
+	prepareNovel,
+	reply,
+	statusJson,
+	tsuzuki,
+} from "./helpers.ts";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -29,7 +37,7 @@ describe("fake engine marker", () => {
 		const before = process.env.TSUZUKI_ENGINE;
 		try {
 			process.env.TSUZUKI_ENGINE = "fake";
-			expect((await tsuzuki(["prepass", "-C", novel], fakeEngines("zh").engines)).code).toBe(0);
+			expect((await tsuzuki(["translate", "-C", novel], fakeEngines("zh").engines)).code).toBe(0);
 			delete process.env.TSUZUKI_ENGINE;
 			const { engines, fake } = fakeEngines("zh");
 			const real = await tsuzuki(["translate", "-C", novel], engines);
@@ -40,6 +48,31 @@ describe("fake engine marker", () => {
 			if (before === undefined) delete process.env.TSUZUKI_ENGINE;
 			else process.env.TSUZUKI_ENGINE = before;
 		}
+	});
+
+	test("a command that makes no engine call under TSUZUKI_ENGINE=fake does not mark the folder", async () => {
+		const { root, novel, cleanup } = await makeFixtures("zh");
+		cleanups.push(cleanup);
+		const importArgs = [
+			"import",
+			"-C",
+			novel,
+			"--raw",
+			join(root, "raw"),
+			"--human",
+			join(root, "human"),
+		];
+		expect((await tsuzuki(["init", novel, "--lang", "zh", "--title", "T"])).code).toBe(0);
+		expect((await tsuzuki(importArgs)).code).toBe(0);
+		const before = process.env.TSUZUKI_ENGINE;
+		try {
+			process.env.TSUZUKI_ENGINE = "fake";
+			expect((await tsuzuki(["align", "-C", novel], fakeEngines("zh").engines)).code).toBe(0);
+		} finally {
+			if (before === undefined) delete process.env.TSUZUKI_ENGINE;
+			else process.env.TSUZUKI_ENGINE = before;
+		}
+		expect((await tsuzuki(["align", "-C", novel])).code).toBe(0);
 	});
 });
 
@@ -106,6 +139,18 @@ describe("translate runs", () => {
 		expect(dry.stdout).toMatch(/Estimated cost: \$\d/);
 		expect(dry.stdout).toContain("## Chapter to translate");
 		expect(fake.calls).toHaveLength(0);
+	});
+
+	test("--dry-run --budget checks the budget without saving it", async () => {
+		const novel = await novelWithLearned();
+		const configPath = join(novel, "tsuzuki.json");
+		const before = readFileSync(configPath, "utf8");
+		const { engines } = fakeEngines("zh");
+		const dry = await tsuzuki(["translate", "-C", novel, "--dry-run", "--budget", "42"], engines);
+		expect(dry.code).toBe(0);
+		expect(readFileSync(configPath, "utf8")).toBe(before);
+		const bad = await tsuzuki(["translate", "-C", novel, "--dry-run", "--budget", "x"], engines);
+		expect(bad.code).toBe(2);
 	});
 
 	test("an invalid --model is a usage error", async () => {
@@ -248,6 +293,51 @@ describe("export", () => {
 		} finally {
 			epub.discardAndClose();
 		}
+	});
+});
+
+describe("export --with-human", () => {
+	test("an untranslated chapter right after the human ones gets a placeholder", async () => {
+		const novel = await novelWithLearned();
+		const { engines } = fakeEngines("zh");
+		expect(
+			(await tsuzuki(["translate", "-C", novel, "--from", "12", "--to", "12"], engines)).code,
+		).toBe(0);
+		expect((await tsuzuki(["export", "-C", novel, "--with-human"])).code).toBe(0);
+		const texts = await epubTexts(novel);
+		expect(texts).toHaveLength(HUMAN + 2);
+		expect(texts[HUMAN]).toContain("Chapter 11 is not translated yet.");
+	});
+});
+
+describe("learn", () => {
+	test("a failed job is reported with its label and error when finish throws", async () => {
+		const { root, novel, cleanup } = await makeFixtures("zh");
+		cleanups.push(cleanup);
+		const setup = fakeEngines("zh");
+		const steps = [
+			["init", novel, "--lang", "zh", "--title", "T"],
+			["import", "-C", novel, "--raw", join(root, "raw"), "--human", join(root, "human")],
+			["align", "-C", novel],
+		];
+		for (const args of steps) expect((await tsuzuki(args, setup.engines)).code).toBe(0);
+		// Chapter 1's check gets bad JSON (a failure); every other training chapter is flagged.
+		const { engines } = fakeEngines("zh", (request) => {
+			if (request.json !== NOTES_SCHEMA) return reply("zh", request);
+			if (request.body.startsWith("Chapter 1:")) return { kind: "ok", text: "not json" };
+			return {
+				kind: "ok",
+				text: JSON.stringify({
+					summary: "",
+					terms: [],
+					contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+				}),
+			};
+		});
+		const learn = await tsuzuki(["learn", "-C", novel, "--holdout", "2"], engines);
+		expect(learn.code).toBe(1);
+		expect(learn.stderr).toContain("Every aligned pair to learn from is blocked");
+		expect(learn.stdout).toContain("failed: raw 1 = human 1:");
 	});
 });
 

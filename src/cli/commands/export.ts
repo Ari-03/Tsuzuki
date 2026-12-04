@@ -22,8 +22,9 @@ const CHAPTER_FILE = /^\d{4,}\.md$/;
 /**
  * Writes a markdown file for every current `done` or `flagged` translation
  * and builds the EPUB from all current translate rows, in raw order. Refused
- * and blocked chapters, and pending chapters between two exported ones, get
- * a one-line placeholder in the EPUB so a gap is never silent. Any other
+ * and blocked chapters, and pending chapters between two exported ones (with
+ * `withHuman`, between the end of the human translation and the last exported
+ * one), get a one-line placeholder in the EPUB so a gap is never silent. Any other
  * chapter file (left from a translation that is no longer current) is
  * deleted. `withHuman` puts the human chapters first, followed by the
  * translations after the human translation ends. Builds nothing, and deletes
@@ -73,9 +74,12 @@ export async function exportBook(
 		}
 	}
 	// A chapter with no current row between two exported ones (not checked, or failed) is a gap too.
+	// With the human chapters first, the gaps start where the human translation ends.
+	const start = translateStart(store.getAlignment());
 	const exported = new Set(machine.map((c) => c.index));
 	const last = Math.max(0, ...exported);
-	for (let index = Math.min(...exported); index < last; index++) {
+	const first = options.withHuman ? start : Math.min(...exported);
+	for (let index = first; index < last; index++) {
 		const chapter = exported.has(index) ? null : store.getChapter("raw", index);
 		if (!chapter) continue;
 		machine.push({
@@ -102,7 +106,6 @@ export async function exportBook(
 
 	let chapters = machine;
 	if (options.withHuman) {
-		const start = translateStart(store.getAlignment());
 		const human = store.listChapters("human").flatMap((info) => {
 			const chapter = store.getChapter("human", info.index);
 			return chapter
