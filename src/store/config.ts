@@ -37,6 +37,11 @@ function number(value: unknown, field: string, opts: { min: number; integer?: bo
 	return value;
 }
 
+function bool(value: unknown, field: string): boolean {
+	if (typeof value !== "boolean") fail(field, "must be true or false");
+	return value;
+}
+
 function oneOf<const T extends readonly string[]>(
 	value: unknown,
 	field: string,
@@ -71,7 +76,10 @@ function band(value: unknown, field: string) {
 	return { min, max };
 }
 
-/** Validates a parsed tsuzuki.json and returns a fresh NovelConfig. Throws naming the bad field. */
+/**
+ * Validates a parsed tsuzuki.json and returns a fresh NovelConfig. Throws naming the bad field.
+ * `export` came later, so a file without it reads as the default.
+ */
 export function parseConfig(value: unknown): NovelConfig {
 	const o = fields(value, "config");
 	const book = fields(o.get("book"), "book");
@@ -80,6 +88,7 @@ export function parseConfig(value: unknown): NovelConfig {
 	const budget = o.get("budgetUsd");
 	const context = fields(o.get("context"), "context");
 	const qc = fields(o.get("qc"), "qc");
+	const exported = o.has("export") ? fields(o.get("export"), "export") : null;
 	return {
 		book: {
 			title: text(book.get("title"), "book.title"),
@@ -108,6 +117,9 @@ export function parseConfig(value: unknown): NovelConfig {
 		qc: {
 			paragraphRatio: band(qc.get("paragraphRatio"), "qc.paragraphRatio"),
 			lengthRatioBand: band(qc.get("lengthRatioBand"), "qc.lengthRatioBand"),
+		},
+		export: {
+			withHuman: exported ? bool(exported.get("withHuman"), "export.withHuman") : false,
 		},
 	};
 }

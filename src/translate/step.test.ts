@@ -66,11 +66,15 @@ const primaryFake = (lang: SourceLang, edit?: (text: string) => FakeReply) =>
 const fallbackFake = (lang: SourceLang, edit?: (text: string) => FakeReply) =>
 	createFakeEngine({ id: "openai-api", respond: translating(lang, edit) });
 
-const translateOptions = (ws: Workspace, overrides: { retryFlagged?: boolean } = {}) => ({
+const translateOptions = (
+	ws: Workspace,
+	overrides: { retryFlagged?: boolean; retryRefused?: boolean } = {},
+) => ({
 	purpose: "translate" as const,
 	range: null,
 	limit: null,
 	retryFlagged: overrides.retryFlagged ?? false,
+	retryRefused: overrides.retryRefused ?? false,
 	choice: ws.config.translate,
 });
 
@@ -352,6 +356,109 @@ describe("refusals", () => {
 		expect(primary.calls).toHaveLength(0);
 		expect(fallback.calls).toHaveLength(0);
 		expect(existsSync(join(ws.paths.chaptersDir, "0004.md"))).toBe(false);
+	});
+});
+
+describe("retryRefused", () => {
+	const openaiChoice: ModelChoice = {
+		engine: "openai-api",
+		model: "gpt-6.2-sol",
+		effort: "medium",
+		thinking: "adaptive",
+	};
+	const jobsOf = (ws: Workspace, engines: EngineProvider, choice = ws.config.translate) =>
+		translateStep(ws, engines, 2, {
+			...translateOptions(ws, { retryRefused: true }),
+			choice,
+		}).jobs.map((j) => j.rawIndex);
+
+	test("a chapter refused while the fallback was unavailable goes to the fallback only", async () => {
+		const ws = book("zh", { raw: 4, human: 3 });
+		const primary = primaryFake("zh", () => ({ kind: "refusal" }));
+		const first = await runFirst(
+			ws,
+			translateStep(ws, providerOf(primary), 1, translateOptions(ws)),
+		);
+		expect(first.saved?.status === "refused" && first.saved.refusedBy).toEqual(["claude-api"]);
+
+		const fallback = fallbackFake("zh");
+		const engines = providerOf(primary, fallback);
+		expect(translateStep(ws, engines, 2, translateOptions(ws)).jobs).toEqual([]);
+		// The only engine left that has not refused it is unavailable: nothing to send.
+		expect(jobsOf(ws, providerOf(primary))).toEqual([]);
+		expect(jobsOf(ws, engines)).toEqual([4]);
+
+		const retry = translateStep(ws, engines, 2, translateOptions(ws, { retryRefused: true }));
+		const { result, saved } = await runFirst(ws, retry);
+		expect(result.mark).toBe("done");
+		expect(saved?.engine).toBe("openai-api");
+		expect(primary.calls).toHaveLength(1);
+		expect(fallback.calls).toHaveLength(1);
+	});
+
+	test("an OpenAI-only refusal is retried on --engine claude-api; a second refusal keeps both", async () => {
+		const ws = book("zh", { raw: 4, human: 3, config: (c) => ({ ...c, fallback: null }) });
+		const openai = fallbackFake("zh", () => ({ kind: "refusal" }));
+		const first = translateStep(ws, providerOf(openai), 1, {
+			...translateOptions(ws),
+			choice: openaiChoice,
+		});
+		await runFirst(ws, first);
+		const claude = primaryFake("zh", () => ({ kind: "refusal" }));
+		const engines = providerOf(claude, openai);
+		expect(jobsOf(ws, engines, openaiChoice)).toEqual([]);
+		expect(jobsOf(ws, engines)).toEqual([4]);
+
+		const { saved } = await runFirst(
+			ws,
+			translateStep(ws, engines, 2, translateOptions(ws, { retryRefused: true })),
+		);
+		expect(saved?.status === "refused" && saved.refusedBy).toEqual(["openai-api", "claude-api"]);
+		expect(openai.calls).toHaveLength(1);
+		expect(claude.calls).toHaveLength(1);
+		expect(jobsOf(ws, engines)).toEqual([]);
+		expect(jobsOf(ws, engines, openaiChoice)).toEqual([]);
+	});
+
+	test("a chapter both engines refused is not pending", async () => {
+		const ws = book("ja", { raw: 4, human: 3 });
+		const primary = primaryFake("ja", () => ({ kind: "refusal" }));
+		const fallback = fallbackFake("ja", () => ({ kind: "refusal" }));
+		const engines = providerOf(primary, fallback);
+		await runFirst(ws, translateStep(ws, engines, 1, translateOptions(ws)));
+		expect(jobsOf(ws, engines)).toEqual([]);
+		expect(jobsOf(ws, engines, openaiChoice)).toEqual([]);
+	});
+
+	test("a retry refused for minors is blocked, with no further engine", async () => {
+		const ws = book("ko", { raw: 4, human: 3, config: (c) => ({ ...c, fallback: null }) });
+		const openai = fallbackFake("ko", () => ({ kind: "refusal" }));
+		await runFirst(
+			ws,
+			translateStep(ws, providerOf(openai), 1, { ...translateOptions(ws), choice: openaiChoice }),
+		);
+		const claude = primaryFake("ko", () => ({ kind: "refusal", category: "involves a minor" }));
+		const engines = clearanceGate(providerOf(claude, openai), ws.store, 0);
+		const { result } = await runFirst(
+			ws,
+			translateStep(ws, engines, 2, translateOptions(ws, { retryRefused: true })),
+		);
+		expect(result.mark).toBe("blocked");
+		expect(openai.calls).toHaveLength(1);
+		await rebuild(ws);
+		expect(jobsOf(ws, providerOf(claude, openai))).toEqual([]);
+	});
+
+	test("a blocked chapter is never pending", async () => {
+		const ws = book("zh", { raw: 6, human: 3, blocked: { 4: "minors", 5: "refused" } });
+		const primary = primaryFake("zh");
+		const engines = providerOf(primary, fallbackFake("zh"));
+		const step = translateStep(ws, engines, 1, translateOptions(ws));
+		for (const job of step.jobs) await step.worker(job, signal);
+		expect(ws.store.currentTranslation(4, "translate")?.status).toBe("blocked");
+		expect(ws.store.currentTranslation(5, "translate")?.status).toBe("blocked");
+		expect(jobsOf(ws, engines)).toEqual([]);
+		expect(jobsOf(ws, engines, openaiChoice)).toEqual([]);
 	});
 });
 

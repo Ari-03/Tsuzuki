@@ -31,8 +31,8 @@ Shows the status line and accepts the key controls; run it again to resume.
 			if (store.getAlignment().length === 0) {
 				throw new Error("No alignment yet. Run `tsuzuki align` first.");
 			}
-			requireEngine(cli, config.cheap);
-			requireEngine(cli, config.translate);
+			requireEngine(cli, config.cheap, "cheap");
+			requireEngine(cli, config.translate, "translate");
 			const holdout = holdoutFlag ?? config.holdout;
 			// Read after the run: groups left out because a raw chapter is blocked or unchecked,
 			// and why a stale glossary was rebuilt.

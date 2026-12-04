@@ -30,7 +30,7 @@ flags. New terms join learned/glossary.json as provisional entries when the run 
 				throw new Error("No glossary yet. Run `tsuzuki learn` first.");
 			}
 			const range = rangeFlags(values, store.chapterCount("raw"));
-			requireEngine(cli, config.cheap);
+			requireEngine(cli, config.cheap, "cheap");
 			const outcome = await runStep(
 				(runId, engines) => prepassStep(workspace, engines, runId, range),
 				{

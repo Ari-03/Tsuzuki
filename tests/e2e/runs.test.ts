@@ -7,7 +7,8 @@ import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } 
 import { join } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
 import { COMMANDS } from "../../src/cli/main.ts";
-import { EngineError, type EngineRequest } from "../../src/engines/engine.ts";
+import { DEFAULT_CONFIG } from "../../src/core/types.ts";
+import { EngineError, type EngineProvider, type EngineRequest } from "../../src/engines/engine.ts";
 import { createFakeEngine } from "../../src/engines/fake.ts";
 import { NOTES_SCHEMA } from "../../src/knowledge/index.ts";
 import {
@@ -333,6 +334,129 @@ describe("export --with-human", () => {
 		const texts = await epubTexts(novel);
 		expect(texts).toHaveLength(HUMAN + 2);
 		expect(texts[HUMAN]).toContain("Chapter 11 is not translated yet.");
+	});
+});
+
+describe("remembered --with-human", () => {
+	test("translate keeps the human chapters after export --with-human, until --no-with-human", async () => {
+		const novel = await novelWithLearned();
+		const { engines } = fakeEngines("zh");
+		const translate = (...args: string[]) => tsuzuki(["translate", "-C", novel, ...args], engines);
+		expect((await translate("--from", "11", "--to", "11")).code).toBe(0);
+		expect(await epubTexts(novel)).toHaveLength(1);
+		expect((await tsuzuki(["export", "-C", novel, "--with-human"])).code).toBe(0);
+		const saved = () => JSON.parse(readFileSync(join(novel, "tsuzuki.json"), "utf8")).export;
+		expect(saved()).toEqual({ withHuman: true });
+
+		expect((await translate()).code).toBe(0);
+		expect(await epubTexts(novel)).toHaveLength(HUMAN + 3);
+		expect((await tsuzuki(["export", "-C", novel])).code).toBe(0);
+		expect(await epubTexts(novel)).toHaveLength(HUMAN + 3);
+
+		expect((await tsuzuki(["export", "-C", novel, "--no-with-human"])).code).toBe(0);
+		expect(saved()).toEqual({ withHuman: false });
+		expect((await translate()).code).toBe(0);
+		expect(await epubTexts(novel)).toHaveLength(3);
+	});
+});
+
+// Serves each fake as its own engine id; every other engine is unavailable.
+const only =
+	(...fakes: ReturnType<typeof createFakeEngine>[]): EngineProvider =>
+	(id) => {
+		const engine = fakes.find((f) => f.id === id);
+		return engine ? { kind: "ready", engine } : { kind: "unavailable", id, reason: "no key" };
+	};
+
+describe("translate --retry-refused", () => {
+	test("sends a chapter claude-api refused to openai-api once it is set up, and nothing else", async () => {
+		const novel = await novelWithLearned();
+		const claude = createFakeEngine({
+			id: "claude-api",
+			respond: (request) =>
+				request.purpose === "translate" && request.body.includes("第11章")
+					? { kind: "refusal" }
+					: reply("zh", request),
+		});
+		const first = await tsuzuki(["translate", "-C", novel], only(claude));
+		expect(first.stdout).toContain("refused 1");
+		const dry = async (engines: EngineProvider, ...args: string[]) =>
+			(await tsuzuki(["translate", "-C", novel, "--dry-run", ...args], engines)).stdout;
+		expect(await dry(only(claude), "--retry-refused")).toContain("Dry run: 0 chapters");
+
+		const openai = createFakeEngine({ id: "openai-api", respond: (r) => reply("zh", r) });
+		const both = only(claude, openai);
+		expect(await dry(both)).toContain("Dry run: 0 chapters");
+		const retryDry = await dry(both, "--retry-refused");
+		expect(retryDry).toContain("Dry run: 1 chapters");
+		expect(retryDry).toContain("Refused before: 11");
+
+		const claudeCalls = claude.calls.length;
+		const retry = await tsuzuki(["translate", "-C", novel, "--retry-refused"], both);
+		expect(retry.code).toBe(0);
+		expect(claude.calls).toHaveLength(claudeCalls);
+		expect(openai.calls).toHaveLength(1);
+		expect((await statusJson(novel, both)).chapters.translate.done).toBe(3);
+
+		const help = await tsuzuki(["translate", "--help"]);
+		expect(help.stdout).toContain("--retry-refused");
+	});
+});
+
+describe("init --provider", () => {
+	test("openai writes OpenAI blocks with no fallback; a missing key names it and the flag", async () => {
+		const { root, novel, cleanup } = await makeFixtures("zh");
+		cleanups.push(cleanup);
+		expect((await tsuzuki(["init", novel, "--lang", "zh", "--provider", "openai"])).code).toBe(0);
+		const config = JSON.parse(readFileSync(join(novel, "tsuzuki.json"), "utf8"));
+		expect(config.translate).toEqual({
+			engine: "openai-api",
+			model: "gpt-6.2-sol",
+			effort: "medium",
+			thinking: "adaptive",
+		});
+		expect(config.cheap).toEqual({
+			engine: "openai-api",
+			model: "gpt-6-luna",
+			effort: "low",
+			thinking: "off",
+		});
+		expect(config.fallback).toBeNull();
+		expect(config.export).toEqual({ withHuman: false });
+
+		const human = join(root, "human");
+		expect(
+			(await tsuzuki(["import", "-C", novel, "--raw", join(root, "raw"), "--human", human])).code,
+		).toBe(0);
+		expect((await tsuzuki(["align", "-C", novel])).code).toBe(0);
+		const learn = await tsuzuki(["learn", "-C", novel], only());
+		expect(learn.code).toBe(1);
+		expect(learn.stderr).toContain(
+			"Engine openai-api is unavailable (no key). Set OPENAI_API_KEY.",
+		);
+		expect(learn.stderr).toContain("`cheap` block");
+		expect(learn.stderr).toContain("tsuzuki init --provider claude");
+		expect(learn.stderr).not.toContain("ANTHROPIC_API_KEY");
+	});
+
+	test("claude writes the default blocks; an unknown provider is a usage error", async () => {
+		const { root, novel, cleanup } = await makeFixtures("ko");
+		cleanups.push(cleanup);
+		expect((await tsuzuki(["init", novel, "--lang", "ko", "--provider", "claude"])).code).toBe(0);
+		const config = JSON.parse(readFileSync(join(novel, "tsuzuki.json"), "utf8"));
+		const { translate, cheap, fallback } = DEFAULT_CONFIG;
+		expect({ translate: config.translate, cheap: config.cheap, fallback: config.fallback }).toEqual(
+			{
+				translate,
+				cheap,
+				fallback,
+			},
+		);
+		const other = join(root, "other");
+		const bad = await tsuzuki(["init", other, "--lang", "ko", "--provider", "gemini"]);
+		expect(bad.code).toBe(2);
+		expect(bad.stderr).toContain("--provider must be claude or openai");
+		expect(existsSync(other)).toBe(false);
 	});
 });
 

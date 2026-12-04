@@ -155,6 +155,27 @@ test("parseConfig names the bad field", () => {
 	});
 });
 
+test("a tsuzuki.json without an export block loads with withHuman off", () => {
+	const { export: _, ...older } = { book, ...DEFAULT_CONFIG };
+	expect(parseConfig(older).export).toEqual({ withHuman: false });
+	const good = { book, ...DEFAULT_CONFIG };
+	expect(parseConfig({ ...good, export: { withHuman: true } }).export).toEqual({ withHuman: true });
+	expect(() => parseConfig({ ...good, export: { withHuman: "yes" } })).toThrow(
+		/export\.withHuman must be true or false/,
+	);
+});
+
+test("initWorkspace writes the model blocks it is given over the defaults", () => {
+	const openai = {
+		translate: { ...DEFAULT_CONFIG.translate, engine: "openai-api", model: "gpt-6.2-sol" },
+		cheap: { ...DEFAULT_CONFIG.cheap, engine: "openai-api", model: "gpt-6-luna" },
+		fallback: null,
+	} as const;
+	const ws = initWorkspace(dir, book, openai);
+	expect(ws.config).toEqual({ book, ...DEFAULT_CONFIG, ...openai });
+	ws.close();
+});
+
 test("an exclusive open holds tsuzuki.lock until close; a second one is refused", () => {
 	initWorkspace(dir, book).close();
 	const lock = join(workspacePaths(dir).root, "tsuzuki.lock");

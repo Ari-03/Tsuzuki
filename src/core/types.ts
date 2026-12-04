@@ -333,6 +333,8 @@ export type NovelConfig = {
 		/** Allowed deviation from the learned length ratio, as multipliers. */
 		lengthRatioBand: { min: number; max: number };
 	};
+	/** The last `export --with-human` choice; translate's EPUB rebuild uses it too. */
+	export: { withHuman: boolean };
 };
 
 /** Defaults for everything except the book. `init` writes these out in full. */
@@ -355,4 +357,5 @@ export const DEFAULT_CONFIG: Omit<NovelConfig, "book"> = {
 		paragraphRatio: { min: 0.6, max: 1.6 },
 		lengthRatioBand: { min: 0.5, max: 1.8 },
 	},
+	export: { withHuman: false },
 };

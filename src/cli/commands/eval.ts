@@ -27,7 +27,7 @@ ${RUN_FLAGS_HELP}
 			}
 			holdoutRawIndexes(store);
 			const { choice, concurrency } = applyRunFlags(workspace, values);
-			requireEngine(cli, choice);
+			requireEngine(cli, choice, "translate");
 			const fallback = config.fallback;
 			const judgeChoice: ModelChoice =
 				fallback && cli.engines(fallback.engine).kind === "ready" ? fallback : choice;

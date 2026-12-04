@@ -92,11 +92,18 @@ function readConfig(path: string): NovelConfig {
 	return parseConfig(parsed);
 }
 
-/** Creates a novel folder with tsuzuki.json holding every default. Refuses an existing workspace. */
-export function initWorkspace(dir: string, book: Book): Workspace {
+/**
+ * Creates a novel folder with tsuzuki.json holding every default, with `overrides`
+ * (init's provider blocks) written over them. Refuses an existing workspace.
+ */
+export function initWorkspace(
+	dir: string,
+	book: Book,
+	overrides: Partial<Omit<NovelConfig, "book">> = {},
+): Workspace {
 	const paths = workspacePaths(dir, book.title);
 	if (existsSync(paths.config)) throw new Error(`${paths.config} already exists`);
-	const config = parseConfig({ book, ...DEFAULT_CONFIG });
+	const config = parseConfig({ book, ...DEFAULT_CONFIG, ...overrides });
 	for (const folder of [paths.learnedDir, paths.chaptersDir, paths.evalDir]) {
 		mkdirSync(folder, { recursive: true });
 	}

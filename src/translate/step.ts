@@ -47,6 +47,11 @@ export type TranslateStepOptions = {
 	limit: number | null;
 	/** Also retranslate chapters whose current row is flagged. */
 	retryFlagged: boolean;
+	/**
+	 * Also send chapters whose current row is refused, but only to the primary or fallback
+	 * engines not in its `refusedBy`, and only when one of them is usable. Translate only.
+	 */
+	retryRefused?: boolean;
 	choice: ModelChoice;
 };
 
@@ -113,8 +118,10 @@ function readyEngine(engines: EngineProvider, id: EngineId): Engine {
  * requested with a different choice (engine, model, effort or thinking), or a
  * `done` or `flagged` row built at another generation, also counts as
  * pending, so a second eval with another configuration translates the holdout
- * again. Jobs are the pending chapters with current or blocking notes;
- * pending chapters whose notes are missing, or clean and stale, are left out
+ * again. With `retryRefused`, a refused row is pending when an engine on its
+ * route (`routeOf`) is usable; a blocked row never is. Jobs are the pending
+ * chapters with current or blocking notes; pending chapters whose notes are
+ * missing, or clean and stale, are left out
  * and listed in `needsPrepass`. Every request and saved row carries the
  * generation, and the clearance gate stops the run once it moves.
  */
@@ -150,9 +157,23 @@ export function translateStep(
 			i <= rawCount &&
 			(!options.range || (i >= options.range.from && i <= options.range.to)),
 	);
+	// Where a chapter goes, in order: the primary, then the fallback when it runs on another
+	// engine. A refused row being retried leaves out every engine that refused it.
+	const fallbackChoice =
+		config.fallback && config.fallback.engine !== choice.engine ? config.fallback : null;
+	const refusedBefore = (current: Translation | null) =>
+		options.retryRefused && current?.status === "refused" ? current : null;
+	const routeOf = (current: Translation | null) => {
+		const refusedBy = refusedBefore(current)?.refusedBy ?? [];
+		return [choice, fallbackChoice].filter(
+			(c): c is ModelChoice => c !== null && !refusedBy.includes(c.engine),
+		);
+	};
 	const isPending = (current: Translation | null) =>
 		current === null ||
 		(options.retryFlagged && current.status === "flagged") ||
+		(refusedBefore(current) !== null &&
+			routeOf(current).some((c) => engines(c.engine).kind === "ready")) ||
 		(purpose === "eval" &&
 			(!sameChoice(current.requested, choice) ||
 				((current.status === "done" || current.status === "flagged") &&
@@ -189,7 +210,8 @@ export function translateStep(
 			results.map((r) => ledgerEntry(r, { runId, purpose, rawIndex: translation.rawIndex })),
 		);
 
-	// Translates one chapter: blocked check, primary call, one fallback retry on refusal, QC, save.
+	// Translates one chapter: blocked check, first call on its route, one retry on the next engine
+	// after a refusal, QC, save.
 	const worker: Worker<ChapterJob> = async (job, signal) => {
 		const chapter = store.getChapter("raw", job.rawIndex);
 		if (!chapter) throw new Error(`Raw chapter ${job.rawIndex} is not in the database`);
@@ -224,6 +246,7 @@ export function translateStep(
 		const blockedReason = blockedReasonOf(store.getNotes(chapter.index), chapter.index);
 		if (blockedReason) return saveBlocked(blockedReason, null);
 
+		const current = store.currentTranslation(chapter.index, purpose);
 		const prompt = buildChapterPrompt({
 			prefix,
 			prefixHash,
@@ -231,11 +254,7 @@ export function translateStep(
 			config,
 			chapter,
 			...contextOf(workspace, chapter.index, generation),
-			retryFindings: retryFindingsOf(
-				store.currentTranslation(chapter.index, purpose),
-				options.retryFlagged,
-				generation,
-			),
+			retryFindings: retryFindingsOf(current, options.retryFlagged, generation),
 		});
 		const expectedChars = [...stripRuby(chapter.text).trim()].length * lengthRatio;
 
@@ -274,17 +293,13 @@ export function translateStep(
 			}
 		};
 
-		const primary = await call(choice, readyEngine(engines, choice.engine));
-		let result = primary;
-		const fallbackChoice = config.fallback;
-		if (
-			refusalOf(primary, expectedChars) !== null &&
-			!minorsRefusal(primary) &&
-			fallbackChoice &&
-			fallbackChoice.engine !== choice.engine
-		) {
-			const fallback = engines(fallbackChoice.engine);
-			if (fallback.kind === "ready") result = await call(fallbackChoice, fallback.engine);
+		const [firstChoice, nextChoice] = routeOf(current);
+		if (!firstChoice) throw new Error(`Raw chapter ${chapter.index} has no engine left to try`);
+		const first = await call(firstChoice, readyEngine(engines, firstChoice.engine));
+		let result = first;
+		if (refusalOf(first, expectedChars) !== null && !minorsRefusal(first) && nextChoice) {
+			const next = engines(nextChoice.engine);
+			if (next.kind === "ready") result = await call(nextChoice, next.engine);
 		}
 
 		// `call` flagged the chapter, which raised the clearance generation, so nothing built
@@ -293,14 +308,15 @@ export function translateStep(
 
 		const totals = totalsOf(result);
 		if (result.kind === "refusal" || refusalOf(result, expectedChars) !== null) {
+			// A retried chapter keeps the engines that refused it before, so none is asked twice.
+			const earlier = refusedBefore(current);
+			const details = results.map((r) => `${r.engine} ${r.model}: ${refusalOf(r, expectedChars)}`);
 			save(
 				{
 					...totals,
 					status: "refused",
-					refusedBy: results.map((r) => r.engine),
-					detail: results
-						.map((r) => `${r.engine} ${r.model}: ${refusalOf(r, expectedChars)}`)
-						.join("; "),
+					refusedBy: [...new Set([...(earlier?.refusedBy ?? []), ...results.map((r) => r.engine)])],
+					detail: [...(earlier ? [earlier.detail] : []), ...details].join("; "),
 				},
 				results,
 			);

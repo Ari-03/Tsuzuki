@@ -1,4 +1,5 @@
-// `tsuzuki export`: rewrite out/chapters/*.md and rebuild the EPUB from the database.
+// `tsuzuki export`: rewrite out/chapters/*.md and rebuild the EPUB from the database,
+// with or without the human chapters as tsuzuki.json last saved.
 
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -129,22 +130,30 @@ export async function exportBook(
 export const exportCommand: Command = {
 	name: "export",
 	summary: "Rewrite the chapter files and rebuild the EPUB",
-	usage: `Usage: tsuzuki export [-C <dir>] [--with-human] [--epub <path>]
+	usage: `Usage: tsuzuki export [-C <dir>] [--with-human | --no-with-human] [--epub <path>]
 
 Rewrites out/chapters/*.md and rebuilds the EPUB from the translations in the database.
 Refused and blocked chapters, and untranslated ones between translated chapters, appear as a
 one-line placeholder.
 
-  --with-human        Put the human-translated chapters first
+  --with-human        Put the human-translated chapters first. Saved to tsuzuki.json, so
+                      a bare export and translate's own EPUB rebuilds keep doing it
+  --no-with-human     Machine-translated chapters only (the default); saved the same way
   --epub <path>       Write the EPUB here (default: out/<title>.epub)`,
 	async run(args, cli) {
 		const { values } = parseFlags(args, {
 			"with-human": { type: "boolean" },
 			epub: { type: "string" },
 		});
-		return withWorkspace(values, null, async (workspace) => {
+		const flag = values["with-human"];
+		// Saving the choice writes tsuzuki.json, so it takes the novel's lock; a bare export does not.
+		return withWorkspace(values, flag === undefined ? null : "export", async (workspace) => {
+			const { config } = workspace;
+			if (flag !== undefined && flag !== config.export.withHuman) {
+				workspace.saveConfig({ ...config, export: { withHuman: flag } });
+			}
 			const result = await exportBook(workspace, {
-				withHuman: values["with-human"] ?? false,
+				withHuman: flag ?? config.export.withHuman,
 				epubPath: values.epub ?? null,
 			});
 			if (result.epubPath === null) {

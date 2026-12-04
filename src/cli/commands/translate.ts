@@ -82,6 +82,15 @@ function dryRun(cli: CliContext, workspace: Workspace, options: TranslateStepOpt
 		cli,
 		`Estimated cost: ${formatUsd(total)} (a rough estimate; measured costs replace it once chapters finish).`,
 	);
+	const refused = step.jobs
+		.filter((job) => store.currentTranslation(job.rawIndex, "translate")?.status === "refused")
+		.map((job) => job.rawIndex);
+	if (refused.length > 0) {
+		print(
+			cli,
+			`Refused before: ${refused.join(", ")}. Each goes only to an engine that has not refused it.`,
+		);
+	}
 	const first = step.jobs[0];
 	const { generation } = step;
 	const learned = currentLearned(workspace, generation);
@@ -128,13 +137,16 @@ export const translateCommand: Command = {
 
 Translates every pending raw chapter after the human translation. Each chapter is saved the
 moment it finishes, to the database and out/chapters/NNNN.md; the EPUB is rebuilt every 25
-chapters and when the run pauses, stops or finishes. Run it again to resume.
+chapters and when the run pauses, stops or finishes, with the human chapters first when the
+last export asked for --with-human. Run it again to resume.
 
   --from <n>          First raw chapter
   --to <n>            Last raw chapter
   --limit <n>         At most this many chapters
 ${RUN_FLAGS_HELP}
   --retry-flagged     Also retranslate chapters QC flagged, telling the model what was wrong
+  --retry-refused     Also send refused chapters again, only to the translate or fallback
+                      engine that has not refused them yet. Never a chapter blocked for minors
   --dry-run           Print the job count, estimated cost and first prompt; call nothing`,
 	async run(args, cli) {
 		const { values } = parseFlags(args, {
@@ -143,6 +155,7 @@ ${RUN_FLAGS_HELP}
 			limit: { type: "string" },
 			...RUN_FLAGS,
 			"retry-flagged": { type: "boolean" },
+			"retry-refused": { type: "boolean" },
 			"dry-run": { type: "boolean" },
 		});
 		return withWorkspace(values, values["dry-run"] ? null : "translate", async (workspace) => {
@@ -157,11 +170,12 @@ ${RUN_FLAGS_HELP}
 				range: rangeFlags(values, workspace.store.chapterCount("raw")),
 				limit: intFlag(values.limit, "limit") ?? null,
 				retryFlagged: values["retry-flagged"] ?? false,
+				retryRefused: values["retry-refused"] ?? false,
 				choice,
 			};
 			if (values["dry-run"]) return dryRun(cli, workspace, options);
 
-			requireEngine(cli, choice);
+			requireEngine(cli, choice, "translate");
 			const outcome = await runStep(
 				(runId, engines) => {
 					const step = translateStep(workspace, engines, runId, options);
@@ -175,7 +189,10 @@ ${RUN_FLAGS_HELP}
 					choice,
 					concurrency,
 					rebuildEpub: async () => {
-						await exportBook(workspace, { withHuman: false, epubPath: null });
+						await exportBook(workspace, {
+							withHuman: workspace.config.export.withHuman,
+							epubPath: null,
+						});
 					},
 				},
 			);

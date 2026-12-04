@@ -51,8 +51,8 @@ const COMMON = { dir: { type: "string", short: "C" } } as const satisfies ParseA
 
 /**
  * Parses a command's flags strictly with `node:util` parseArgs, adding
- * `-C/--dir`. Unknown flags, missing values and more than `maxPositionals`
- * positionals become a UsageError.
+ * `-C/--dir`. A boolean flag `--x` also takes `--no-x`. Unknown flags, missing
+ * values and more than `maxPositionals` positionals become a UsageError.
  */
 export function parseFlags<const O extends ParseArgsOptionsConfig>(
 	args: string[],
@@ -66,6 +66,7 @@ export function parseFlags<const O extends ParseArgsOptionsConfig>(
 				options: { ...COMMON, ...options },
 				strict: true,
 				allowPositionals: true,
+				allowNegative: true,
 			});
 		} catch (error) {
 			throw new UsageError(error instanceof Error ? error.message : String(error));
@@ -223,12 +224,22 @@ export const ENGINE_SETUP: Record<EngineId, string> = {
 	"claude-plan": "The claude-plan engine is not part of v1.",
 };
 
-/** Throws a plain sentence when the engine for `choice` is unavailable. */
-export function requireEngine(cli: CliContext, choice: ModelChoice): void {
+/**
+ * Throws a plain sentence when the engine for `choice` is unavailable: what to set up for
+ * that engine, and the tsuzuki.json `block` that asked for it, as the other way out.
+ */
+export function requireEngine(
+	cli: CliContext,
+	choice: ModelChoice,
+	block: "translate" | "cheap",
+): void {
 	const availability = cli.engines(choice.engine);
 	if (availability.kind === "unavailable") {
+		const [other, name] =
+			choice.engine === "claude-api" ? ["openai", "OpenAI"] : ["claude", "Claude"];
 		throw new Error(
-			`Engine ${choice.engine} is unavailable (${availability.reason}). ${ENGINE_SETUP[choice.engine]}`,
+			`Engine ${choice.engine} is unavailable (${availability.reason}). ${ENGINE_SETUP[choice.engine]} ` +
+				`Or point the \`${block}\` block of tsuzuki.json at another engine (\`tsuzuki init --provider ${other}\` sets up a new novel for ${name}).`,
 		);
 	}
 }

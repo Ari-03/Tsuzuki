@@ -22,12 +22,13 @@ Set up at least one provider. Neither is required, and you do not need both. A k
 
 The defaults translate with Claude and retry a refused chapter once on OpenAI. If OpenAI is not set up, refusals are simply not retried. `tsuzuki status` shows which engines are usable.
 
-To run on OpenAI only, change both the `translate` and the `cheap` block in the novel's `tsuzuki.json` after `tsuzuki init` (`fallback` can stay as it is):
+To run on OpenAI only, create the novel folder with `--provider openai`:
 
-```json
-"translate": { "engine": "openai-api", "model": "gpt-6.2-sol", "effort": "medium", "thinking": "adaptive" },
-"cheap": { "engine": "openai-api", "model": "gpt-6-luna", "effort": "low", "thinking": "off" },
+```sh
+tsuzuki init my-novel --lang zh --title "My Novel" --provider openai
 ```
+
+That writes `gpt-6.2-sol` for `translate`, `gpt-6-luna` for `cheap` and no fallback into `tsuzuki.json`. `--provider claude` is the default. For a folder you already created, change the `translate` and `cheap` blocks in its `tsuzuki.json` by hand. If a command needs an engine that is not set up, the error names the key to set and the block that asked for it.
 
 The Claude models are `claude-sonnet-5-5` (default), `claude-opus-5-5` and `claude-haiku-5-5` (default for `cheap`).
 
@@ -36,7 +37,7 @@ To try every command with no keys, set `TSUZUKI_ENGINE=fake`: a fake engine answ
 ## A new novel, start to finish
 
 ```sh
-tsuzuki init my-novel --lang zh --title "My Novel"          # creates my-novel/tsuzuki.json
+tsuzuki init my-novel --lang zh --title "My Novel"          # creates my-novel/tsuzuki.json (add --provider openai for OpenAI only)
 cd my-novel
 tsuzuki import --raw ~/novel/raw.epub --human ~/novel/fan-tl/  # an EPUB or a folder of .txt/.md/.html
 tsuzuki align                    # pairs raw and human chapters; --show lists them, --set fixes one (kept until --reset)
@@ -45,7 +46,7 @@ tsuzuki prepass                  # summary, terms and content flags for each raw
 tsuzuki eval                     # translates the held-out chapters blind; writes eval/report-<run>.md
 tsuzuki translate --dry-run      # job count, estimated cost and the first prompt; no calls
 tsuzuki translate --budget 60    # translates everything after the human translation
-tsuzuki export --with-human      # rewrites out/chapters/*.md and the EPUB
+tsuzuki export --with-human      # rewrites out/chapters/*.md and the EPUB, fan translation first (remembered)
 tsuzuki status                   # counts, spend, flagged chapters, engines
 ```
 
@@ -61,9 +62,9 @@ translate paused: raw chapter 212 was flagged for sexual content involving minor
 
 Run `tsuzuki learn`, then `tsuzuki prepass`, then the command again. `learn` keeps the holdout you last gave it with `--holdout` (it is saved in `tsuzuki.json`), so the split does not change. Both replay saved replies, so the rebuild costs little or nothing. `tsuzuki status` says whether the learned data is current. Glossary entries you added or edited by hand survive the rebuild only when their `"origin"` is `"manual"`.
 
-To resume after a pause, a stop or a crash, run the same command again. Finished chapters are saved the moment they finish and are skipped next time. `translate --retry-flagged` retranslates only the chapters QC flagged. A chapter the providers refused stays refused and is not sent again.
+To resume after a pause, a stop or a crash, run the same command again. Finished chapters are saved the moment they finish and are skipped next time. `translate --retry-flagged` retranslates only the chapters QC flagged. A chapter the providers refused stays refused and is not sent again, unless you run `translate --retry-refused`: it sends each refused chapter only to the `translate` or `fallback` engine (after any `--engine`) that has not refused it yet, for example once you have set up the second provider. A chapter blocked for minors, or whose content check was refused, is never sent under any flag. `translate --retry-refused --dry-run` lists the chapters it would send again.
 
-`translate` rebuilds the EPUB with the machine-translated chapters only. Run `tsuzuki export --with-human` afterwards (also after a resumed run) for one book that starts with the fan translation.
+`export --with-human` is remembered in `tsuzuki.json` (`"export": { "withHuman": true }`), so a bare `export` and the EPUB that `translate` rebuilds keep the fan-translated chapters first. `export --no-with-human` goes back to machine-translated chapters only. Both flags save the choice, so they wait their turn like `translate`: they fail while another command is running in the folder.
 
 An EPUB item with under 200 characters of text (a cover or title page, usually) is skipped on import; `import --min-chars <n>` changes that.
 
