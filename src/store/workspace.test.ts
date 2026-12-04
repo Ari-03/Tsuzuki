@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CONFIG, type Glossary } from "../core/types.ts";
-import { initWorkspace, openWorkspace, parseConfig, workspacePaths } from "./index.ts";
+import { initWorkspace, lockStatus, openWorkspace, parseConfig, workspacePaths } from "./index.ts";
 
 let dir: string;
 beforeEach(() => {
@@ -207,4 +207,41 @@ test("a lock left by a dead process is taken over", () => {
 	});
 	ws.close();
 	expect(existsSync(lock)).toBe(false);
+});
+
+test("lockStatus is null without a lock and names this process while it holds one", () => {
+	initWorkspace(dir, book).close();
+	expect(lockStatus(dir)).toBeNull();
+	const ws = openWorkspace(dir, { exclusive: "translate from the web UI" });
+	expect(lockStatus(dir)).toEqual({
+		pid: process.pid,
+		command: "translate from the web UI",
+		startedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
+		alive: true,
+		own: true,
+	});
+	ws.close();
+	expect(lockStatus(dir)).toBeNull();
+});
+
+test("lockStatus reports a lock left by a dead process as not alive, and does not take it", () => {
+	initWorkspace(dir, book).close();
+	const lock = join(workspacePaths(dir).root, "tsuzuki.lock");
+	const dead = Bun.spawnSync(["true"]).pid;
+	const held = { pid: dead, command: "learn", startedAt: "2026-12-04T09:10:00.000Z" };
+	writeFileSync(lock, JSON.stringify(held));
+	expect(lockStatus(dir)).toEqual({ ...held, alive: false, own: false });
+	expect(JSON.parse(readFileSync(lock, "utf8"))).toEqual(held);
+});
+
+test("lockStatus reports another live process as alive and not own", () => {
+	initWorkspace(dir, book).close();
+	const lock = join(workspacePaths(dir).root, "tsuzuki.lock");
+	const other = Bun.spawn(["sleep", "5"]);
+	try {
+		writeFileSync(lock, JSON.stringify({ pid: other.pid, command: "translate", startedAt: "x" }));
+		expect(lockStatus(dir)).toMatchObject({ pid: other.pid, alive: true, own: false });
+	} finally {
+		other.kill();
+	}
 });

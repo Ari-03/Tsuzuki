@@ -1,15 +1,8 @@
 // `tsuzuki align`: pair raw and human chapters, optionally checked by the cheap model.
 
+import { type AlignOverride, alignNovel, BudgetReached } from "../../app/index.ts";
 import type { AlignmentGroup, ChapterRange } from "../../core/types.ts";
-import { type AlignOverride, align, BudgetReached, budgetGuard } from "../../knowledge/index.ts";
-import {
-	type Command,
-	parseFlags,
-	print,
-	UsageError,
-	withWorkspace,
-	workspaceEngines,
-} from "../context.ts";
+import { type Command, parseFlags, print, UsageError, withWorkspace } from "../context.ts";
 
 const OVERRIDE = /^raw:(\d+)(?:-(\d+))?=human:(\d+)(?:-(\d+))?$/;
 
@@ -53,36 +46,11 @@ Groups set by hand or checked by --verify are kept when you run it again.
 		});
 		const overrides = (values.set ?? []).map(parseOverride);
 		return withWorkspace(values, "align", async (workspace) => {
-			const { store } = workspace;
-			if (store.chapterCount("raw") === 0 || store.chapterCount("human") === 0) {
-				throw new Error(
-					"Both sides must be imported first. Run `tsuzuki import --raw <path> --human <path>`.",
-				);
-			}
-			const runId = values.verify ? store.startRun("align") : null;
-			let result: Awaited<ReturnType<typeof align>>;
-			try {
-				result = await align(workspace, {
-					overrides,
-					reset: values.reset ?? false,
-					verify:
-						runId === null
-							? null
-							: {
-									engines: budgetGuard(
-										workspaceEngines(cli, workspace),
-										store,
-										() => workspace.config.budgetUsd,
-									),
-									runId,
-									signal: new AbortController().signal,
-								},
-				});
-				if (runId !== null) store.endRun(runId, "finished");
-			} catch (error) {
-				if (runId !== null) store.endRun(runId, "error");
-				throw error;
-			}
+			const result = await alignNovel(workspace, cli.engines, {
+				overrides,
+				reset: values.reset ?? false,
+				verify: values.verify ?? false,
+			});
 			const { groups, weak, firstUntranslatedRaw, unverified, stoppedBy, skipped } = result;
 			const paired = groups.filter((g) => g.raw && g.human).length;
 			print(cli, `${groups.length} groups, ${paired} with both sides.`);

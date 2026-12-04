@@ -1,41 +1,8 @@
 // `tsuzuki init <dir>`: create a novel folder with every default written out,
 // with the model blocks of the chosen provider.
 
-import { existsSync } from "node:fs";
-import { basename, resolve } from "node:path";
-import { DEFAULT_CONFIG, type NovelConfig, type SourceLang } from "../../core/types.ts";
-import { initWorkspace, workspacePaths } from "../../store/index.ts";
+import { createNovel, isNovelProvider, isSourceLang } from "../../app/index.ts";
 import { type Command, parseFlags, print, UsageError } from "../context.ts";
-
-const LANGS = ["zh", "ko", "ja"] as const satisfies readonly SourceLang[];
-
-const isLang = (value: string): value is SourceLang => LANGS.some((lang) => lang === value);
-
-/**
- * The model blocks `init --provider` writes. Claude is the defaults; each falls back to the
- * other provider's translate model, which is skipped while that provider is not set up.
- */
-const PROVIDERS = {
-	claude: {
-		translate: DEFAULT_CONFIG.translate,
-		cheap: DEFAULT_CONFIG.cheap,
-		fallback: DEFAULT_CONFIG.fallback,
-	},
-	openai: {
-		translate: {
-			engine: "openai-api",
-			model: "gpt-6.2-sol",
-			effort: "medium",
-			thinking: "adaptive",
-		},
-		cheap: { engine: "openai-api", model: "gpt-6-luna", effort: "low", thinking: "off" },
-		fallback: DEFAULT_CONFIG.translate,
-	},
-} as const satisfies Record<string, Pick<NovelConfig, "translate" | "cheap" | "fallback">>;
-
-type Provider = keyof typeof PROVIDERS;
-
-const isProvider = (value: string): value is Provider => Object.hasOwn(PROVIDERS, value);
 
 /** Creates the workspace and writes tsuzuki.json. */
 export const init: Command = {
@@ -64,27 +31,17 @@ Creates <dir> with tsuzuki.json holding every setting, spelled out so you can ed
 		const dir = positionals[0] ?? values.dir;
 		if (!dir) throw new UsageError("init needs a folder: tsuzuki init <dir> --lang zh|ko|ja.");
 		const lang = values.lang;
-		if (lang === undefined || !isLang(lang)) {
+		if (lang === undefined || !isSourceLang(lang)) {
 			throw new UsageError("--lang is required and must be zh, ko or ja.");
 		}
 		const provider = values.provider ?? "claude";
-		if (!isProvider(provider)) throw new UsageError("--provider must be claude or openai.");
-		if (existsSync(workspacePaths(dir).config)) {
-			throw new Error(
-				`${resolve(dir)} already has a tsuzuki.json. Use it with -C, or pick another folder.`,
-			);
-		}
-		const workspace = initWorkspace(
-			dir,
-			{
-				title: values.title ?? basename(resolve(dir)),
-				author: values.author ?? null,
-				sourceLang: lang,
-			},
-			PROVIDERS[provider],
-		);
-		const { config } = workspace.paths;
-		workspace.close();
+		if (!isNovelProvider(provider)) throw new UsageError("--provider must be claude or openai.");
+		const { config } = createNovel(dir, {
+			title: values.title ?? null,
+			author: values.author ?? null,
+			lang,
+			provider,
+		});
 		print(cli, `Created ${config}.`);
 		print(cli, `Next: tsuzuki import -C ${dir} --raw <path> --human <path>`);
 		return 0;

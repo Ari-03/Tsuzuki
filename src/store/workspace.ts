@@ -135,6 +135,15 @@ function readLock(path: string): LockFile | null {
 	}
 }
 
+/** Who holds a novel's `tsuzuki.lock`: `alive` is false for a lock a dead process left, `own` true for this process. */
+export type LockStatus = LockFile & { alive: boolean; own: boolean };
+
+/** Reads `<dir>/tsuzuki.lock` without taking it; null when no command holds the novel. */
+export function lockStatus(dir: string): LockStatus | null {
+	const lock = readLock(join(resolve(dir), "tsuzuki.lock"));
+	return lock && { ...lock, alive: isAlive(lock.pid), own: lock.pid === process.pid };
+}
+
 /**
  * Creates the lock for `command`, or throws a plain sentence when a live
  * process holds it. A lock left by a dead process is replaced. The content is

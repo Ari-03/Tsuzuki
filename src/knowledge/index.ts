@@ -5,7 +5,7 @@ export { type AlignOptions, type AlignOverride, align, WEAK_CONFIDENCE } from ".
 export { currentLearned, notesCurrent, staleLearned } from "./clearance.ts";
 export { mergeTerms, type TermObservation } from "./glossary.ts";
 export { holdoutStart, learnStep } from "./learn.ts";
-export { type ContentCheck, contentCheck, prepassStep } from "./prepass.ts";
+export { type ContentCheck, contentCheck, prepassFrom, prepassStep } from "./prepass.ts";
 export {
 	isNotesReply,
 	isSameReply,

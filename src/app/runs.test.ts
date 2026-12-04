@@ -1,0 +1,243 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+	fakeEngines,
+	HOLDOUT,
+	HUMAN,
+	makeFixtures,
+	prepareNovel,
+	RAW,
+	reply,
+	tsuzuki,
+} from "../../tests/e2e/helpers.ts";
+import type { EngineProvider } from "../engines/engine.ts";
+import { NOTES_SCHEMA } from "../knowledge/index.ts";
+import { openWorkspace } from "../store/index.ts";
+import {
+	InvalidOverride,
+	planTranslate,
+	prepareRun,
+	type RunHooks,
+	type RunOverrides,
+	type RunRequest,
+	type TranslateRequest,
+} from "./runs.ts";
+
+let cleanups: (() => void)[] = [];
+afterEach(() => {
+	// Workspaces close before their folders go.
+	for (const cleanup of cleanups.reverse()) cleanup();
+	cleanups = [];
+});
+
+/** The novel's folder after init and import, plus align unless `align` is false. */
+async function importedNovel(align = true) {
+	const { root, novel, cleanup } = await makeFixtures("zh");
+	cleanups.push(cleanup);
+	const steps = [
+		["init", novel, "--lang", "zh", "--title", "T"],
+		["import", "-C", novel, "--raw", join(root, "raw"), "--human", join(root, "human")],
+		...(align ? [["align", "-C", novel]] : []),
+	];
+	for (const args of steps) expect((await tsuzuki(args)).code).toBe(0);
+	return novel;
+}
+
+/** A novel taken through prepass with `engines` (default: the fake that answers everything). */
+async function learnedNovel(engines: EngineProvider = fakeEngines("zh").engines) {
+	const { novel, cleanup } = await prepareNovel("zh", engines);
+	cleanups.push(cleanup);
+	return novel;
+}
+
+/** Opens the novel holding its lock, as the CLI and the run manager do around a run. */
+function open(novel: string) {
+	const workspace = openWorkspace(novel, { exclusive: "test" });
+	cleanups.push(() => workspace.close());
+	return workspace;
+}
+
+/** Hooks for a run nobody watches: a pause ends it, warnings are collected. */
+function quietHooks(warnings: string[] = []): RunHooks {
+	return { endOnPause: () => true, warn: (line) => warnings.push(line) };
+}
+
+const unavailable: EngineProvider = (id) => ({
+	kind: "unavailable",
+	id,
+	reason: "no key in the test",
+});
+
+/** A translate request over the default range with `run`'s overrides. */
+function translateRequest(run: RunOverrides = {}): TranslateRequest {
+	return {
+		command: "translate",
+		range: null,
+		limit: null,
+		retryFlagged: false,
+		retryRefused: false,
+		run,
+	};
+}
+
+describe("preconditions", () => {
+	test("each command refuses with its sentence and records nothing", async () => {
+		const workspace = open(await importedNovel(false));
+		const { engines, fake } = fakeEngines("zh");
+		expect(() => prepareRun(workspace, engines, { command: "learn", holdout: null })).toThrow(
+			"No alignment yet. Run `tsuzuki align` first.",
+		);
+		const noGlossary = "No glossary yet. Run `tsuzuki learn` first.";
+		expect(() => prepareRun(workspace, engines, { command: "prepass", range: null })).toThrow(
+			noGlossary,
+		);
+		const translate = translateRequest();
+		expect(() => prepareRun(workspace, engines, translate)).toThrow(noGlossary);
+		expect(() => planTranslate(workspace, engines, translate)).toThrow(noGlossary);
+		const evalRequest: RunRequest = { command: "eval", judge: false, run: {} };
+		expect(() => prepareRun(workspace, engines, evalRequest)).toThrow(noGlossary);
+		expect(workspace.store.listRuns()).toEqual([]);
+		expect(fake.calls).toHaveLength(0);
+	});
+
+	test("learn names the missing engine and how to set it up", async () => {
+		const workspace = open(await importedNovel());
+		expect(() => prepareRun(workspace, unavailable, { command: "learn", holdout: null })).toThrow(
+			/^Engine claude-api is unavailable \(no key in the test\)\. Set ANTHROPIC_API_KEY/,
+		);
+	});
+
+	test("prepass, translate and eval name the missing engine; a bad model is an InvalidOverride", async () => {
+		const workspace = open(await learnedNovel());
+		const runs = workspace.store.listRuns().length;
+		const unavailableSentence = /^Engine claude-api is unavailable/;
+		expect(() => prepareRun(workspace, unavailable, { command: "prepass", range: null })).toThrow(
+			unavailableSentence,
+		);
+		const translate = translateRequest({ budgetUsd: 50 });
+		expect(() => prepareRun(workspace, unavailable, translate)).toThrow(unavailableSentence);
+		const evalRequest: RunRequest = { command: "eval", judge: false, run: {} };
+		expect(() => prepareRun(workspace, unavailable, evalRequest)).toThrow(unavailableSentence);
+		// A refused precondition saves no budget.
+		expect(workspace.config.budgetUsd).not.toBe(50);
+
+		const { engines } = fakeEngines("zh");
+		const badModel = { ...translate, run: { model: "gpt-6.2-sol" } };
+		expect(() => prepareRun(workspace, engines, badModel)).toThrow(InvalidOverride);
+		expect(() => planTranslate(workspace, engines, badModel)).toThrow(
+			/cannot run on engine claude-api/,
+		);
+		expect(workspace.store.listRuns()).toHaveLength(runs);
+	});
+});
+
+describe("settings a run saves", () => {
+	test("a budgetUsd override is saved by prepareRun, and planTranslate saves nothing", async () => {
+		const novel = await learnedNovel();
+		const workspace = open(novel);
+		const configPath = join(novel, "tsuzuki.json");
+		const before = readFileSync(configPath, "utf8");
+		const runs = workspace.store.listRuns().length;
+		const { engines, fake } = fakeEngines("zh");
+		const request = translateRequest({ budgetUsd: 42 });
+
+		planTranslate(workspace, engines, request);
+		expect(readFileSync(configPath, "utf8")).toBe(before);
+		expect(workspace.store.listRuns()).toHaveLength(runs);
+		expect(fake.calls).toHaveLength(0);
+
+		prepareRun(workspace, engines, request);
+		expect(JSON.parse(readFileSync(configPath, "utf8")).budgetUsd).toBe(42);
+		expect(workspace.store.listRuns()).toHaveLength(runs);
+		expect(fake.calls).toHaveLength(0);
+	});
+
+	test("learn with a holdout saves it and reports the glossary", async () => {
+		const novel = await importedNovel();
+		const workspace = open(novel);
+		const prepared = prepareRun(workspace, fakeEngines("zh").engines, {
+			command: "learn",
+			holdout: 3,
+		});
+		expect(prepared.choice).toEqual(workspace.config.cheap);
+		const { outcome, lines } = await prepared.run(quietHooks());
+		expect(outcome.kind).toBe("finished");
+		expect(JSON.parse(readFileSync(join(novel, "tsuzuki.json"), "utf8")).holdout).toBe(3);
+		expect(lines.at(-1)).toMatch(/^Glossary: \d+ entries in .*glossary\.json\.$/);
+	});
+});
+
+describe("runs", () => {
+	test("translate runs exactly the planned jobs and names the EPUB", async () => {
+		const workspace = open(await learnedNovel());
+		const { engines, fake } = fakeEngines("zh");
+		const request = translateRequest({ concurrency: 2 });
+		const plan = planTranslate(workspace, engines, request);
+		expect(plan.jobs).toBe(RAW - HUMAN);
+		expect(plan.estimateUsd).toBeGreaterThan(0);
+		expect(plan.prompt?.rawIndex).toBe(HUMAN + 1);
+		expect(plan.prompt?.body).toContain("## Chapter to translate");
+
+		const prepared = prepareRun(workspace, engines, request);
+		expect(prepared.concurrency).toBe(2);
+		const warnings: string[] = [];
+		const { outcome, lines } = await prepared.run(quietHooks(warnings));
+		expect(outcome.kind).toBe("finished");
+		expect(fake.calls.filter((c) => c.purpose === "translate")).toHaveLength(plan.jobs);
+		expect(outcome.snapshot.done + outcome.snapshot.flagged).toBe(plan.jobs);
+		expect(lines).toEqual([`EPUB: ${workspace.paths.epub}`]);
+		expect(existsSync(workspace.paths.epub)).toBe(true);
+		expect(warnings).toEqual([]);
+		// Nothing is left to plan.
+		expect(planTranslate(workspace, engines, request)).toMatchObject({ jobs: 0, prompt: null });
+	});
+
+	test("eval runs the planned holdout and names its report", async () => {
+		const workspace = open(await learnedNovel());
+		const { engines, fake } = fakeEngines("zh");
+		const request: TranslateRequest = { command: "eval", judge: false, run: {} };
+		const plan = planTranslate(workspace, engines, request);
+		expect(plan.jobs).toBe(HOLDOUT);
+
+		const { outcome, lines } = await prepareRun(workspace, engines, request).run(quietHooks());
+		expect(outcome.kind).toBe("finished");
+		expect(fake.calls.filter((c) => c.purpose === "eval")).toHaveLength(plan.jobs);
+		const reportPath = /^Report: (\S+)$/.exec(lines.join("\n"))?.[1] ?? "";
+		expect(reportPath).toMatch(/eval\/report-\d+\.md$/);
+		expect(existsSync(reportPath)).toBe(true);
+	});
+
+	test("chapters without prepass notes are left out with a warning through the hooks", async () => {
+		const workspace = open(await importedNovel());
+		const { engines, fake } = fakeEngines("zh");
+		await prepareRun(workspace, engines, { command: "learn", holdout: HOLDOUT }).run(quietHooks());
+		const plan = planTranslate(workspace, engines, translateRequest());
+		expect(plan).toMatchObject({ jobs: 0, needsPrepass: [11, 12, 13], prompt: null });
+
+		const calls = fake.calls.length;
+		const warnings: string[] = [];
+		const { outcome } = await prepareRun(workspace, engines, translateRequest()).run(
+			quietHooks(warnings),
+		);
+		expect(outcome.kind).toBe("finished");
+		expect(fake.calls).toHaveLength(calls);
+		expect(warnings).toEqual([
+			"Warning: 3 chapters in range have no current prepass notes and were skipped until a successful `tsuzuki prepass` checks them: 11, 12, 13",
+		]);
+	});
+
+	test("the planned prompt skips a blocked chapter, which stays a job", async () => {
+		// The content check of raw chapter 11, the first to translate, is refused: it is blocked.
+		const { engines } = fakeEngines("zh", (request) =>
+			request.json === NOTES_SCHEMA && request.body.startsWith(`Chapter ${HUMAN + 1}:`)
+				? { kind: "refusal" }
+				: reply("zh", request),
+		);
+		const workspace = open(await learnedNovel(engines));
+		const plan = planTranslate(workspace, engines, translateRequest());
+		expect(plan.jobs).toBe(RAW - HUMAN);
+		expect(plan.prompt?.rawIndex).toBe(HUMAN + 2);
+		expect(plan.prompt?.body).not.toContain(`第${HUMAN + 1}章`);
+	});
+});

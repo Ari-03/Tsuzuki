@@ -1,7 +1,6 @@
 // `tsuzuki import`: load the raw novel and/or the human translation.
 
-import type { Side } from "../../core/types.ts";
-import { importPath } from "../../ingest/index.ts";
+import { importSides } from "../../app/index.ts";
 import { type Command, intFlag, parseFlags, print, UsageError, withWorkspace } from "../context.ts";
 
 /** Loads chapters from an EPUB or a folder, replacing that side. */
@@ -23,23 +22,19 @@ Importing a side replaces everything imported for that side before. Your files a
 			"min-chars": { type: "string" },
 		});
 		const minChars = intFlag(values["min-chars"], "min-chars", 0);
-		const sides: [Side, string][] = [];
-		if (values.raw !== undefined) sides.push(["raw", values.raw]);
-		if (values.human !== undefined) sides.push(["human", values.human]);
-		if (sides.length === 0) throw new UsageError("Give --raw <path>, --human <path> or both.");
+		const { raw, human } = values;
+		if (raw === undefined && human === undefined) {
+			throw new UsageError("Give --raw <path>, --human <path> or both.");
+		}
 
-		return withWorkspace(values, "import", async ({ store }) => {
-			for (const [side, path] of sides) {
-				const result = await importPath(path, side, minChars === undefined ? {} : { minChars });
-				if (result.chapters.length === 0) {
-					throw new Error(`No chapters found in ${path}. Check the path, or lower --min-chars.`);
-				}
-				store.replaceChapters(side, result.chapters);
-				print(cli, `${side}: ${result.chapters.length} chapters from ${path}`);
+		return withWorkspace(values, "import", async (workspace) => {
+			for (const result of await importSides(workspace, { raw, human }, { minChars })) {
+				print(cli, `${result.side}: ${result.chapters} chapters from ${result.path}`);
 				for (const skipped of result.skipped) {
 					print(cli, `  skipped ${skipped.sourceRef}: ${skipped.reason}`);
 				}
 			}
+			const { store } = workspace;
 			const both = store.chapterCount("raw") > 0 && store.chapterCount("human") > 0;
 			print(cli, both ? "Next: tsuzuki align" : "Next: import the other side.");
 			return 0;

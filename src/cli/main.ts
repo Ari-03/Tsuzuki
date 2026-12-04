@@ -13,9 +13,10 @@ import { learnCommand } from "./commands/learn.ts";
 import { prepassCommand } from "./commands/prepass.ts";
 import { statusCommand } from "./commands/status.ts";
 import { translateCommand } from "./commands/translate.ts";
+import { uiCommand } from "./commands/ui.ts";
 import { type CliContext, type Command, UsageError } from "./context.ts";
 
-/** Every command, in the order a new novel uses them. */
+/** Every pipeline command, in the order a new novel uses them. */
 export const COMMANDS: Command[] = [
 	init,
 	importCommand,
@@ -28,16 +29,19 @@ export const COMMANDS: Command[] = [
 	statusCommand,
 ];
 
+/** Every command `main` accepts: the pipeline commands, then `ui`, the web control panel. */
+const ALL_COMMANDS: Command[] = [...COMMANDS, uiCommand];
+
 /** The top-level `--help` text. */
 export function usage(): string {
-	const width = Math.max(...COMMANDS.map((c) => c.name.length));
+	const width = Math.max(...ALL_COMMANDS.map((c) => c.name.length));
 	return [
 		"Usage: tsuzuki <command> [-C <novel folder>] [options]",
 		"",
 		"Continues an English translation of a Chinese, Korean or Japanese web novel.",
 		"",
 		"Commands:",
-		...COMMANDS.map((c) => `  ${c.name.padEnd(width)}  ${c.summary}`),
+		...ALL_COMMANDS.map((c) => `  ${c.name.padEnd(width)}  ${c.summary}`),
 		"",
 		"Every command takes -C, --dir <folder> (default: the current folder).",
 		"Run `tsuzuki <command> --help` for its flags.",
@@ -76,7 +80,7 @@ export async function main(argv: string[], deps: MainDeps = {}): Promise<number>
 		cli.stdout(`${usage()}\n`);
 		return 0;
 	}
-	const command = COMMANDS.find((c) => c.name === name);
+	const command = ALL_COMMANDS.find((c) => c.name === name);
 	if (!command) {
 		cli.stderr(`Unknown command "${name}".\n\n${usage()}\n`);
 		return 2;

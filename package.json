@@ -9,11 +9,15 @@
 	},
 	"scripts": {
 		"tsuzuki": "bun run src/cli/main.ts",
+		"ui": "bun run src/cli/main.ts ui",
+		"ui:dev": "bun run --cwd ui dev",
+		"build:ui": "bun run --cwd ui build",
 		"test": "bun test",
 		"lint": "biome check .",
 		"format": "biome check --write .",
-		"typecheck": "tsc --noEmit",
-		"check": "bun run lint && bun run typecheck && bun run test"
+		"typecheck": "tsc --noEmit && tsc --noEmit -p ui",
+		"check": "bun run lint && bun run build:ui && bun run typecheck && bun run test",
+		"check:e2e": "bun run build:ui && bun test ./ui/e2e/*.e2e.ts --timeout 120000"
 	},
 	"dependencies": {
 		"@anthropic-ai/sdk": "^1.17.0",
@@ -25,5 +29,8 @@
 		"@biomejs/biome": "^2.6.10",
 		"@types/bun": "^1.4.5",
 		"typescript": "^7.0.2"
-	}
+	},
+	"workspaces": [
+		"ui"
+	]
 }

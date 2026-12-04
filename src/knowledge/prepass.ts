@@ -168,10 +168,7 @@ export function prepassStep(
 	const generation = store.clearance();
 	const learned = currentLearned(workspace, generation);
 	if (!learned) throw staleLearned(store);
-	const span = range ?? {
-		from: Math.max(1, holdoutFromOf(store) - config.context.summaries),
-		to: store.chapterCount("raw"),
-	};
+	const span = range ?? { from: prepassFrom(workspace), to: store.chapterCount("raw") };
 	const check = contentCheck(workspace, engine, runId, generation);
 
 	// Notes count as done unless the chapter is clean and its notes are stale under a prompt
@@ -219,6 +216,14 @@ export function prepassStep(
 			);
 		},
 	};
+}
+
+/**
+ * First raw chapter of the prepass's default range: the holdout start minus
+ * `context.summaries` (so the first held-out chapter has its summaries), at least 1.
+ */
+export function prepassFrom(workspace: Workspace): number {
+	return Math.max(1, holdoutFromOf(workspace.store) - workspace.config.context.summaries);
 }
 
 // The first holdout raw chapter, or 1 when no split is saved.

@@ -5,6 +5,11 @@ node_modules/
 *.db-wal
 *.db-shm
 novels/
+# The UI's server routes live under ui/src/routes/api/novels/; they are code, not novel data.
+!ui/src/routes/api/novels/
 out/
 *.log
 .DS_Store
+ui/dist/
+.tanstack/
+routeTree.gen.ts

@@ -2,4 +2,10 @@
 
 export { parseConfig } from "./config.ts";
 export { openStore } from "./db.ts";
-export { initWorkspace, openWorkspace, workspacePaths } from "./workspace.ts";
+export {
+	initWorkspace,
+	type LockStatus,
+	lockStatus,
+	openWorkspace,
+	workspacePaths,
+} from "./workspace.ts";

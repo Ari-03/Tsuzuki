@@ -1,15 +1,8 @@
 // `tsuzuki prepass`: summary, terms and content flags for each raw chapter.
 
-import { prepassStep } from "../../knowledge/index.ts";
-import {
-	type Command,
-	parseFlags,
-	print,
-	rangeFlags,
-	requireEngine,
-	withWorkspace,
-} from "../context.ts";
-import { reportOutcome, runStep } from "../run-step.ts";
+import { prepareRun } from "../../app/index.ts";
+import { type Command, parseFlags, print, rangeFlags, withWorkspace } from "../context.ts";
+import { runPrepared } from "../run-step.ts";
 
 /** Writes chapter notes and fixes the glossary for translation. */
 export const prepassCommand: Command = {
@@ -25,23 +18,9 @@ flags. New terms join learned/glossary.json as provisional entries when the run 
 	async run(args, cli) {
 		const { values } = parseFlags(args, { from: { type: "string" }, to: { type: "string" } });
 		return withWorkspace(values, "prepass", async (workspace) => {
-			const { config, store } = workspace;
-			if (!workspace.loadLearned()) {
-				throw new Error("No glossary yet. Run `tsuzuki learn` first.");
-			}
-			const range = rangeFlags(values, store.chapterCount("raw"));
-			requireEngine(cli, config.cheap, "cheap");
-			const outcome = await runStep(
-				(runId, engines) => prepassStep(workspace, engines, runId, range),
-				{
-					cli,
-					workspace,
-					command: "prepass",
-					choice: config.cheap,
-					concurrency: config.concurrency,
-				},
-			);
-			const code = reportOutcome(cli, "prepass", outcome);
+			const range = rangeFlags(values, workspace.store.chapterCount("raw"));
+			const prepared = prepareRun(workspace, cli.engines, { command: "prepass", range });
+			const { code, outcome } = await runPrepared(cli, prepared);
 			if (outcome.kind === "finished") print(cli, "Next: tsuzuki eval, or tsuzuki translate");
 			return code;
 		});
