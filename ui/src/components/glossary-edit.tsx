@@ -15,6 +15,7 @@ import {
 	EDIT_INTRO,
 	FIELD_HINTS,
 	GENDER_NAMES,
+	GLOSSARY_REFUSALS,
 	LEARNED_ENTRY_NOTE,
 	MORE_LABEL,
 	STATUS_CHOICES,
@@ -27,7 +28,7 @@ import { Field, INPUT_CLASS } from "./field.tsx";
 type Edit = Parameters<typeof saveGlossaryEntry>[0]["data"]["entry"];
 
 // The form's own state: lists are edited as one line per item.
-type Draft = Omit<Edit, "aliases" | "acceptedRenderings" | "note" | "adding"> & {
+type Draft = Omit<Edit, "aliases" | "acceptedRenderings" | "note" | "adding" | "version"> & {
 	aliases: string;
 	acceptedRenderings: string;
 	note: string;
@@ -65,22 +66,27 @@ const keyOf = <K extends string>(names: Record<K, string>, value: string): value
 
 /**
  * The edit dialog for `entry`, or for a new term when `entry` is null.
- * `entry` is the released entry as the page's data has it now: the page
- * keeps only its source and unmounts the dialog, draft and all, once that
- * source leaves the released list (U39). `busy` is why nothing can be saved
- * right now (a run, another change, a terminal command), or null. `onDone` gets the sentence to show after a
- * save or delete; the page's data is reloaded first.
+ * `entry` is the released entry as the page's data has it now, with its
+ * `version`. The page unmounts the dialog, draft and all, once its source
+ * leaves the released list (U39), and keys it by source and version, so a
+ * rebuilt entry gets a fresh draft; `changed` then says the entry is not the
+ * one the owner opened. Save sends the version, and the server refuses it
+ * when the entry has moved on (U56). `busy` is why nothing can be saved right
+ * now (a run, another change, a terminal command), or null. `onDone` gets the
+ * sentence to show after a save or delete; the page's data is reloaded first.
  */
 export function GlossaryEditDialog({
 	novel,
 	entry,
+	changed,
 	sourceLang,
 	busy,
 	onClose,
 	onDone,
 }: {
 	novel: string;
-	entry: GlossaryEntry | null;
+	entry: (GlossaryEntry & { version: string }) | null;
+	changed: boolean;
 	sourceLang: string;
 	busy: string | null;
 	onClose: () => void;
@@ -104,6 +110,8 @@ export function GlossaryEditDialog({
 			onDone(message);
 		} catch (failure) {
 			setError(problemText(failure));
+			// The entry may have changed under the dialog: reload, so a new version shows (U56).
+			await router.invalidate();
 		} finally {
 			setPending(null);
 		}
@@ -121,6 +129,7 @@ export function GlossaryEditDialog({
 						acceptedRenderings: linesOf(draft.acceptedRenderings),
 						note: draft.note.trim() === "" ? null : draft.note,
 						adding,
+						version: entry?.version ?? null,
 					},
 				},
 			});
@@ -135,6 +144,7 @@ export function GlossaryEditDialog({
 		});
 
 	const locked = busy !== null || pending !== null;
+	const notice = error ?? busy ?? (changed ? GLOSSARY_REFUSALS.changed : null);
 	const formId = "glossary-edit-form";
 
 	const actions = confirming ? (
@@ -187,9 +197,9 @@ export function GlossaryEditDialog({
 			}
 			actions={
 				<div className="flex w-full flex-col gap-3">
-					{(error ?? busy) && (
+					{notice !== null && (
 						<p role="alert" className="text-brick text-sm">
-							{error ?? busy}
+							{notice}
 						</p>
 					)}
 					<div className="flex justify-end gap-2">{actions}</div>

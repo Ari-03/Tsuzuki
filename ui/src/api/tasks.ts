@@ -6,19 +6,12 @@
 
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import type { AlignOverride } from "../../../src/app/index.ts";
 import * as glossary from "../server/glossary.ts";
 import { readNovel } from "../server/library.ts";
 import { manager } from "../server/runs.ts";
 import { type Settings, tasks } from "../server/tasks.ts";
 import type { RunChoice } from "../shared/events.ts";
-import { novelName } from "./schemas.ts";
-
-const range = z
-	.object({ from: z.number().int().min(1), to: z.number().int().min(1) })
-	.refine((r) => r.from <= r.to, "A range must start before it ends.");
-
-const override = z.object({ raw: range, human: range }) satisfies z.ZodType<AlignOverride>;
+import { alignOverride, novelName } from "./schemas.ts";
 
 const choice = z.object({
 	engine: z.enum(["claude-api", "openai-api", "claude-plan"]),
@@ -36,17 +29,16 @@ const settings = z.object({
 }) satisfies z.ZodType<Settings>;
 
 /**
- * Saves the alignment page's fixes (`overrides`), or starts over (`reset`),
- * and with `verify` checks weak pairs with the cheap model, which costs money.
- * Stop in the run panel ends the checks. Resolves with the saved alignment.
+ * Saves the alignment page's fixes (`overrides`), or starts over (`reset`).
+ * Free: checking weak pairs with the cheap model is an `align` run, started
+ * with `startRun`. Resolves with the saved alignment.
  */
 export const saveAlignment = createServerFn({ method: "POST" })
 	.validator(
 		z.object({
 			novel: novelName,
-			overrides: z.array(override).max(1000),
+			overrides: z.array(alignOverride).max(1000),
 			reset: z.boolean(),
-			verify: z.boolean(),
 		}),
 	)
 	.handler(({ data: { novel, ...input } }) => tasks().saveAlignment(novel, input));
@@ -74,6 +66,7 @@ const glossaryEdit = z.object({
 	note: z.string().max(2000).nullable(),
 	allowShort: z.boolean(),
 	adding: z.boolean(),
+	version: z.string().max(64).nullable(),
 }) satisfies z.ZodType<glossary.GlossaryEdit>;
 
 /**

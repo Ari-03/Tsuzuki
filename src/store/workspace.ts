@@ -231,7 +231,10 @@ function releaseLock(path: string): void {
 /**
  * Opens an existing novel folder. Throws when tsuzuki.json is missing or invalid.
  * With `exclusive` (the command's name), takes `<novel>/tsuzuki.lock` until
- * `close()`, so only one mutating command runs per novel; read-only commands omit it.
+ * `close()`, so only one mutating command runs per novel, and upgrades an
+ * older database. Read-only commands omit it; they never write, so an older
+ * database throws `NEEDS_UPGRADE` (src/store/db.ts) instead of being upgraded
+ * while another command may hold the lock.
  */
 export function openWorkspace(dir: string, options: { exclusive?: string } = {}): Workspace {
 	const root = resolve(dir);
@@ -239,11 +242,13 @@ export function openWorkspace(dir: string, options: { exclusive?: string } = {})
 	if (!existsSync(config)) {
 		throw new Error(`No tsuzuki.json in ${root}. Run "tsuzuki init" first.`);
 	}
-	if (options.exclusive === undefined) return createWorkspace(root, readConfig(root, config));
+	if (options.exclusive === undefined) {
+		return createWorkspace(root, readConfig(root, config), { upgrade: false });
+	}
 	const lock = join(root, "tsuzuki.lock");
 	acquireLock(lock, options.exclusive);
 	try {
-		return createWorkspace(root, readConfig(root, config), () => releaseLock(lock));
+		return createWorkspace(root, readConfig(root, config), { onClose: () => releaseLock(lock) });
 	} catch (error) {
 		releaseLock(lock);
 		throw error;
@@ -332,10 +337,17 @@ export function novelRevision(dir: string): string {
 	}).join("|");
 }
 
-/** `onClose` runs after the database is closed, even when closing it throws. */
-function createWorkspace(root: string, initial: NovelConfig, onClose = () => {}): Workspace {
+/**
+ * `onClose` runs after the database is closed, even when closing it throws.
+ * `upgrade` false opens the database without writing (`openStore`).
+ */
+function createWorkspace(
+	root: string,
+	initial: NovelConfig,
+	{ onClose = () => {}, upgrade = true }: { onClose?: () => void; upgrade?: boolean } = {},
+): Workspace {
 	let config = initial;
-	const store = openStore(workspacePaths(root).database);
+	const store = openStore(workspacePaths(root).database, { upgrade });
 	const paths = () => workspacePaths(root, config.book.title);
 
 	return {
@@ -361,7 +373,6 @@ function createWorkspace(root: string, initial: NovelConfig, onClose = () => {})
 		saveLearned(learned, generation) {
 			const p = paths();
 			store.setMeta(LEARNED_GENERATION, UNSTAMPED);
-			rmSync(join(p.learnedDir, "style-basis.json"), { force: true });
 			if (learned.glossary) writeJson(p.glossary, learned.glossary);
 			if (learned.styleGuide !== undefined) writeFileAtomicSync(p.styleGuide, learned.styleGuide);
 			if (learned.examples) writeJson(p.examples, learned.examples);

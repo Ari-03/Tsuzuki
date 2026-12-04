@@ -63,6 +63,36 @@ export type RunRecord = {
 };
 
 /**
+ * What a file Tsuzuki wrote in the novel folder is: a chapter file
+ * (`out/chapters/NNNN.md`), an EPUB, an eval run's record
+ * (`eval/report-<run>.json`), its markdown copy (`eval/report-<run>.md`) or a
+ * side-by-side file (`eval/<run>/NNNN.md`), a file uploaded from the import
+ * page (`imports/<side>/<name>`, the owner's source, which withdrawal keeps),
+ * or a staging name a writer renames into place (left behind only by a crash).
+ */
+export type ManagedKind =
+	| "upload"
+	| "chapter"
+	| "epub"
+	| "eval-record"
+	| "eval-report"
+	| "eval-side"
+	| "staging";
+
+/**
+ * A file Tsuzuki recorded before writing it (`managed_files`). `path` is
+ * relative to the novel folder. `runId` is the eval run an eval file belongs
+ * to; `rawIndex` is a chapter file's raw chapter, or the first raw chapter of
+ * a side file's group. Cleanup deletes only these.
+ */
+export type ManagedFile = {
+	path: string;
+	kind: ManagedKind;
+	runId: number | null;
+	rawIndex: number | null;
+};
+
+/**
  * The SQLite database of one novel. Calls are synchronous (bun:sqlite) and
  * each write is one transaction, so a crash never leaves a half-saved chapter.
  */
@@ -171,6 +201,13 @@ export interface Store {
 	clearanceRaisedAfterRun(): number | null;
 	/** Records the first holdout raw chapter. Raises the generation when it replaces a different saved value. */
 	setHoldout(rawFrom: number): void;
+
+	/** Records a file before it is written; replaces the record of the same path. */
+	recordFile(file: ManagedFile): void;
+	/** Every recorded file, by path. */
+	managedFiles(): ManagedFile[];
+	/** Drops the record of `path`, once the file is gone or is no longer Tsuzuki's. */
+	forgetFile(path: string): void;
 
 	getMeta(key: string): string | null;
 	/**

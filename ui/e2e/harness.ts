@@ -173,7 +173,7 @@ export async function startApp(options: AppOptions = {}): Promise<App> {
 		try {
 			if (reached("imported")) await importSides(workspace, fixtures);
 			if (reached("aligned")) {
-				await alignNovel(workspace, instant, { overrides: [], reset: false, verify: false });
+				await alignNovel(workspace, { overrides: [], reset: false });
 			}
 			if (reached("learned"))
 				await runStep(workspace, instant, { command: "learn", holdout: HOLDOUT });

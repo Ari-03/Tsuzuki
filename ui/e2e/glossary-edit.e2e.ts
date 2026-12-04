@@ -1,13 +1,15 @@
 // Glossary editing in a real browser (P16): a changed rendering is saved as
 // set by the owner and is still there after a reload; a new term can be added
 // and deleted again; an open edit of a term hidden since closes with its
-// draft (U39); nothing is sent to an engine.
+// draft (U39); an open edit of a term Learn rebuilt shows the rebuilt term
+// and never saves the old draft over it (U56); nothing is sent to an engine.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { Locator } from "playwright-core";
 import { HOLDOUT_META_KEY } from "../../src/app/index.ts";
 import { openWorkspace } from "../../src/store/index.ts";
+import { GLOSSARY_REFUSALS } from "../src/shared/words-glossary-edit.ts";
 import { type App, startApp } from "./harness.ts";
 
 // Waits until the page is live and `button` can be clicked: an early click does nothing.
@@ -118,5 +120,82 @@ test("U39: an open edit of a learned term closes, draft and all, once a raise hi
 	const text = await page.content();
 	expect(text).not.toContain("青云宗");
 	expect(text).not.toContain(draft);
+	expect(app.errors).toEqual([]);
+});
+
+// What Learn does to 王明 when it rebuilds the bundle in another process: a new rendering, same stamp.
+function rebuildWang(dir: string) {
+	const workspace = openWorkspace(dir);
+	try {
+		const learned = workspace.loadLearned();
+		if (!learned) throw new Error("nothing learned");
+		const entries = learned.glossary.entries.map((entry) =>
+			entry.source === "王明" ? { ...entry, rendering: "Wang the Rebuilt" } : entry,
+		);
+		workspace.saveLearned(
+			{ glossary: { ...learned.glossary, entries } },
+			workspace.store.clearance(),
+		);
+	} finally {
+		workspace.close();
+	}
+}
+
+// The glossary entry for 王明 as it is on disk.
+function wangOnDisk(dir: string) {
+	const workspace = openWorkspace(dir);
+	try {
+		return workspace.loadLearned()?.glossary.entries.find((entry) => entry.source === "王明");
+	} finally {
+		workspace.close();
+	}
+}
+
+test("U56: an open edit of a term Learn rebuilds shows the rebuilt term and says why", async () => {
+	const id = await app.makeNovel("learned", "rebuilt-edit", "Rebuilt Edit");
+	const { page } = app;
+	await page.goto(`${app.url}/n/${id}/glossary`);
+	const edit = page.getByRole("button", { name: "Edit 王明" });
+	await live(edit);
+	await edit.click();
+	const dialog = page.getByRole("dialog");
+	const rendering = dialog.getByLabel("In English", { exact: true });
+	await rendering.fill("A draft rendering");
+
+	rebuildWang(join(app.library, id));
+	await dialog.getByText(GLOSSARY_REFUSALS.changed).waitFor({ timeout: 10_000 });
+	expect(await rendering.inputValue()).toBe("Wang the Rebuilt");
+
+	// A change made now saves over the rebuilt entry.
+	await rendering.fill("Ming Wang");
+	await dialog.getByRole("button", { name: "Save" }).click();
+	await page.getByText("Saved. 王明 now reads “Ming Wang”.").waitFor();
+	expect(wangOnDisk(join(app.library, id))).toMatchObject({
+		rendering: "Ming Wang",
+		origin: "manual",
+	});
+	expect(app.errors).toEqual([]);
+});
+
+test("U56: a Save sent before the page heard of the rebuild is refused, and the dialog shows the rebuilt term", async () => {
+	const id = await app.makeNovel("learned", "rebuilt-race", "Rebuilt Race");
+	const { page } = app;
+	await page.goto(`${app.url}/n/${id}/glossary`);
+	const edit = page.getByRole("button", { name: "Edit 王明" });
+	await live(edit);
+	await edit.click();
+	const dialog = page.getByRole("dialog");
+	const rendering = dialog.getByLabel("In English", { exact: true });
+	await rendering.fill("A draft rendering");
+
+	rebuildWang(join(app.library, id));
+	await dialog.getByRole("button", { name: "Save" }).click();
+	await dialog.getByText(GLOSSARY_REFUSALS.changed).waitFor({ timeout: 10_000 });
+	expect(await rendering.inputValue()).toBe("Wang the Rebuilt");
+	expect(wangOnDisk(join(app.library, id))).toMatchObject({
+		rendering: "Wang the Rebuilt",
+		origin: "human",
+	});
+	expect(await page.getByText(/now reads “A draft rendering”/).count()).toBe(0);
 	expect(app.errors).toEqual([]);
 });

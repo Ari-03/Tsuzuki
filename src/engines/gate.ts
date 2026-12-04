@@ -1,7 +1,7 @@
 // The clearance gate (ADR 0001): the only place that retries a provider call,
-// the last check before each physical attempt that what a request was built
-// from may still be sent, and the one place a refusal naming minors blocks
-// what the request carried.
+// the last check before each physical attempt that the run lets it start and
+// that what a request was built from may still be sent, and the one place a
+// refusal naming minors blocks what the request carried.
 
 import type { Store } from "../core/store.ts";
 import { type EngineId, isClean } from "../core/types.ts";
@@ -76,21 +76,33 @@ export function recordMinorsRefusal(
 }
 
 /**
+ * Awaited by the gate before each physical attempt, retries and fallbacks
+ * included, with the attempt's request and signal. The run controller
+ * supplies it (`driveStep`): it holds the attempt while the run is paused
+ * and lets it go on resume, rejects once the run is stopped, and holds an
+ * attempt the live budget cannot cover.
+ */
+export type BeforeAttempt = (request: EngineRequest, signal: AbortSignal) => Promise<void>;
+
+/**
  * Wraps every engine of `engines`. Each call runs through `retrying`, and
- * before each attempt it rejects with `clearance-changed`, without calling
- * the inner engine, when the store's clearance generation differs from the
- * request's, when its prompt (`refusalKey`) was refused for naming minors
- * before, or when one of its `subjects` has notes that are not clean (a copy
- * of a refused text is flagged without a raise when it was unchecked). These
- * checks and the call to the inner engine happen in one synchronous step. A
- * result that refuses for minors (`refusesForMinors`) goes through
- * `recordMinorsRefusal` before it is returned unchanged; callers keep their own
- * refusal handling.
+ * each attempt first awaits `beforeAttempt` when one is given; its rejection
+ * ends the call with nothing sent. Then the attempt rejects with
+ * `clearance-changed`, without calling the inner engine, when the store's
+ * clearance generation differs from the request's, when its prompt
+ * (`refusalKey`) was refused for naming minors before, or when one of its
+ * `subjects` has notes that are not clean (a copy of a refused text is
+ * flagged without a raise when it was unchecked). These checks and the call
+ * to the inner engine happen in one synchronous step after the hook, so a
+ * raise while an attempt was held stops it. A result that refuses for minors
+ * (`refusesForMinors`) goes through `recordMinorsRefusal` before it is
+ * returned unchanged; callers keep their own refusal handling.
  */
 export function clearanceGate(
 	engines: EngineProvider,
 	store: Store,
 	baseDelayMs = 500,
+	beforeAttempt?: BeforeAttempt,
 ): EngineProvider {
 	return (id) => {
 		const availability = engines(id);
@@ -105,6 +117,7 @@ export function clearanceGate(
 				complete: (request, signal) =>
 					retrying(
 						async () => {
+							await beforeAttempt?.(request, signal);
 							if (store.clearance() !== request.generation) {
 								throw stop(store.clearanceReason() ?? "the clearance changed");
 							}

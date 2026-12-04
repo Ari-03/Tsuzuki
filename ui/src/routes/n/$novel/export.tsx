@@ -2,7 +2,8 @@
 // "Export"). A build is a task under the novel's lock, as `tsuzuki export`
 // is, so it waits while a run, another change or a terminal command holds the
 // novel. The "fan-translated chapters first" choice is saved by the build
-// that uses it; the file's facts, its path and the download follow.
+// that uses it; the file's facts, its path and the download follow, then the
+// folder of Markdown chapter files the same builds write.
 
 import { createFileRoute, getRouteApi, useRouter } from "@tanstack/react-router";
 import { useEffect, useId, useState } from "react";
@@ -21,6 +22,8 @@ import {
 	contentLines,
 	epubInvalidText,
 	fileSize,
+	MARKDOWN_TITLE,
+	markdownText,
 	NO_EPUB_YET,
 	NOTHING_TO_BUILD,
 	PATH_HINT,
@@ -148,6 +151,18 @@ function ExportPage() {
 					}
 				/>
 			)}
+
+			<section
+				aria-label={MARKDOWN_TITLE}
+				className="space-y-3 rounded-lg border border-rule bg-surface p-6"
+			>
+				<h2 className="font-serif text-ink text-xl">{MARKDOWN_TITLE}</h2>
+				<p className="tabular max-w-prose text-ink-soft text-sm leading-relaxed">
+					{markdownText(view.markdown.files)}
+				</p>
+				<CopyPath path={view.markdown.path} />
+				<p className="break-all text-ink-soft text-sm">{view.markdown.path}</p>
+			</section>
 		</div>
 	);
 }
@@ -229,7 +244,7 @@ function BookPlate({
 	);
 }
 
-// Copies the EPUB's path; says whether it worked, then forgets after a few seconds.
+// Copies a path; says whether it worked, then forgets after a few seconds.
 function CopyPath({ path }: { path: string }) {
 	const [said, setSaid] = useState<string | null>(null);
 	useEffect(() => {

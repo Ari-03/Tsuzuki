@@ -1,6 +1,7 @@
-// Learn, prepass, translate and eval as one typed entry point: `prepareRun`
-// checks a command's preconditions and returns a run to drive, and
-// `planTranslate` gives the numbers a translate or eval run would start with.
+// Align's pair check, learn, prepass, translate and eval as one typed entry
+// point: `prepareRun` checks a command's preconditions and returns a run to
+// drive, and `planTranslate` and `planLearn` give the numbers a run would
+// start with.
 // The CLI and the web UI both call these; the run itself goes through
 // `driveStep`, so the safety rules apply whoever started it.
 
@@ -8,25 +9,38 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Job } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
-import type { ChapterRange, ModelChoice, NovelConfig } from "../core/types.ts";
+import type { AlignmentGroup, ChapterRange, ModelChoice, NovelConfig } from "../core/types.ts";
 import type { EngineProvider } from "../engines/engine.ts";
-import { currentLearned, learnStep, prepassStep } from "../knowledge/index.ts";
+import {
+	type AlignOverride,
+	type AlignSummary,
+	align,
+	currentLearned,
+	isClean,
+	learnStep,
+	prepassStep,
+	verifyStep,
+} from "../knowledge/index.ts";
 import { parseConfig } from "../store/index.ts";
+import { HOLDOUT_META_KEY } from "../translate/chapters.ts";
 import {
 	buildChapterPrompt,
 	buildPrefix,
+	chapterCost,
 	contextOf,
 	holdoutRawIndexes,
 	type JudgePlan,
 	planJudge,
 	retryFindingsOf,
 	type TranslateStepOptions,
+	translateStart,
 	translateStep,
 	writeEvalReport,
 } from "../translate/index.ts";
 import { type DriveOptions, driveStep, type StepOutcome } from "./drive.ts";
 import { requireEngine } from "./engines.ts";
 import { exportBook } from "./export.ts";
+import { requireBothSides } from "./novel.ts";
 
 /** One-run changes to the novel's settings. `budgetUsd` is the exception: it is saved, since the budget belongs to the novel. */
 export type RunOverrides = {
@@ -37,8 +51,13 @@ export type RunOverrides = {
 	concurrency?: number;
 };
 
-/** What to run, with the options each command takes. */
+/**
+ * What to run, with the options each command takes. `align` pairs the
+ * chapters with the owner's fixes, then runs the paid pair check of the weak
+ * pairs (`align --verify`).
+ */
 export type RunRequest =
+	| { command: "align"; overrides: AlignOverride[]; reset: boolean }
 	| { command: "learn"; holdout: number | null }
 	| { command: "prepass"; range: ChapterRange | null }
 	| {
@@ -95,11 +114,42 @@ export type TranslatePlan = {
 	/** Stale translated chapters among the jobs: their prompt changed, so they are bought again. */
 	retranslated: number;
 	/**
-	 * sha256 of everything above plus the job list and the clearance
-	 * generation. A start request carries it as `confirmed`, so a run whose
-	 * jobs, cost, budget or prompt moved since the owner looked is refused.
+	 * sha256 of everything above plus the job list (each job's id, estimate
+	 * and route: the engines and models it goes to, in order) and the
+	 * clearance generation. A start request carries it as `confirmed`, so a
+	 * run whose jobs, models, cost, budget or prompt moved since the owner
+	 * looked is refused.
 	 */
 	revision: string;
+};
+
+/** One model a learn run calls: what for, how many calls at most, and their estimated cost. */
+export type LearnModelPlan = {
+	/** `cheap`: the content checks and the terms of each pair. `translate`: the style guide and voices. */
+	role: "cheap" | "translate";
+	choice: ModelChoice;
+	calls: number;
+	estimateUsd: number;
+};
+
+/** What a learn run would do, computed without a store write or an engine call. */
+export type LearnPlan = {
+	/** The holdout the run learns with: the request's, else the novel's. */
+	holdout: number;
+	/** Every model learn calls, cheap first. A cached reply costs nothing, so `calls` is at most. */
+	models: LearnModelPlan[];
+	/** The sum over `models`. */
+	estimateUsd: number;
+	/**
+	 * Set when `holdout` moves the recorded split: every translated chapter is
+	 * set aside then (ADR 0002), since the learned bundle, and so every prompt,
+	 * changes. `chapters` counts those translate would otherwise keep, by the
+	 * projection a translate plan makes, and `estimateUsd` is what buying them
+	 * again costs on the translate model, priced as translate prices a job. It
+	 * is the most it costs: a chapter whose prompt the new bundle leaves as it
+	 * was is kept for free. Null when the split stays.
+	 */
+	holdoutChange: { chapters: number; estimateUsd: number } | null;
 };
 
 /** A start whose `confirmed` revision is no longer the plan's: what would be sent changed. */
@@ -131,6 +181,8 @@ export function prepareRun(
 	request: RunRequest,
 ): PreparedRun {
 	switch (request.command) {
+		case "align":
+			return prepareAlign(workspace, engines, request);
 		case "learn":
 			return prepareLearn(workspace, engines, request.holdout);
 		case "prepass":
@@ -182,12 +234,85 @@ export function planTranslate(
 			restamped: step.restamped.length,
 			retranslated: step.retranslated.length,
 		};
-		const jobs = step.jobs.map((job) => [job.id, job.estimateUsd]);
+		// Each job's route too: a new fallback model sends a refused chapter elsewhere (U59).
+		const jobs = step.jobs.map((job) => [job.id, job.estimateUsd, job.route]);
 		const revision = createHash("sha256")
 			.update(JSON.stringify({ generation: step.generation, jobs, plan }))
 			.digest("hex");
 		return { ...plan, revision };
 	});
+}
+
+// A provider for building steps to plan with: every engine is ready, and none is ever called.
+const PLANNING: EngineProvider = (id) => ({
+	kind: "ready",
+	engine: { id, complete: () => Promise.reject(new Error("Planning sends nothing.")) },
+});
+
+/**
+ * The calls a learn run with `holdout` (null: the novel's) would make on each
+ * model, and what a changed holdout sets aside, after the preconditions
+ * `prepareRun` checks except the engines' availability. Every read is in one
+ * store snapshot. Saves nothing, not even the holdout.
+ */
+export function planLearn(workspace: Workspace, holdout: number | null): LearnPlan {
+	return workspace.store.snapshot(() => {
+		const { config, store } = workspace;
+		requireAlignment(workspace);
+		const learning = holdout ?? config.holdout;
+		const step = learnStep(workspace, PLANNING, 0, { holdout: learning, planOnly: true });
+		const models: LearnModelPlan[] = [
+			{ role: "cheap", choice: config.cheap, ...step.calls.cheap },
+			{ role: "translate", choice: config.translate, ...step.calls.translate },
+		];
+		const recorded = store.getMeta(HOLDOUT_META_KEY);
+		return {
+			holdout: learning,
+			models,
+			estimateUsd: models.reduce((sum, m) => sum + m.estimateUsd, 0),
+			holdoutChange:
+				recorded !== null && Number(recorded) !== step.holdoutFrom
+					? setAsideByLearn(workspace)
+					: null,
+		};
+	});
+}
+
+/**
+ * The translated chapters a learn with a new holdout sets aside, and the cost
+ * of buying them again. With a current bundle, those a translate plan now
+ * keeps (released, or restamped for free); with a stale one, nothing is kept
+ * now, so those whose notes do not block them, which an unchanged split
+ * would have kept.
+ */
+function setAsideByLearn(workspace: Workspace): { chapters: number; estimateUsd: number } {
+	const { store, config } = workspace;
+	const bundle = workspace.loadLearned();
+	if (!bundle) return { chapters: 0, estimateUsd: 0 };
+	const learned = currentLearned(workspace, store.clearance());
+	const translated = store
+		.listTranslations("translate")
+		.filter((t) => t.rawIndex >= translateStart(store.getAlignment()))
+		.filter((t) => t.status === "done" || t.status === "flagged")
+		.map((t) => t.rawIndex);
+	const project = learned
+		? translateStep(workspace, PLANNING, 0, {
+				purpose: "translate",
+				range: null,
+				limit: null,
+				retryFlagged: false,
+				choice: config.translate,
+				planOnly: true,
+			}).project
+		: null;
+	const kept = translated.filter((i) =>
+		project ? project(i).released : isClean(store.getNotes(i)),
+	);
+	const priceOf = chapterCost(workspace, buildPrefix(bundle, config).prefix, bundle.lengthRatio);
+	return {
+		chapters: kept.length,
+		estimateUsd: kept.reduce((sum, i) => sum + priceOf(i, config.translate.model), 0),
+	};
 }
 
 /** The first prompt a translate or eval step would send, as its worker builds it, or null. */
@@ -244,6 +369,12 @@ function judgeChoiceOf(config: NovelConfig, engines: EngineProvider, choice: Mod
 	return fallback && engines(fallback.engine).kind === "ready" ? fallback : choice;
 }
 
+function requireAlignment(workspace: Workspace): void {
+	if (workspace.store.getAlignment().length === 0) {
+		throw new Error("No alignment yet. Run `tsuzuki align` first.");
+	}
+}
+
 function requireLearned(workspace: Workspace): void {
 	if (!workspace.loadLearned()) throw new Error("No glossary yet. Run `tsuzuki learn` first.");
 }
@@ -267,16 +398,81 @@ function choiceWith(config: NovelConfig, run: RunOverrides): ModelChoice {
 	}
 }
 
+/**
+ * Pairs the chapters, then checks the weak pairs with the cheap model as a
+ * run, so its jobs and cost show and pause, stop and the budget apply. The
+ * pairing is saved even when the check pauses or stops; running it again
+ * checks only the pairs not verified yet. The run's lines say how the
+ * alignment stands (`alignLines`).
+ */
+function prepareAlign(
+	workspace: Workspace,
+	engines: EngineProvider,
+	request: Extract<RunRequest, { command: "align" }>,
+): PreparedRun {
+	const { config } = workspace;
+	requireBothSides(workspace);
+	requireEngine(engines, config.cheap, "cheap");
+	return {
+		command: "align",
+		choice: config.cheap,
+		concurrency: config.concurrency,
+		async run(hooks) {
+			const built: { step: ReturnType<typeof verifyStep> | null } = { step: null };
+			const outcome = await driveStep(
+				(runId, metered) => {
+					align(workspace, { overrides: request.overrides, reset: request.reset });
+					built.step = verifyStep(workspace, metered, runId);
+					return built.step;
+				},
+				{ ...hooks, workspace, engines, command: "align", concurrency: config.concurrency },
+			);
+			const { step } = built;
+			return { outcome, lines: step ? alignLines(step.summary(), step.skipped) : [] };
+		},
+	};
+}
+
+/**
+ * How an alignment stands, in plain sentences: groups and pairs, the weak
+ * groups to check, the groups the pair check left out as blocked or
+ * unchecked, and where translation starts. `tsuzuki align` prints them.
+ */
+export function alignLines(summary: AlignSummary, skipped: number): string[] {
+	const { groups, weak, firstUntranslatedRaw } = summary;
+	const paired = groups.filter((g) => g.raw && g.human).length;
+	return [
+		`${groups.length} groups, ${paired} with both sides.`,
+		...(weak.length > 0
+			? [
+					`${weak.length} low-confidence groups (check them, fix with --set):`,
+					...weak.map((g) => `  ${describeGroup(g)}`),
+				]
+			: []),
+		...(skipped > 0
+			? [
+					`${skipped} groups were not verified because a chapter is blocked or could not be checked for minors in sexual content.`,
+				]
+			: []),
+		`Translation starts at raw chapter ${firstUntranslatedRaw}.`,
+	];
+}
+
+const rangeText = (range: ChapterRange | null) =>
+	range === null ? "none" : range.from === range.to ? `${range.from}` : `${range.from}–${range.to}`;
+
+/** One group as `tsuzuki align` lists it: its ranges, confidence and how it was set. */
+export const describeGroup = (g: AlignmentGroup) =>
+	`raw ${rangeText(g.raw)} = human ${rangeText(g.human)}  (${g.confidence.toFixed(2)}, ${g.method})`;
+
 /** Learns from the aligned pairs before the holdout. A new holdout is saved once the run records the split. */
 function prepareLearn(
 	workspace: Workspace,
 	engines: EngineProvider,
 	holdoutOverride: number | null,
 ): PreparedRun {
-	const { config, store } = workspace;
-	if (store.getAlignment().length === 0) {
-		throw new Error("No alignment yet. Run `tsuzuki align` first.");
-	}
+	const { config } = workspace;
+	requireAlignment(workspace);
 	requireEngine(engines, config.cheap, "cheap");
 	requireEngine(engines, config.translate, "translate");
 	const holdout = holdoutOverride ?? config.holdout;

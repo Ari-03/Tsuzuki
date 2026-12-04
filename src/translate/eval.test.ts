@@ -421,7 +421,15 @@ test("U38: a round-2 stamp is withdrawn down to its chapters' numbers and still 
 	const stamp = { ...numbers, text: "Old text.", problems: ["Old problem."], warnings: [] };
 	writeFileSync(path, JSON.stringify({ generation: 0, chapters: [stamp] }));
 
-	expect(await withdrawEvalRecord(ws, 3)).toBe(false);
+	// A round-2 stamp is withdrawn once Tsuzuki has recorded it as its own (schema 6).
+	const file = {
+		path: "eval/report-3.json",
+		kind: "eval-record",
+		runId: 3,
+		rawIndex: null,
+	} as const;
+	ws.store.recordFile(file);
+	expect(await withdrawEvalRecord(ws, file)).toBe(false);
 	const record = readFileSync(path, "utf8");
 	expect(record).not.toContain("Old text.");
 	expect(record).not.toContain("Old problem.");
@@ -430,5 +438,39 @@ test("U38: a round-2 stamp is withdrawn down to its chapters' numbers and still 
 		reason: "it was made by an older Tsuzuki",
 		facts: null,
 		chapters: [numbers],
+	});
+});
+
+describe("round 5", () => {
+	test("U58: an invalid verdict is saved, so a rerun with the same prompt does not pay again", async () => {
+		const ws = await evaluated({ raw: 7, human: 6, holdoutFrom: 4 });
+		const judgeOf = () =>
+			createFakeEngine({
+				id: "openai-api",
+				// Billed, but not the verdict's shape.
+				respond: () => ({ kind: "ok", text: JSON.stringify({ accuracy: 9 }) }),
+			});
+		const report = (judge: ReturnType<typeof judgeOf>, run: number) =>
+			writeEvalReport(ws, run, {
+				choice: ws.config.translate,
+				judge: { engines: providerOf(judge), choice: judgeChoice(ws), signal },
+				generation: ws.store.clearance(),
+			});
+		ws.store.startRun("test");
+		const first = judgeOf();
+		const { rows } = await report(first, 2);
+		expect(first.calls).toHaveLength(3);
+		expect(rows.every((r) => r.judge?.kind === "failed")).toBe(true);
+
+		// The plan counts the settled groups as judged, and the rerun calls nothing.
+		const step = translateStep(ws, providerOf(createFakeEngine()), 3, evalOptions(ws));
+		expect(
+			planJudge(ws, { choice: ws.config.translate, judge: judgeChoice(ws), step }),
+		).toMatchObject({ calls: 0, groups: { eligible: 3, scored: 3 } });
+		ws.store.startRun("test");
+		const second = judgeOf();
+		const again = await report(second, 3);
+		expect(second.calls).toHaveLength(0);
+		expect(again.rows.map((r) => r.judge)).toEqual(rows.map((r) => r.judge));
 	});
 });

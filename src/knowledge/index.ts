@@ -1,7 +1,14 @@
 // Public surface of the knowledge package: the align, learn and prepass
 // stages that turn imported chapters into what translation needs.
 
-export { type AlignOptions, type AlignOverride, align, WEAK_CONFIDENCE } from "./align.ts";
+export {
+	type AlignOptions,
+	type AlignOverride,
+	type AlignSummary,
+	align,
+	verifyStep,
+	WEAK_CONFIDENCE,
+} from "./align.ts";
 export { assertClearance, currentLearned, notesCurrent, staleLearned } from "./clearance.ts";
 export { mergeTerms, type TermObservation } from "./glossary.ts";
 export { holdoutStart, learnStep } from "./learn.ts";
@@ -19,4 +26,9 @@ export {
 	TERMS_SCHEMA,
 	VOICES_SCHEMA,
 } from "./schemas.ts";
-export { BudgetReached, budgetGuard, isClean, isSendable, MINORS_REFUSAL } from "./shared.ts";
+export {
+	isClean,
+	isSendable,
+	MINORS_REFUSAL,
+	requestCostUsd,
+} from "./shared.ts";

@@ -75,6 +75,22 @@ const snapshot: RunSnapshot = {
 	finishing: false,
 };
 
+test("Fable 4: an align run (the paid pair check) decodes, so the panel shows its spend and Pause", () => {
+	const event: NovelEvent = {
+		type: "snapshot",
+		activity: {
+			kind: "run",
+			runId: 3,
+			command: "align",
+			choice: { engine: "claude-api", model: "claude-haiku-5-5", effort: "low", thinking: "off" },
+			snapshot,
+			cacheShare: null,
+			hasEstimate: false,
+		},
+	};
+	expect(decodeEvent("snapshot", JSON.stringify(event))).toEqual(event);
+});
+
 describe("sseResponse", () => {
 	test("hello is the first frame and every event parses back through decodeEvent", async () => {
 		const { push, subscribe } = hub(hello);

@@ -1,10 +1,10 @@
-// Chapter markdown files and the rebuilt EPUB.
+// Chapter file names and the EPUB writer. The callers in src/translate and
+// src/app record each path in the store before writing it (src/store/managed.ts).
 
 import { randomUUID } from "node:crypto";
-import { mkdir, rename, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { mkdir, rm } from "node:fs/promises";
+import { dirname } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
-import { writeFileAtomic } from "../core/fs.ts";
 import { escapeXml, markdownToXhtml } from "./markdown.ts";
 
 /** One translated chapter ready for output. `markdown` starts with `# <title>`. */
@@ -25,18 +25,6 @@ export function chapterFileName(index: number, total: number): string {
 	return `${padIndex(index, total)}.md`;
 }
 
-/** Writes one chapter's markdown atomically into `chaptersDir` and returns its path. */
-export async function writeChapterFile(
-	chaptersDir: string,
-	chapter: OutputChapter,
-	total: number,
-): Promise<string> {
-	const path = join(chaptersDir, chapterFileName(chapter.index, total));
-	const content = chapter.markdown.endsWith("\n") ? chapter.markdown : `${chapter.markdown}\n`;
-	await writeFileAtomic(path, content);
-	return path;
-}
-
 const xhtmlDocument = (title: string, body: string) => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="en" lang="en">
@@ -49,20 +37,18 @@ ${body}
 
 /**
  * Writes an EPUB 3 (language en, random UUID identifier) with one XHTML item
- * per chapter in the given order and a nav document listing every title, to
- * a new temp file next to `path`, and returns the temp file's path. The caller
- * renames it into place, or removes it. Unique per call, so two builds of one
- * book never write each other's file. Nothing is left behind when it throws.
+ * per chapter in the given order and a nav document listing every title, at
+ * `path`, a new staging name the caller then renames into place. Nothing is
+ * left behind when it throws.
  */
-export async function writeEpubTemp(
+export async function writeEpub(
 	path: string,
 	book: { title: string; author: string | null },
 	chapters: OutputChapter[],
-): Promise<string> {
+): Promise<void> {
 	await mkdir(dirname(path), { recursive: true });
-	const temp = `${path}.${randomUUID()}.tmp`;
 	try {
-		const epub = await Epub.create(temp, {
+		const epub = await Epub.create(path, {
 			title: book.title,
 			language: new Intl.Locale("en"),
 			identifier: `urn:uuid:${randomUUID()}`,
@@ -92,24 +78,8 @@ export async function writeEpubTemp(
 			await epub.addSpineItem(id);
 		}
 		await epub.saveAndClose();
-		return temp;
 	} catch (error) {
-		await rm(temp, { force: true });
-		throw error;
-	}
-}
-
-/** Builds the EPUB (`writeEpubTemp`) and renames it over `path`. */
-export async function buildEpub(
-	path: string,
-	book: { title: string; author: string | null },
-	chapters: OutputChapter[],
-): Promise<void> {
-	const temp = await writeEpubTemp(path, book, chapters);
-	try {
-		await rename(temp, path);
-	} catch (error) {
-		await rm(temp, { force: true });
+		await rm(path, { force: true });
 		throw error;
 	}
 }

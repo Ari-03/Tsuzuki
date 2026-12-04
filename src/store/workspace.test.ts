@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	existsSync,
@@ -118,7 +119,6 @@ test("a partial save leaves the other files alone and stamps the whole bundle", 
 test("A20: a save that fails partway leaves the bundle unstamped until one succeeds", () => {
 	const ws = initWorkspace(dir, book);
 	ws.saveLearned({ glossary }, 1);
-	writeFileSync(join(ws.paths.learnedDir, "style-basis.json"), "[]");
 	mkdirSync(ws.paths.examples);
 	const learned = { glossary, styleGuide: "New guide.", examples: [], voices: [] };
 	expect(() => ws.saveLearned(learned, 2)).toThrow();
@@ -128,7 +128,16 @@ test("A20: a save that fails partway leaves the bundle unstamped until one succe
 	rmSync(ws.paths.examples, { recursive: true });
 	ws.saveLearned(learned, 2);
 	expect(ws.loadLearned()?.generation).toBe(2);
-	expect(existsSync(join(ws.paths.learnedDir, "style-basis.json"))).toBe(false);
+	ws.close();
+});
+
+test("saveLearned leaves schema 2's learned/style-basis.json alone: no record proves Tsuzuki wrote it", () => {
+	const ws = initWorkspace(dir, book);
+	const leftover = join(ws.paths.learnedDir, "style-basis.json");
+	writeFileSync(leftover, "[]");
+	ws.saveLearned({ glossary }, 1);
+	expect(readFileSync(leftover, "utf8")).toBe("[]");
+	expect(ws.loadLearned()?.generation).toBe(1);
 	ws.close();
 });
 
@@ -421,4 +430,30 @@ test("U40: novelRevision reports a link's own metadata, never its target's", () 
 	} finally {
 		ws.close();
 	}
+});
+
+test("Fable F7: an open without the lock never upgrades an older database; a locked open does", () => {
+	initWorkspace(dir, book).close();
+	const db = new Database(join(dir, "tsuzuki.db"));
+	db.run("DROP TABLE IF EXISTS managed_files");
+	db.run("UPDATE meta SET value = '5' WHERE key = 'schema_version'");
+	db.close();
+	const version = () => {
+		const read = new Database(join(dir, "tsuzuki.db"), { readonly: true });
+		try {
+			return read.query("SELECT value FROM meta WHERE key = 'schema_version'").get();
+		} finally {
+			read.close();
+		}
+	};
+
+	expect(() => openWorkspace(dir)).toThrow(/older Tsuzuki.*once to upgrade it/);
+	expect(version()).toEqual({ value: "5" });
+
+	const locked = openWorkspace(dir, { exclusive: "test" });
+	// An upgraded novel has recorded no file, so cleanup leaves every old one alone.
+	expect(locked.store.managedFiles()).toEqual([]);
+	locked.close();
+	expect(version()).not.toEqual({ value: "5" });
+	openWorkspace(dir).close();
 });

@@ -2,10 +2,12 @@
 // without the lock (reads work while a run or a CLI command holds it), calls
 // one view from ui/src/server/views.ts and closes it again.
 
+import { notFound } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { lockStatus } from "../../../src/app/index.ts";
-import { novelDir, readNovel } from "../server/library.ts";
+import { NEEDS_UPGRADE } from "../../../src/store/index.ts";
+import { isNovel, novelDir, readNovel } from "../server/library.ts";
 import { runtime } from "../server/runtime.ts";
 import {
 	alignmentView,
@@ -22,28 +24,45 @@ import {
 
 const NovelInput = z.object({ novel: z.string() });
 
-/** The novel layout and pipeline page: summary, pipeline, who holds the lock, and the fake-engine flag. */
+/**
+ * The novel layout and pipeline page: summary, pipeline, who holds the lock,
+ * and the fake-engine flag. A novel an older Tsuzuki last used is a not-found
+ * whose data is `NEEDS_UPGRADE`: the router answers any other loader error
+ * with a 500, and a read never upgrades it. The layout loads first, so every
+ * page of that novel answers 404 with the sentence.
+ */
 export const getNovel = createServerFn({ method: "GET" })
 	.validator(NovelInput)
-	.handler(({ data }) =>
-		readNovel(data.novel, (workspace) => ({
-			summary: workspaceSummary(data.novel, workspace),
-			pipeline: pipelineView(workspace, runtime().engines()),
-			lock: lockStatus(workspace.paths.root),
-			fakeEngine: runtime().fake,
-		})),
-	);
+	.handler(({ data }) => {
+		try {
+			return readNovel(data.novel, (workspace) => ({
+				summary: workspaceSummary(data.novel, workspace),
+				pipeline: pipelineView(workspace, runtime().engines()),
+				lock: lockStatus(workspace.paths.root),
+				fakeEngine: runtime().fake,
+			}));
+		} catch (error) {
+			if (error instanceof Error && error.message === NEEDS_UPGRADE) {
+				throw notFound({ data: NEEDS_UPGRADE });
+			}
+			throw error;
+		}
+	});
 
 /**
  * Who holds the novel's lock and the novel's revision, a string that changes
  * whenever anything in the novel may have (`revisionView`). No database is
  * opened, so an open page can ask every few seconds and reload its data when
  * the revision moved, whether this server, a terminal command or another
- * process changed the novel.
+ * process changed the novel. The novel layout asks it first, so a name with
+ * no novel behind it is a not-found, which the page answers with a 404.
  */
 export const getRevision = createServerFn({ method: "GET" })
 	.validator(NovelInput)
-	.handler(({ data }) => revisionView(novelDir(data.novel)));
+	.handler(({ data }) => {
+		if (!isNovel(data.novel)) throw notFound();
+		return revisionView(novelDir(data.novel));
+	});
 
 /** The alignment page's groups. */
 export const getAlignment = createServerFn({ method: "GET" })

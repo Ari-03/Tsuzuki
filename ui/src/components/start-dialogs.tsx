@@ -1,6 +1,8 @@
 // The confirmations before a paid step starts (DESIGN section 9, "Pipeline"):
-// learn and prepass show the model, the budget and the spend so far, and learn
-// asks how many pairs to keep back for the eval; translate and eval also plan
+// learn and prepass show the budget and the spend so far; prepass names its
+// model, and learn plans each model's calls and estimate and asks how many
+// pairs to keep back for the eval, saying what a changed number sets aside
+// (`planLearnRun`); translate and eval also plan
 // the run as the fields or the novel change (no lock, no engine call) and show
 // what it will send and cost, and start only once that plan matches the fields
 // and the novel as last seen. Start sends the plan's revision as `confirmed`, so
@@ -13,7 +15,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { RunOverrides } from "../../../src/app/index.ts";
 import type { Effort, ModelChoice } from "../../../src/core/types.ts";
 import type { getSettings } from "../api/novel.ts";
-import { planRun, startRun } from "../api/runs.ts";
+import { planLearnRun, planRun, startRun } from "../api/runs.ts";
 import { modelText, parseBudget } from "../shared/words.ts";
 import { judgePlanText } from "../shared/words-eval.ts";
 import {
@@ -24,11 +26,16 @@ import {
 	DIALOG_TITLES,
 	defaultHoldout,
 	HOLDOUT_LABEL,
+	holdoutChangeText,
 	holdoutHint,
 	holdoutProblem,
 	JUDGE_LABEL,
 	KEEP_CAP_TEXT,
+	LEARN_PLANNING,
+	type LearnPlan,
 	LIMIT_PROBLEM,
+	learnModelText,
+	learnTotalText,
 	moneyText,
 	NO_BUDGET_TEXT,
 	needsPrepassText,
@@ -177,12 +184,15 @@ function SimpleDialog({
 	);
 	const holdout = wholeNumber(holdoutText);
 	const problem = command === "learn" ? holdoutProblem(holdout, align.pairs) : null;
+	const plan = useLearnPlan(novel, command === "learn" && problem === null ? holdout : null);
+	// Learn starts only once the owner has seen its numbers for the holdout typed.
 	const request: Request | null =
 		command === "prepass"
 			? { command, range: null }
-			: holdout !== null && problem === null
+			: holdout !== null && problem === null && plan?.kind === "ready"
 				? { command, holdout }
 				: null;
+	const setAside = plan?.kind === "ready" ? holdoutChangeText(plan.plan) : null;
 	return (
 		<Dialog
 			open
@@ -216,18 +226,72 @@ function SimpleDialog({
 				</div>
 			)}
 			<dl className="grid grid-cols-[7rem_1fr] gap-x-4 gap-y-1.5">
-				<dt className="text-muted">Model</dt>
-				<dd className="text-ink">{modelText(config.cheap)}</dd>
+				<dt className="text-muted">{command === "learn" ? "Models" : "Model"}</dt>
+				<dd className="text-ink">
+					{command === "prepass" ? (
+						modelText(config.cheap)
+					) : plan?.kind === "ready" ? (
+						<>
+							{plan.plan.models.map((model) => (
+								<span key={model.role} className="block">
+									{learnModelText(model)}
+								</span>
+							))}
+							<span className="block text-ink-soft">{learnTotalText(plan.plan)}</span>
+						</>
+					) : (
+						<span className="text-muted">{LEARN_PLANNING}</span>
+					)}
+				</dd>
 				<dt className="text-muted">Budget</dt>
 				<dd className="text-ink">{budgetLine(config.budgetUsd)}</dd>
 				<dt className="text-muted">Spent</dt>
 				<dd className="text-ink">{moneyText(pipeline.spend)}</dd>
 			</dl>
+			{setAside && <Note tone="warn">{setAside}</Note>}
 			{problem && <Note tone="error">{problem}</Note>}
+			{plan?.kind === "error" && <Note tone="error">{plan.message}</Note>}
 			{busy && <Note tone="warn">{busy}</Note>}
 			{error && <Note tone="error">{error}</Note>}
 		</Dialog>
 	);
+}
+
+/**
+ * The learn plan for `holdout` (null: none to ask for), asked again once the
+ * field rests and when the novel's revision moves. Null until the answer for
+ * the holdout now typed has come, so no number made for another holdout shows.
+ */
+function useLearnPlan(
+	novel: string,
+	holdout: number | null,
+): { kind: "ready"; plan: LearnPlan } | { kind: "error"; message: string } | null {
+	const { revision } = layout.useLoaderData();
+	const key = holdout === null ? null : JSON.stringify([novel, holdout, revision]);
+	const [answer, setAnswer] = useState<{
+		key: string;
+		state: { kind: "ready"; plan: LearnPlan } | { kind: "error"; message: string };
+	} | null>(null);
+	useEffect(() => {
+		if (key === null || holdout === null) return;
+		let current = true;
+		const timer = setTimeout(() => {
+			planLearnRun({ data: { novel, holdout } })
+				.then((plan) => {
+					if (current) setAnswer({ key, state: { kind: "ready", plan } });
+				})
+				.catch((failure: unknown) => {
+					if (current) {
+						setAnswer({ key, state: { kind: "error", message: startProblemText(failure) } });
+					}
+				});
+		}, PLAN_DEBOUNCE_MS);
+		return () => {
+			current = false;
+			clearTimeout(timer);
+		};
+	}, [novel, holdout, key]);
+	return answer !== null && answer.key === key ? answer.state : null;
 }
 
 // The configured engine for a model of the same family ("claude-…", "gpt-…"), or

@@ -2,9 +2,11 @@
 // Each is a plain function of an open workspace (or a novel id), so it is
 // tested without a browser. They read only: no lock, no store write, no engine
 // call. A view that puts clearance state next to text, a title or a count of
-// released rows reads the store inside one `store.snapshot` (U45).
+// released rows reads the store inside one `store.snapshot` (U45). A view that
+// reads the learned files reads them before that snapshot (`withLearnedRead`,
+// U55), so the bundle's stamp check sees the live database.
 
-import { statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import {
 	ENGINE_SETUP,
@@ -37,9 +39,10 @@ import {
 	type Side,
 } from "../../../src/core/types.ts";
 import type { EngineProvider } from "../../../src/engines/engine.ts";
-import { openWorkspace } from "../../../src/store/index.ts";
+import { NEEDS_UPGRADE, openWorkspace } from "../../../src/store/index.ts";
 import { epubInvalidText } from "../shared/words-export.ts";
-import { novelDir } from "./library.ts";
+import { entryVersion } from "./glossary.ts";
+import { novelDir, withLearnedRead } from "./library.ts";
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -94,14 +97,20 @@ export function workspaceSummary(id: string, workspace: Workspace): NovelSummary
 
 /**
  * The library card of novel `id`. A folder whose tsuzuki.json (or database)
- * cannot be read comes back as `{ error }` with the reason, so it is shown, not hidden.
+ * cannot be read comes back as `{ error }`, a sentence with the reason, so it
+ * is shown, not hidden. A novel an older Tsuzuki last used says only how to
+ * upgrade it (`NEEDS_UPGRADE`).
  */
 export function novelSummary(id: string, root?: string): NovelSummary {
 	let workspace: Workspace;
 	try {
 		workspace = openWorkspace(novelDir(id, root));
 	} catch (error) {
-		return { id, error: errorText(error) };
+		const reason = errorText(error);
+		return {
+			id,
+			error: reason === NEEDS_UPGRADE ? reason : `This folder's settings cannot be read: ${reason}`,
+		};
 	}
 	try {
 		return workspaceSummary(id, workspace);
@@ -200,6 +209,22 @@ function epubFile(workspace: Workspace) {
 	return { name: basename(path), path, bytes: stats.size, builtAt: stats.mtimeMs };
 }
 
+// A chapter file's name, as `chapterFileName` writes it: the raw chapter's number, zero-padded.
+const CHAPTER_FILE = /^\d+\.md$/;
+
+// The Markdown chapter folder (out/chapters) and how many chapter files are in it. Every
+// build and every translate run writes them; a withdrawn chapter's file is gone.
+function markdownFiles(workspace: Workspace) {
+	const { root, chaptersDir: path } = workspace.paths;
+	if (!statSync(path, { throwIfNoEntry: false })?.isDirectory() || !staysInside(root, path)) {
+		return { path, files: 0 };
+	}
+	const files = readdirSync(path, { withFileTypes: true }).filter(
+		(entry) => entry.isFile() && CHAPTER_FILE.test(entry.name),
+	).length;
+	return { path, files };
+}
+
 /**
  * Whether the EPUB may be offered as it is (`epubState`, ADR 0002): `current`;
  * `invalid` when its bytes or an item in it are no longer vouched for (a
@@ -223,7 +248,8 @@ function currencyOf(state: EpubState): EpubCurrency | null {
  * live process holds the novel), the spend and whether the fake engine was used here.
  */
 export function pipelineView(workspace: Workspace, engines: EngineProvider) {
-	return workspace.store.snapshot(() => pipelineOf(workspace, engines));
+	const learned = withLearnedRead(workspace);
+	return learned.store.snapshot(() => pipelineOf(learned, engines));
 }
 
 // `pipelineView`'s body, run inside its snapshot.
@@ -457,11 +483,17 @@ export function alignmentView(workspace: Workspace) {
  * `hidden`, and the style guide, voices and examples are withheld. Throws a
  * plain sentence when a learned file is a link that leads out of the novel,
  * and the store's sentence, which names the file and quotes nothing from it,
- * when a learned file is not valid JSON (U44).
+ * when a learned file is not valid JSON (U44). The files are read before the
+ * snapshot (U55). Each entry carries its `entryVersion`, which the edit dialog sends back (U56).
  */
 export function learnedView(workspace: Workspace) {
-	const learned = workspace.store.snapshot(() => releasedLearned(workspace));
-	return { ...learned, sourceLang: workspace.config.book.sourceLang };
+	const read = withLearnedRead(workspace);
+	const learned = read.store.snapshot(() => releasedLearned(read));
+	return {
+		...learned,
+		glossary: learned.glossary.map((entry) => ({ ...entry, version: entryVersion(entry) })),
+		sourceLang: workspace.config.book.sourceLang,
+	};
 }
 
 /** A chapter the import receipt names: its side and number, never its title. */
@@ -532,8 +564,9 @@ export function evalReport(workspace: Workspace, runId: number) {
 
 /**
  * The export page: the EPUB's name, size and time, whether it is current and
- * why not, what the last build put in it, the remembered choice, and whether
- * the database holds anything to build.
+ * why not, what the last build put in it, the Markdown chapter folder and its
+ * file count, the remembered choice, and whether the database holds anything
+ * to build.
  */
 export function exportView(workspace: Workspace) {
 	return workspace.store.snapshot(() => exportOf(workspace));
@@ -552,6 +585,8 @@ function exportOf(workspace: Workspace) {
 		/** What a valid file holds, as its manifest counted it, and the choice it was built with. Null otherwise. */
 		contents:
 			epub === null || build === null ? null : { withHuman: build.withHuman, counts: build.counts },
+		/** The folder of Markdown chapter files (out/chapters) and how many are in it (Fable 1). */
+		markdown: markdownFiles(workspace),
 		withHuman: config.export.withHuman,
 		/** A translate row (a translation or a placeholder) exists, so a build has something to hold. */
 		buildable: store.listTranslations("translate").length > 0,

@@ -129,3 +129,12 @@ export const COPY_FAILED = "This browser did not allow copying. Select the path 
 /** Under the path, so the owner knows what the file is for. */
 export const PATH_HINT =
 	"This is where the file is on your Mac. Download saves a copy wherever you choose.";
+
+/** The heading of the Markdown chapters beside the EPUB (Fable 1). */
+export const MARKDOWN_TITLE = "Markdown chapters";
+
+/** How many Markdown chapter files there are, and what writes them. */
+export const markdownText = (files: number) =>
+	files === 0
+		? "No chapter files yet. Each build and each translate run writes one Markdown file per translated chapter into this folder."
+		: `${plural(files, "chapter file")}, one Markdown file per chapter, in this folder on your Mac. Each build and each translate run writes them again.`;

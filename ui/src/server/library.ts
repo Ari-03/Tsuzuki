@@ -8,6 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { staysInside } from "../../../src/core/fs.ts";
 import type { Workspace } from "../../../src/core/store.ts";
 import { openWorkspace } from "../../../src/store/index.ts";
+import { noNovelText } from "../shared/words.ts";
 import { runtime } from "./runtime.ts";
 
 const NOVEL_ID = /^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u;
@@ -41,6 +42,17 @@ const MANAGED = [
 	"eval",
 ];
 
+// The folder `id` names, when it is a novel: a real folder, directly in the library, with a tsuzuki.json.
+function novelFolder(id: string, root: string): string | null {
+	const library = resolve(root);
+	const dir = join(library, id);
+	return dirname(dir) === library && holdsConfig(dir) && staysInside(library, dir) ? dir : null;
+}
+
+/** True when `id` names a novel in the library; the novel layout answers 404 otherwise. */
+export const isNovel = (id: string, root = runtime().libraryRoot) =>
+	isNovelId(id) && novelFolder(id, root) !== null;
+
 /**
  * The folder of novel `id` inside the library. Throws a plain sentence for a
  * name that is not a single safe segment, a folder without a tsuzuki.json, a
@@ -52,11 +64,8 @@ export function novelDir(id: string, root = runtime().libraryRoot): string {
 			`"${id}" is not a novel folder name. Use letters, digits, spaces, dots, dashes and underscores, starting with a letter or digit.`,
 		);
 	}
-	const library = resolve(root);
-	const dir = join(library, id);
-	if (dirname(dir) !== library || !holdsConfig(dir) || !staysInside(library, dir)) {
-		throw new Error(`There is no novel "${id}" in the library folder.`);
-	}
+	const dir = novelFolder(id, root);
+	if (dir === null) throw new Error(noNovelText(id));
 	const link = MANAGED.find((name) => entry(join(dir, name))?.isSymbolicLink());
 	if (link !== undefined) {
 		throw new Error(
@@ -76,15 +85,40 @@ export function novelIds(root = runtime().libraryRoot): string[] {
 }
 
 /**
+ * `workspace` with its learned bundle read now, which every later
+ * `loadLearned` hands back. `readLearned` checks the bundle's stamp in the
+ * database before and after reading the files. Inside `store.snapshot` both
+ * checks see the frozen stamp while the files are live, so a learn save in
+ * progress would pass as current (U55). Call this outside any snapshot, then
+ * read the rest inside one. A read that throws (a link out, broken JSON)
+ * throws again from `loadLearned`, so only a view that uses the bundle fails.
+ * `paths` and `config` are copied as they are now; a view never changes them.
+ */
+export function withLearnedRead(workspace: Workspace): Workspace {
+	let load: Workspace["loadLearned"];
+	try {
+		const bundle = workspace.loadLearned();
+		load = () => bundle;
+	} catch (error) {
+		load = () => {
+			throw error;
+		};
+	}
+	return { ...workspace, loadLearned: load };
+}
+
+/**
  * Opens novel `id` without its lock (reads work while a run or a CLI command
- * holds it), runs `read` inside one `store.snapshot`, so the whole reply
- * comes from one state of the database, and always closes it. Every read
- * server function uses it; `read` is synchronous, as a snapshot must be.
+ * holds it), reads its learned bundle (`withLearnedRead`), runs `read` inside
+ * one `store.snapshot`, so the whole reply comes from one state of the
+ * database, and always closes it. Every read server function uses it; `read`
+ * is synchronous, as a snapshot must be.
  */
 export function readNovel<T>(id: string, read: (workspace: Workspace) => T): T {
 	const workspace = openWorkspace(novelDir(id));
 	try {
-		return workspace.store.snapshot(() => read(workspace));
+		const learned = withLearnedRead(workspace);
+		return learned.store.snapshot(() => read(learned));
 	} finally {
 		workspace.close();
 	}

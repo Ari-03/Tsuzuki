@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fakeEngines, HUMAN, makeFixtures, RAW } from "../../tests/e2e/helpers.ts";
+import { HUMAN, makeFixtures, RAW } from "../../tests/e2e/helpers.ts";
 import type { Workspace } from "../core/store.ts";
 import { DEFAULT_CONFIG } from "../core/types.ts";
 import { openWorkspace } from "../store/index.ts";
@@ -141,67 +141,21 @@ describe("alignNovel", () => {
 		createNovel(dir, { title: "T", author: null, lang: "zh", provider: "claude" });
 		const workspace = open(dir);
 		await importSides(workspace, { raw: join(fixtures, "zh") });
-		const { engines } = fakeEngines("zh");
-		await expect(
-			alignNovel(workspace, engines, { overrides: [], reset: false, verify: false }),
-		).rejects.toThrow("Both sides must be imported first.");
+		await expect(alignNovel(workspace, { overrides: [], reset: false })).rejects.toThrow(
+			"Both sides must be imported first.",
+		);
 	});
 
-	test("an override marks its group manual and is kept when aligning again", async () => {
+	test("an override marks its group manual and is kept when aligning again, with nothing sent", async () => {
 		const workspace = await importedNovel();
-		const { fake, engines } = fakeEngines("zh");
 		const override = { raw: { from: 2, to: 3 }, human: { from: 2, to: 2 } };
-		const result = await alignNovel(workspace, engines, {
-			overrides: [override],
-			reset: false,
-			verify: false,
-		});
+		const result = await alignNovel(workspace, { overrides: [override], reset: false });
 		const manual = result.groups.filter((g) => g.method === "manual");
 		expect(manual).toEqual([expect.objectContaining(override)]);
-		const again = await alignNovel(workspace, engines, {
-			overrides: [],
-			reset: false,
-			verify: false,
-		});
+		const again = await alignNovel(workspace, { overrides: [], reset: false });
 		expect(again.groups.filter((g) => g.method === "manual")).toEqual(manual);
-		expect(fake.calls).toHaveLength(0);
-		expect(workspace.store.listRuns()).toEqual([]);
-	});
-
-	test("verify opens a run row, checks through the engine, and closes it finished", async () => {
-		const workspace = await importedNovel();
-		const { fake, engines } = fakeEngines("zh");
-		const result = await alignNovel(workspace, engines, {
-			overrides: [],
-			reset: false,
-			verify: true,
-		});
-		expect(fake.calls.length).toBeGreaterThan(0);
-		expect(result.groups.some((g) => g.method === "verified")).toBe(true);
-		expect(result.groups.filter((g) => g.raw && g.human)).toHaveLength(HUMAN);
-		expect(result.firstUntranslatedRaw).toBe(HUMAN + 1);
+		expect(again.groups.filter((g) => g.raw && g.human)).toHaveLength(HUMAN - 1);
 		expect(workspace.store.chapterCount("raw")).toBe(RAW);
-		expect(workspace.store.listRuns()).toEqual([
-			expect.objectContaining({ command: "align", outcome: "finished" }),
-		]);
-	});
-
-	test("an aborted verify rejects, keeps the saved alignment and closes the run as error", async () => {
-		const workspace = await importedNovel();
-		const { engines } = fakeEngines("zh");
-		const controller = new AbortController();
-		controller.abort();
-		await expect(
-			alignNovel(workspace, engines, {
-				overrides: [],
-				reset: false,
-				verify: true,
-				signal: controller.signal,
-			}),
-		).rejects.toThrow("aborted");
-		expect(workspace.store.getAlignment().length).toBeGreaterThan(0);
-		expect(workspace.store.listRuns()).toEqual([
-			expect.objectContaining({ command: "align", outcome: "error" }),
-		]);
+		expect(workspace.store.listRuns()).toEqual([]);
 	});
 });

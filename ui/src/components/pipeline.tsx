@@ -3,12 +3,15 @@
 // page or a start dialog. A start button waits, and says why, while an earlier
 // step is missing or the novel is busy. The last run sits under the steps.
 
-import { useRouter } from "@tanstack/react-router";
-import type { MouseEvent, ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
+import type { ReactNode } from "react";
 import type { RunEnd } from "../shared/events.ts";
 import { startBlock } from "../shared/pipeline-rules.ts";
 import {
 	ALL_DONE,
+	ATTENTION_LINKS,
+	allDoneAttentionText,
+	attentionText,
 	lastRunText,
 	type Pipeline,
 	type PipelineStepState,
@@ -33,6 +36,10 @@ const STATE_TONES: Record<PipelineStepState, BadgeTone> = {
 	stale: "warn",
 	optional: "neutral",
 };
+
+// A button-shaped link to another page of the novel: the primary one is filled.
+const linkClass = (primary = false) =>
+	`inline-flex items-center justify-center rounded-md border px-3.5 py-1.5 font-medium text-sm transition-colors ${primary ? "border-indigo bg-indigo text-on-indigo hover:opacity-90" : "border-rule bg-surface text-ink hover:border-ink-soft"}`;
 
 // The marker on the thread for each state.
 const MARKERS: Record<PipelineStepState, string> = {
@@ -61,8 +68,13 @@ export function PipelineSteps({
 	end: RunEnd | null;
 	onStart: (command: StartCommand) => void;
 }) {
-	const base = `/n/${encodeURIComponent(novel)}`;
 	const { numbers } = pipeline;
+	const params = { novel };
+	// Flagged or refused chapters once nothing is left to translate (Fable 5).
+	const attention =
+		pipeline.steps.find((step) => step.id === "translate")?.state === "done"
+			? numbers.translate.needsAttention
+			: 0;
 
 	// Why `command` cannot start yet, or null when it can. The clearance card uses the same rules.
 	const blockedBy = (command: StartCommand): string | null => {
@@ -88,15 +100,25 @@ export function PipelineSteps({
 		switch (step.id) {
 			case "import":
 				return [
-					<PageLink key="import" href={`${base}/import`} primary={pipeline.next === "import"}>
+					<Link
+						key="import"
+						to="/n/$novel/import"
+						params={params}
+						className={linkClass(pipeline.next === "import")}
+					>
 						{step.state === "done" ? "Import again" : "Import"}
-					</PageLink>,
+					</Link>,
 				];
 			case "align":
 				return [
-					<PageLink key="align" href={`${base}/align`} primary={pipeline.next === "align"}>
+					<Link
+						key="align"
+						to="/n/$novel/align"
+						params={params}
+						className={linkClass(pipeline.next === "align")}
+					>
 						{step.state === "done" ? "Review" : "Align"}
-					</PageLink>,
+					</Link>,
 				];
 			case "learn":
 				return [start("learn", step, step.state === "done" || step.state === "stale")];
@@ -106,9 +128,9 @@ export function PipelineSteps({
 				return [
 					...(numbers.eval.reports > 0
 						? [
-								<PageLink key="open" href={`${base}/eval`}>
+								<Link key="open" to="/n/$novel/eval" params={params} className={linkClass()}>
 									Open
-								</PageLink>,
+								</Link>,
 							]
 						: []),
 					start("eval", step, numbers.eval.reports > 0),
@@ -117,9 +139,14 @@ export function PipelineSteps({
 				return [start("translate", step, false)];
 			case "export":
 				return [
-					<PageLink key="export" href={`${base}/export`} primary={pipeline.next === "export"}>
+					<Link
+						key="export"
+						to="/n/$novel/export"
+						params={params}
+						className={linkClass(pipeline.next === "export")}
+					>
 						Export
-					</PageLink>,
+					</Link>,
 				];
 		}
 	};
@@ -141,7 +168,12 @@ export function PipelineSteps({
 					Pipeline
 				</h2>
 				<p className="tabular text-ink-soft text-sm">{spentText(pipeline.spend)}</p>
-				{pipeline.next === null && <p className="basis-full text-moss">{ALL_DONE}</p>}
+				{pipeline.next === null &&
+					(attention > 0 ? (
+						<p className="basis-full text-ochre">{allDoneAttentionText(attention)}</p>
+					) : (
+						<p className="basis-full text-moss">{ALL_DONE}</p>
+					))}
 			</header>
 
 			<ol className="relative">
@@ -153,6 +185,21 @@ export function PipelineSteps({
 						isNext={pipeline.next === step.id}
 						isLast={i === pipeline.steps.length - 1}
 						actions={actions(step)}
+						note={
+							step.id === "translate" && attention > 0 ? (
+								<p className="mt-1 flex flex-wrap items-baseline gap-x-3 text-ochre text-sm">
+									{attentionText(attention)}
+									<Link
+										to="/n/$novel/chapters"
+										params={params}
+										search={{ filter: numbers.translate.flagged > 0 ? "flagged" : "refused" }}
+										className="text-indigo underline underline-offset-2"
+									>
+										{ATTENTION_LINKS[numbers.translate.flagged > 0 ? "flagged" : "refused"]}
+									</Link>
+								</p>
+							) : null
+						}
 					/>
 				))}
 			</ol>
@@ -173,12 +220,15 @@ function StepRow({
 	isNext,
 	isLast,
 	actions,
+	note,
 }: {
 	step: Step;
 	number: number;
 	isNext: boolean;
 	isLast: boolean;
 	actions: ReactNode[];
+	/** A line under the summary, or null. */
+	note: ReactNode;
 }) {
 	const { name, about } = STEPS[step.id];
 	// The step marked next is the one the owner should do; a stale next stays ochre.
@@ -212,6 +262,7 @@ function StepRow({
 					</div>
 					<p className="mt-0.5 text-muted text-sm">{about}</p>
 					<p className="tabular mt-2 text-ink leading-relaxed">{step.summary}</p>
+					{note}
 					{step.engineProblem && (
 						<p className="mt-2 text-ochre text-sm leading-relaxed">
 							{startProblemText(step.engineProblem)}
@@ -248,35 +299,5 @@ function StartButton({
 			</Button>
 			{reason && <p className="text-muted text-xs leading-snug">{reason}</p>}
 		</div>
-	);
-}
-
-// A button-shaped link to another page of the novel. Pages arrive package by
-// package, so it takes a plain path; a plain click still navigates in place.
-function PageLink({
-	href,
-	primary = false,
-	children,
-}: {
-	href: string;
-	primary?: boolean;
-	children: ReactNode;
-}) {
-	const router = useRouter();
-	const onClick = (event: MouseEvent<HTMLAnchorElement>) => {
-		if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
-			return;
-		}
-		event.preventDefault();
-		void router.navigate({ href });
-	};
-	return (
-		<a
-			href={href}
-			onClick={onClick}
-			className={`inline-flex items-center justify-center rounded-md border px-3.5 py-1.5 font-medium text-sm transition-colors ${primary ? "border-indigo bg-indigo text-on-indigo hover:opacity-90" : "border-rule bg-surface text-ink hover:border-ink-soft"}`}
-		>
-			{children}
-		</a>
 	);
 }

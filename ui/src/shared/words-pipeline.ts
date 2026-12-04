@@ -4,8 +4,17 @@
 // Imports are types only (and words.ts), so this file is safe in the browser.
 
 import type { getNovel } from "../api/novel.ts";
+import type { planLearnRun } from "../api/runs.ts";
 import type { Activity, RunEnd } from "./events.ts";
-import { blockedPlanText, commandName, plural, problemText, taskText, usd } from "./words.ts";
+import {
+	blockedPlanText,
+	commandName,
+	modelText,
+	plural,
+	problemText,
+	taskText,
+	usd,
+} from "./words.ts";
 
 /** The pipeline as `getNovel` returns it. */
 export type Pipeline = Awaited<ReturnType<typeof getNovel>>["pipeline"];
@@ -68,6 +77,25 @@ export function busyText(activity: Activity | null, heldElsewhere: boolean): str
 export const ALL_DONE =
 	"Every step is done. When more raw chapters are imported, the steps open again.";
 
+// "3 chapters need" or "1 chapter needs".
+const needText = (n: number) => `${plural(n, "chapter")} ${n === 1 ? "needs" : "need"}`;
+
+/**
+ * Under the pipeline's heading when no step is left to do but `n` chapters
+ * were flagged by the checks or refused (Fable 5).
+ */
+export const allDoneAttentionText = (n: number) =>
+	`Every step is done, but ${needText(n)} attention. See Translate below.`;
+
+/** On the Translate step once nothing is pending, when `n` chapters were flagged or refused. */
+export const attentionText = (n: number) => `Done, ${needText(n)} attention.`;
+
+/** The link from the Translate step to the chapter table, filtered to the chapters Redo acts on. */
+export const ATTENTION_LINKS = {
+	flagged: "Show the flagged chapters",
+	refused: "Show the refused chapters",
+};
+
 /** The label of a step's start button; `again` once the step has run before. */
 export function startLabel(command: StartCommand, again: boolean): string {
 	switch (command) {
@@ -101,9 +129,41 @@ export const START_BUTTONS: Record<StartCommand, string> = {
 /** What a learn or prepass run does, before its dialog's numbers. */
 export function aboutRun(command: "learn" | "prepass", chapters: number): string {
 	return command === "learn"
-		? "Learn reads the paired chapters and builds the glossary, the style guide and the character voices. The cost is not known in advance; it shows in the panel while the run goes."
+		? "Learn reads the paired chapters and builds the glossary, the style guide and the character voices. The estimate below is the most it should cost; the panel shows the real cost while the run goes."
 		: `The prepass writes short notes on ${plural(chapters, "chapter")} and checks each one for content that must never be sent. The cost is not known in advance; it shows in the panel while the run goes.`;
 }
+
+/** What a learn run would call and cost, as `planLearnRun` answers. */
+export type LearnPlan = Awaited<ReturnType<typeof planLearnRun>>;
+
+/**
+ * One model a learn run calls, what for, how many calls at most and their
+ * estimate (Fable 2): the cheap model reads every pair, the translate model
+ * writes the style guide and the voices.
+ */
+export function learnModelText(model: LearnPlan["models"][number]): string {
+	const work =
+		model.role === "cheap" ? "checks and reads each pair" : "writes the style guide and the voices";
+	return `${modelText(model.choice)} ${work}: at most ${plural(model.calls, "call")}, about ${usd(model.estimateUsd, false)}.`;
+}
+
+/** The learn dialog's total. */
+export const learnTotalText = (plan: LearnPlan) =>
+	`About ${usd(plan.estimateUsd, false)} in all. A reply already saved is not bought again.`;
+
+/**
+ * Before Start, when the holdout typed differs from the recorded one and
+ * translated chapters would be set aside (Fable 3). Null when nothing is.
+ */
+export function holdoutChangeText(plan: LearnPlan): string | null {
+	const change = plan.holdoutChange;
+	if (change === null || change.chapters === 0) return null;
+	const { chapters } = change;
+	return `Keeping back a different number of chapters changes what is learned, so ${chapters === 1 ? "the translated chapter is" : `all ${plural(chapters, "translated chapter")} are`} set aside. Translating ${chapters === 1 ? "it" : "them"} again costs about ${usd(change.estimateUsd, false)}.`;
+}
+
+/** While the learn dialog works out the numbers for the holdout typed. */
+export const LEARN_PLANNING = "Working out the cost…";
 
 /** What an eval does, at the top of its dialog. */
 export const ABOUT_EVAL =

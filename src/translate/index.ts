@@ -33,6 +33,7 @@ export {
 } from "./prompt.ts";
 export {
 	type ChapterJob,
+	chapterCost,
 	contextOf,
 	retryFindingsOf,
 	type TranslateStepOptions,

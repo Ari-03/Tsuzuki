@@ -6,14 +6,20 @@
 // moved, so a terminal command's work, or one that started or ended after the
 // page opened, shows without a reload.
 
-import { createFileRoute, Link, Outlet, useRouter, useRouterState } from "@tanstack/react-router";
-import { type MouseEvent, useEffect } from "react";
+import {
+	createFileRoute,
+	Link,
+	type NotFoundRouteProps,
+	Outlet,
+	useRouter,
+} from "@tanstack/react-router";
+import { useEffect } from "react";
 import { getNovel, getRevision } from "../../../api/novel.ts";
 import { Banner } from "../../../components/banner.tsx";
 import { NovelEvents } from "../../../components/novel-events.tsx";
 import { RunPanel } from "../../../components/run-panel.tsx";
 import { useInBrowser } from "../../../components/use-in-browser.ts";
-import { languageName, lockText, problemText } from "../../../shared/words.ts";
+import { languageName, lockText, noNovelText, problemText } from "../../../shared/words.ts";
 
 /**
  * The novel layout. Its loader is the novel's summary, pipeline and lock, and
@@ -29,22 +35,23 @@ export const Route = createFileRoute("/n/$novel")({
 	},
 	component: NovelLayout,
 	errorComponent: NovelError,
+	notFoundComponent: NoNovel,
 });
 
 /** How often a visible page asks whether the novel changed. */
 const REVISION_POLL_MS = 3000;
 
-// The pages of a novel, in pipeline order. Paths are relative to /n/$novel.
+// The pages of a novel, in pipeline order.
 const PAGES = [
-	{ path: "", label: "Pipeline" },
-	{ path: "/import", label: "Import" },
-	{ path: "/align", label: "Alignment" },
-	{ path: "/chapters", label: "Chapters" },
-	{ path: "/glossary", label: "Glossary" },
-	{ path: "/eval", label: "Eval" },
-	{ path: "/export", label: "Export" },
-	{ path: "/settings", label: "Settings" },
-];
+	{ to: "/n/$novel", label: "Pipeline" },
+	{ to: "/n/$novel/import", label: "Import" },
+	{ to: "/n/$novel/align", label: "Alignment" },
+	{ to: "/n/$novel/chapters", label: "Chapters" },
+	{ to: "/n/$novel/glossary", label: "Glossary" },
+	{ to: "/n/$novel/eval", label: "Eval" },
+	{ to: "/n/$novel/export", label: "Export" },
+	{ to: "/n/$novel/settings", label: "Settings" },
+] as const;
 
 function NovelLayout() {
 	const { novel } = Route.useParams();
@@ -95,9 +102,20 @@ function NovelLayout() {
 						<ul className="flex flex-wrap gap-x-4 gap-y-1 md:block md:space-y-0.5">
 							{PAGES.map((page) => (
 								<li key={page.label}>
-									<NavLink href={`/n/${encodeURIComponent(novel)}${page.path}`}>
+									{/* Active on its own page only (a reader is not the chapter table); the router sets aria-current. */}
+									<Link
+										to={page.to}
+										params={{ novel }}
+										activeOptions={{ exact: true, includeSearch: false }}
+										className="block border-l-2 py-1 pl-3 text-sm transition-colors"
+										activeProps={{ className: "border-indigo font-medium text-ink" }}
+										inactiveProps={{
+											className:
+												"border-transparent text-ink-soft hover:border-rule hover:text-ink",
+										}}
+									>
 										{page.label}
-									</NavLink>
+									</Link>
 								</li>
 							))}
 						</ul>
@@ -113,28 +131,21 @@ function NovelLayout() {
 	);
 }
 
-// A link inside the app by its path. Pages are added package by package, so the
-// links are plain paths rather than typed routes; a plain click still navigates in place.
-function NavLink({ href, children }: { href: string; children: string }) {
-	const router = useRouter();
-	const pathname = useRouterState({ select: (state) => state.location.pathname });
-	const current = decodeURIComponent(pathname.replace(/\/$/, "")) === decodeURIComponent(href);
-	const onClick = (event: MouseEvent<HTMLAnchorElement>) => {
-		if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
-			return;
-		}
-		event.preventDefault();
-		void router.navigate({ href });
-	};
+// A name with no novel folder behind it (Fable F8), or a novel an older Tsuzuki last used,
+// whose not-found carries the sentence that says how to upgrade it (`getNovel`). The
+// server answers either with a 404.
+function NoNovel({ data }: NotFoundRouteProps) {
+	const { novel } = Route.useParams();
 	return (
-		<a
-			href={href}
-			onClick={onClick}
-			aria-current={current ? "page" : undefined}
-			className={`block border-l-2 py-1 pl-3 text-sm transition-colors ${current ? "border-indigo font-medium text-ink" : "border-transparent text-ink-soft hover:border-rule hover:text-ink"}`}
-		>
-			{children}
-		</a>
+		<main className="mx-auto max-w-2xl space-y-4 px-6 py-16">
+			<h1 className="font-serif text-2xl">This novel cannot be opened.</h1>
+			<p className="text-ink-soft leading-relaxed">
+				{typeof data === "string" ? data : noNovelText(novel)}
+			</p>
+			<Link to="/" className="text-indigo underline">
+				Go to your novels
+			</Link>
+		</main>
 	);
 }
 

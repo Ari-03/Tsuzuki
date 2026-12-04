@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { RunSnapshot } from "../../../src/core/run.ts";
 import {
 	alignBlockedText,
 	alignSummaryText,
@@ -12,6 +13,28 @@ import {
 	verifyResultText,
 	verifyUnavailableText,
 } from "./words-align.ts";
+
+// A finished run's numbers; `verifyResultText` reads none of them.
+const runSnapshot = (): RunSnapshot => ({
+	state: { kind: "finished" },
+	total: 3,
+	pending: 0,
+	inFlight: 0,
+	done: 3,
+	flagged: 0,
+	refused: 0,
+	blocked: 0,
+	failed: 0,
+	aborted: 0,
+	spentUsd: 0.01,
+	runSpentUsd: 0.01,
+	budgetUsd: null,
+	avgCostUsd: 0.003,
+	projectedUsd: 0.01,
+	concurrency: 4,
+	startedAt: 0,
+	finishing: false,
+});
 
 const fields = (rawFrom: string, rawTo: string, humanFrom: string, humanTo: string) => ({
 	rawFrom,
@@ -79,7 +102,7 @@ describe("words-align", () => {
 		});
 		expect(withBudget.what).toMatch(/claude-haiku-5-5\) reads the 6 low-confidence pairs/);
 		expect(withBudget.money).toBe(
-			"Spent so far: $14.82 of the $60.00 budget. The check stops when the budget is reached.",
+			"Spent so far: $14.82 of the $60.00 budget. The check pauses when the budget is reached.",
 		);
 		const none = verifyConfirmText({
 			weak: 0,
@@ -92,20 +115,30 @@ describe("words-align", () => {
 		);
 	});
 
-	test("verifyResultText covers each way the check ends", () => {
-		expect(verifyResultText({ stoppedBy: "stop" }, 0)).toMatch(/^Stopped\. The pairing is saved/);
-		expect(verifyResultText({ stoppedBy: null, unverified: 0, skipped: 0 }, 1)).toBe(
+	test("verifyResultText covers each way the check's run ends", () => {
+		const snapshot = runSnapshot();
+		const base = { command: "align", runId: 4, at: 0, snapshot, failures: [], lines: [] };
+		expect(verifyResultText({ ...base, outcome: "finished" }, 1)).toBe(
 			"1 pair is now marked as checked.",
 		);
-		expect(verifyResultText({ stoppedBy: null, unverified: 0, skipped: 0 }, 0)).toBe(
+		expect(verifyResultText({ ...base, outcome: "finished" }, 0)).toBe(
 			"No pair was newly marked as checked.",
 		);
-		expect(verifyResultText({ stoppedBy: "budget", unverified: 4, skipped: 0 }, 2)).toMatch(
-			/budget was reached, so 4 pairs were not checked/,
+		expect(verifyResultText({ ...base, outcome: "stopped" }, 2)).toMatch(
+			/^Stopped\. The pairing is saved.* 2 pairs are now marked as checked\.$/,
 		);
-		expect(verifyResultText({ stoppedBy: "clearance", unverified: 0, skipped: 1 }, 0)).toMatch(
-			/flagged a chapter, so checking stopped.*1 pair was not checked because its raw chapter is blocked/,
-		);
+		const clearance = {
+			...base,
+			outcome: "paused",
+			reason: { kind: "engine", error: "clearance-changed", message: "" },
+		} as const;
+		expect(verifyResultText(clearance, 0)).toMatch(/flagged a chapter, so checking stopped/);
+		expect(
+			verifyResultText(
+				{ command: "align", runId: 4, at: 0, outcome: "error", message: "x", failures: [] },
+				0,
+			),
+		).toMatch(/ended with an error/);
 	});
 
 	test("alignBlockedText and verifyUnavailableText", () => {

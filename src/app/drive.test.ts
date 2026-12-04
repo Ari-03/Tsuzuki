@@ -322,7 +322,7 @@ describe("driveStep", () => {
 		expect(workspace.store.listRuns().at(-1)?.outcome).toBe("stopped");
 	});
 
-	test("U42: a pause during a finishing call makes no further call; resume runs finish again", async () => {
+	test("U57: a pause during a finishing call holds the next one; resume sends it, finish runs once", async () => {
 		const { workspace, engines, fake } = setup();
 		const states: string[] = [];
 		const controllers: RunController[] = [];
@@ -350,12 +350,12 @@ describe("driveStep", () => {
 		const outcome = await driveStep(step, options);
 		expect(outcome.kind).toBe("finished");
 		expect(states).toContain("paused");
-		expect(finishes).toBe(2);
-		// Two jobs, the first pass's one call, then the second pass's two.
-		expect(fake.calls).toHaveLength(2 + 1 + 2);
+		expect(finishes).toBe(1);
+		// Two jobs, then the two finishing calls: the second was held through the pause.
+		expect(fake.calls).toHaveLength(2 + 2);
 	});
 
-	test("a budget finish cannot cover pauses the run; a new budget and resume run finish again", async () => {
+	test("a budget a finishing call cannot fit pauses the run; a new budget and resume send it", async () => {
 		const { workspace, engines, fake } = setup();
 		const reasons: string[] = [];
 		let budgetSet = false;
@@ -389,8 +389,8 @@ describe("driveStep", () => {
 		});
 		const outcome = await driveStep(step, options);
 		expect(reasons).toEqual(["budget"]);
-		expect(finishes).toBe(2);
-		// The guard refused the first finishing call before it reached the engine.
+		expect(finishes).toBe(1);
+		// The finishing call was held before it reached the engine, then sent once.
 		expect(fake.calls).toHaveLength(3);
 		expect(outcome.kind).toBe("finished");
 		expect(workspace.store.listRuns().at(-1)?.outcome).toBe("finished");

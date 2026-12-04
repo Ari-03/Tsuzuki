@@ -1,12 +1,12 @@
 // Server functions for runs: start one, press a run-panel button, or plan a
-// translate or eval run. Starting and steering go through the run manager;
-// planning only reads.
+// translate, eval or learn run. Starting and steering go through the run
+// manager; planning only reads.
 
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { planTranslate } from "../../../src/app/index.ts";
+import { planLearn, planTranslate } from "../../../src/app/index.ts";
 import { openWorkspace } from "../../../src/store/index.ts";
-import { novelDir } from "../server/library.ts";
+import { novelDir, withLearnedRead } from "../server/library.ts";
 import { type ControlTarget, manager } from "../server/runs.ts";
 import { runtime } from "../server/runtime.ts";
 import { control, novelName, runRequest, translateRequest } from "./schemas.ts";
@@ -52,7 +52,24 @@ export const planRun = createServerFn({ method: "GET" })
 	.handler(({ data }) => {
 		const workspace = openWorkspace(novelDir(data.novel));
 		try {
-			return planTranslate(workspace, runtime().engines(), data.request);
+			// The plan reads inside a store snapshot; the learned files are read before it (U55).
+			return planTranslate(withLearnedRead(workspace), runtime().engines(), data.request);
+		} finally {
+			workspace.close();
+		}
+	});
+
+/**
+ * What a learn run with `holdout` (null: the novel's) would call on each
+ * model and cost, and what a changed holdout sets aside (`planLearn`). Takes
+ * no lock, writes nothing and calls no engine.
+ */
+export const planLearnRun = createServerFn({ method: "GET" })
+	.validator(z.object({ novel: novelName, holdout: z.number().int().min(0).nullable() }))
+	.handler(({ data }) => {
+		const workspace = openWorkspace(novelDir(data.novel));
+		try {
+			return planLearn(withLearnedRead(workspace), data.holdout);
 		} finally {
 			workspace.close();
 		}

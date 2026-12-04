@@ -80,7 +80,7 @@ export function RunPanel({ novel }: { novel: string }) {
 		return <LiveRun key={activity.runId} novel={novel} run={activity} feed={feed} />;
 	}
 	if (activity?.kind === "task") {
-		return <TaskLine novel={novel} command={activity.command} startedAt={activity.startedAt} />;
+		return <TaskLine command={activity.command} />;
 	}
 	// A task that went well shows its result on its own page.
 	if (last && last.outcome !== "done") return <EndCard end={last} onDismiss={dismissLast} />;
@@ -392,37 +392,15 @@ function Feed({ items }: { items: FeedItem[] }) {
 	);
 }
 
-function TaskLine({
-	novel,
-	command,
-	startedAt,
-}: {
-	novel: string;
-	command: TaskCommand;
-	startedAt: number;
-}) {
-	const control = useControl(novel, { kind: "task", startedAt });
-	// Only the paid pair check of align can be stopped; the other tasks are short.
-	const stoppable = command === "align";
+// A short locked task: what it is doing. Tasks are quick and free, so there is nothing to steer.
+function TaskLine({ command }: { command: TaskCommand }) {
 	return (
 		<PanelFrame
 			label="Run in progress"
 			title={commandName(command)}
 			state={{ text: "Working", tone: "accent" }}
 		>
-			<div className="flex items-center justify-between gap-4">
-				<p className="text-ink-soft text-sm">{taskText(command)}</p>
-				{stoppable && (
-					<Button
-						variant="danger"
-						disabled={control.busy}
-						onClick={() => void control.send({ action: "stop" })}
-					>
-						Stop
-					</Button>
-				)}
-			</div>
-			{control.error && <p className="mt-2 text-brick text-sm">{control.error}</p>}
+			<p className="text-ink-soft text-sm">{taskText(command)}</p>
 		</PanelFrame>
 	);
 }

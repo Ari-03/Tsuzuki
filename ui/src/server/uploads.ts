@@ -1,13 +1,16 @@
 // Files uploaded from the import page (DESIGN section 8). The browser never
 // names a path on disk: every file is reduced to its base name, only chapter
 // file types are kept, and the server writes only under
-// <novel>/imports/<side>/, which the existing importer then reads.
+// <novel>/imports/<side>/, which the existing importer then reads. Each file
+// is recorded as a managed `upload` (src/store/managed.ts), so a new upload
+// deletes only the files an earlier one saved, never one the owner put there.
 
-import { existsSync } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { type Dirent, readdirSync } from "node:fs";
+import { basename, dirname, extname, join } from "node:path";
 import { staysInside } from "../../../src/core/fs.ts";
+import type { Workspace } from "../../../src/core/store.ts";
 import type { ImportResult, Side } from "../../../src/core/types.ts";
+import { novelPath, removeManaged, writeStaged } from "../../../src/store/index.ts";
 
 /** The most files one side may have in one upload. */
 export const MAX_UPLOAD_FILES = 20_000;
@@ -33,6 +36,9 @@ export const sideName = (side: Side) => (side === "raw" ? "the raw novel" : "the
 
 // The last path segment, whichever separator the browser used (a folder pick sends "folder/1.txt").
 const baseName = (name: string) => name.split(/[\\/]/).at(-1) ?? "";
+
+// macOS treats names that differ only in case or Unicode form as one file.
+const sameFileKey = (name: string) => name.normalize("NFC").toLowerCase();
 
 /**
  * Sorts one side's files without touching the disk: base names only, one EPUB
@@ -68,11 +74,10 @@ export function sortUpload(side: Side, files: File[]): SortedUpload {
 			`Choose one .epub for ${sideName(side)}, or chapter files (.txt, .md, .html, .htm), not both.`,
 		);
 	}
-	// macOS treats names that differ only in case or Unicode form as one file.
 	const seen = new Map<string, string>();
 	const twice = new Set<string>();
 	for (const { name } of kept) {
-		const key = name.normalize("NFC").toLowerCase();
+		const key = sameFileKey(name);
 		const earlier = seen.get(key);
 		if (earlier !== undefined) twice.add(earlier);
 		else seen.set(key, name);
@@ -90,34 +95,82 @@ export function sortUpload(side: Side, files: File[]): SortedUpload {
 		: { kind: "folder", files: kept, dropped };
 }
 
+// The entries of `folder`, or none when it does not exist yet.
+function entriesOf(folder: string): Dirent[] {
+	try {
+		return readdirSync(folder, { withFileTypes: true });
+	} catch (error) {
+		if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
+		throw error;
+	}
+}
+
 /**
- * Writes one side's upload to <dir>/imports/<side>.tmp, then swaps it in for
- * <dir>/imports/<side>, so a failed write leaves the earlier upload whole.
- * Returns the path to hand to `importSides` (the folder, or its `book.epub`)
- * and the files that were left out. The caller holds the novel's lock.
- * Refuses when imports/ or imports/<side> is a link that leads out of `dir`.
+ * Saves one side's upload in <novel>/imports/<side>/ and returns the path to
+ * hand to `importSides` (the folder, or its `book.epub`) and the files that
+ * were left out. Each file is written atomically and recorded as a managed
+ * `upload`; then the files an earlier upload of this side recorded and this
+ * one does not replace are deleted (`removeManaged`), and nothing else. A
+ * file the owner put in the folder is never written over or deleted: the
+ * upload is refused, with the names, when such a file has the name of an
+ * uploaded one, or when the upload is chapter files and the owner's file is
+ * one the importer would read with them. A write that fails partway leaves
+ * the files written so far beside the earlier upload's; the import does not
+ * run, and the next upload replaces both. The caller holds the novel's lock.
+ * Refuses when imports/ or imports/<side> is a link that leads out of the novel.
  */
 export async function saveUpload(
-	dir: string,
+	workspace: Workspace,
 	side: Side,
 	files: File[],
 ): Promise<{ path: string; dropped: Dropped }> {
 	const sorted = sortUpload(side, files);
-	const final = importsDir(dir, side);
-	const temp = `${final}.tmp`;
-	const old = `${final}.old`;
-	if (!staysInside(dir, final)) {
+	const { store, paths } = workspace;
+	const final = importsDir(paths.root, side);
+	const folder = staysInside(paths.root, final) ? novelPath(paths.root, final) : null;
+	if (folder === null) {
 		throw new Error(
 			`The imports folder for ${sideName(side)} leads outside the novel folder. Replace the link with a real folder.`,
 		);
 	}
-	await rm(temp, { recursive: true, force: true });
-	await mkdir(temp, { recursive: true });
-	for (const { name, file } of sorted.files) await Bun.write(join(temp, name), file);
-	await rm(old, { recursive: true, force: true });
-	if (existsSync(final)) await rename(final, old);
-	await rename(temp, final);
-	await rm(old, { recursive: true, force: true });
+	const earlier = store
+		.managedFiles()
+		.filter((file) => file.kind === "upload" && dirname(file.path) === folder);
+	const ours = new Set(earlier.map((file) => sameFileKey(basename(file.path))));
+	const names = new Map(sorted.files.map(({ name }) => [sameFileKey(name), name]));
+	const readWithUpload = (entry: Dirent) =>
+		sorted.kind === "folder" &&
+		entry.isFile() &&
+		CHAPTER_EXTENSIONS.has(extname(entry.name).toLowerCase());
+	const owners = entriesOf(final)
+		.filter((entry) => !ours.has(sameFileKey(entry.name)))
+		.filter((entry) => names.has(sameFileKey(entry.name)) || readWithUpload(entry))
+		.map((entry) => entry.name)
+		.sort();
+	if (owners.length > 0) {
+		const listed = owners.slice(0, 5).join(", ");
+		const more = owners.length > 5 ? ` and ${owners.length - 5} more` : "";
+		throw new Error(
+			`The imports/${side} folder in the novel folder holds files Tsuzuki did not save there (${listed}${more}). Move them out of that folder, then upload again.`,
+		);
+	}
+	for (const { name, file } of sorted.files) {
+		await writeStaged(
+			workspace,
+			join(final, name),
+			{ kind: "upload", runId: null, rawIndex: null },
+			async (temp) => {
+				await Bun.write(temp, file);
+			},
+		);
+	}
+	for (const file of earlier) {
+		const name = basename(file.path);
+		const replacedBy = names.get(sameFileKey(name));
+		// The same file under a new spelling of its name keeps its bytes; only the old record goes.
+		if (replacedBy === undefined) await removeManaged(workspace, file);
+		else if (replacedBy !== name) store.forgetFile(file.path);
+	}
 	return {
 		path: sorted.kind === "epub" ? join(final, "book.epub") : final,
 		dropped: sorted.dropped,

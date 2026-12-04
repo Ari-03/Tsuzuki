@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Workspace } from "../core/store.ts";
 import type { Chapter, GlossaryEntry, Side } from "../core/types.ts";
-import { EngineError, type EngineRequest } from "../engines/engine.ts";
+import { EngineError, type EngineProvider, type EngineRequest } from "../engines/engine.ts";
 import type { FakeReply } from "../engines/fake.ts";
-import { align, BudgetReached, budgetGuard, NOTES_SCHEMA, SAME_SCHEMA } from "./index.ts";
+import { type AlignOverride, align, NOTES_SCHEMA, SAME_SCHEMA, verifyStep } from "./index.ts";
 import { fakeProvider, tempWorkspace } from "./test-books.ts";
 
 // Text of exactly `length` characters, cut from a repeated sentence and split into paragraphs.
@@ -79,6 +79,31 @@ const answering =
 
 const verifyCalls = (calls: EngineRequest[]) => calls.filter((c) => c.json === SAME_SCHEMA);
 
+const signal = new AbortController().signal;
+
+/**
+ * Pairs with `overrides`, then checks the weak pairs as the align run does
+ * (`verifyStep`), one job after another. An error a job throws ends the
+ * checks, as it pauses the run: `unverified` counts the jobs not run and
+ * `stoppedBy` is the error.
+ */
+async function aligned(engines: EngineProvider, overrides: AlignOverride[] = []) {
+	align(workspace, { overrides });
+	const step = verifyStep(workspace, engines, workspace.store.startRun("align"));
+	let unverified = 0;
+	let stoppedBy: unknown = null;
+	for (const [i, job] of step.jobs.entries()) {
+		try {
+			await step.worker(job, signal);
+		} catch (error) {
+			stoppedBy = error;
+			unverified = step.jobs.length - i;
+			break;
+		}
+	}
+	return { ...step.summary(), skipped: step.skipped, unverified, stoppedBy };
+}
+
 let workspace: Workspace;
 let cleanup: () => void;
 beforeEach(() => {
@@ -89,7 +114,7 @@ afterEach(() => cleanup());
 
 describe("align", () => {
 	test("finds the split and the merge, saves them and reports where translation starts", async () => {
-		const result = await align(workspace, { verify: null, overrides: [] });
+		const result = align(workspace, { overrides: [] });
 		const expected = [
 			["1-1", "1-1"],
 			["2-2", "2-2"],
@@ -109,12 +134,10 @@ describe("align", () => {
 	});
 
 	test("verify marks weak groups and the last group verified and books align spend", async () => {
-		const runId = workspace.store.startRun("align");
 		const { fake, engines } = fakeProvider({
 			respond: answering(),
 		});
-		const signal = new AbortController().signal;
-		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
+		const result = await aligned(engines);
 
 		expect(verifyCalls(fake.calls)).toHaveLength(3);
 		for (const call of verifyCalls(fake.calls)) {
@@ -142,25 +165,7 @@ describe("align", () => {
 		);
 	});
 
-	test("verify through a budget guard stops before a call the budget cannot cover", async () => {
-		const runId = workspace.store.startRun("align");
-		const { fake, engines } = fakeProvider({
-			respond: answering(),
-		});
-		const guarded = budgetGuard(engines, workspace.store, () => 0);
-		const signal = new AbortController().signal;
-		const result = await align(workspace, {
-			verify: { engines: guarded, runId, signal },
-			overrides: [],
-		});
-		expect(fake.calls).toHaveLength(0);
-		expect(result.unverified).toBe(3);
-		expect(result.stoppedBy).toBeInstanceOf(BudgetReached);
-		expect(workspace.store.getAlignment()).toEqual(result.groups);
-	});
-
-	test("verify stopped by a clearance change says so, not that the budget ran out", async () => {
-		const runId = workspace.store.startRun("align");
+	test("a clearance change ends the check with the alignment saved", async () => {
 		const changed = new EngineError("clearance-changed", "raw chapter 3 was flagged", {
 			engine: "claude-api",
 		});
@@ -169,12 +174,10 @@ describe("align", () => {
 				kind: "ready",
 				engine: { id: "claude-api", complete: () => Promise.reject(changed) },
 			}) as const;
-		const result = await align(workspace, {
-			verify: { engines, runId, signal: new AbortController().signal },
-			overrides: [],
-		});
+		const result = await aligned(engines);
 		expect(result.unverified).toBe(3);
 		expect(result.stoppedBy).toBe(changed);
+		expect(workspace.store.getAlignment()).toEqual(result.groups);
 	});
 
 	test("verify never sends a group whose raw chapter is flagged for minors", async () => {
@@ -187,12 +190,10 @@ describe("align", () => {
 			generation: workspace.store.clearance(),
 			promptHash: null,
 		});
-		const runId = workspace.store.startRun("align");
 		const { fake, engines } = fakeProvider({
 			respond: answering(),
 		});
-		const signal = new AbortController().signal;
-		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
+		const result = await aligned(engines);
 		expect(result.skipped).toBe(1);
 		expect(verifyCalls(fake.calls)).toHaveLength(2);
 		for (const call of fake.calls) expect(call.body).not.toContain("chapters 5–6");
@@ -201,7 +202,6 @@ describe("align", () => {
 	});
 
 	test("verify skips a group flagged for minors during an earlier call", async () => {
-		const runId = workspace.store.startRun("align");
 		const base = answering();
 		const { fake, engines } = fakeProvider({
 			respond: (request) => {
@@ -225,8 +225,7 @@ describe("align", () => {
 				return base(request);
 			},
 		});
-		const signal = new AbortController().signal;
-		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
+		const result = await aligned(engines);
 		expect(result.skipped).toBe(1);
 		expect(verifyCalls(fake.calls)).toHaveLength(2);
 		for (const call of fake.calls) expect(call.body).not.toMatch(/Source chapters 7\b/);
@@ -234,10 +233,8 @@ describe("align", () => {
 	});
 
 	test("verify sends a group only after a content check of each of its raw chapters", async () => {
-		const runId = workspace.store.startRun("align");
 		const { fake, engines } = fakeProvider({ respond: answering() });
-		const signal = new AbortController().signal;
-		await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
+		await aligned(engines);
 		const sent = verifyCalls(fake.calls);
 		expect(sent).toHaveLength(3);
 		for (const request of sent) {
@@ -258,10 +255,8 @@ describe("align", () => {
 			return c.index === 5 ? { ...c, text: `${marker}${c.text}` } : c;
 		});
 		workspace.store.replaceChapters("raw", raw);
-		const runId = workspace.store.startRun("align");
 		const { fake, engines } = fakeProvider({ respond: answering(() => true, [5]) });
-		const signal = new AbortController().signal;
-		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
+		const result = await aligned(engines);
 		const carrying = fake.calls.filter((c) => c.body.includes(marker));
 		expect(carrying).toHaveLength(1);
 		expect(carrying[0]?.json).toBe(NOTES_SCHEMA);
@@ -270,19 +265,16 @@ describe("align", () => {
 	});
 
 	test("a no keeps the group weak and unverified", async () => {
-		const runId = workspace.store.startRun("align");
 		const { engines } = fakeProvider({
 			respond: answering((request) => !request.body.includes("chapters 5–6")),
 		});
-		const signal = new AbortController().signal;
-		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
+		const result = await aligned(engines);
 		expect(pairs(result.weak)).toEqual([["5-6", "6-6"]]);
 		expect(result.groups.find((g) => g.raw?.from === 5)?.method).toBe("auto");
 	});
 
 	test("an override replaces every auto group it overlaps", async () => {
-		const result = await align(workspace, {
-			verify: null,
+		const result = align(workspace, {
 			overrides: [{ raw: { from: 3, to: 4 }, human: { from: 3, to: 5 } }],
 		});
 		expect(pairs(result.groups)).toEqual([
@@ -293,16 +285,15 @@ describe("align", () => {
 			["7-7", "7-7"],
 		]);
 		expect(result.groups[2]).toMatchObject({ method: "manual", confidence: 1 });
-		await expect(
+		expect(() =>
 			align(workspace, {
-				verify: null,
 				overrides: [{ raw: { from: 7, to: 9 }, human: { from: 7, to: 7 } }],
 			}),
-		).rejects.toThrow(/outside/);
+		).toThrow(/outside/);
 	});
 
 	test("A29: --set with --verify commits the new ranges before it sends anything", async () => {
-		await align(workspace, { verify: null, overrides: [] });
+		align(workspace, { overrides: [] });
 		const entry: GlossaryEntry = {
 			source: "王明",
 			rendering: "Wang Ming",
@@ -320,13 +311,8 @@ describe("align", () => {
 		};
 		const before = workspace.store.clearance();
 		workspace.saveLearned({ glossary: { version: 1, sourceLang: "zh", entries: [entry] } }, before);
-		const runId = workspace.store.startRun("align");
 		const { fake, engines } = fakeProvider({ respond: answering() }, workspace.store);
-		const signal = new AbortController().signal;
-		const result = await align(workspace, {
-			verify: { engines, runId, signal },
-			overrides: [{ raw: { from: 3, to: 4 }, human: { from: 3, to: 5 } }],
-		});
+		const result = await aligned(engines, [{ raw: { from: 3, to: 4 }, human: { from: 3, to: 5 } }]);
 		const after = workspace.store.clearance();
 		expect(after).toBe(before + 1);
 		expect(fake.calls.length).toBeGreaterThan(0);
@@ -343,9 +329,9 @@ describe("align", () => {
 	test("a manual group survives a later plain align, and two --set runs keep both", async () => {
 		const first = { raw: { from: 3, to: 4 }, human: { from: 3, to: 5 } };
 		const second = { raw: { from: 7, to: 7 }, human: { from: 7, to: 7 } };
-		await align(workspace, { verify: null, overrides: [first] });
-		await align(workspace, { verify: null, overrides: [second] });
-		const { groups } = await align(workspace, { verify: null, overrides: [] });
+		align(workspace, { overrides: [first] });
+		align(workspace, { overrides: [second] });
+		const { groups } = align(workspace, { overrides: [] });
 		const manual = groups.filter((g) => g.method === "manual");
 		expect(pairs(manual)).toEqual([
 			["3-4", "3-5"],
@@ -357,24 +343,20 @@ describe("align", () => {
 	});
 
 	test("a new --set wins over a saved manual group it overlaps", async () => {
-		await align(workspace, {
-			verify: null,
+		align(workspace, {
 			overrides: [{ raw: { from: 3, to: 4 }, human: { from: 3, to: 5 } }],
 		});
-		const { groups } = await align(workspace, {
-			verify: null,
+		const { groups } = align(workspace, {
 			overrides: [{ raw: { from: 3, to: 3 }, human: { from: 3, to: 4 } }],
 		});
 		expect(pairs(groups.filter((g) => g.method === "manual"))).toEqual([["3-3", "3-4"]]);
 	});
 
 	test("narrowing a saved manual group gives its other chapters back to the automatic alignment", async () => {
-		await align(workspace, {
-			verify: null,
+		align(workspace, {
 			overrides: [{ raw: { from: 1, to: 2 }, human: { from: 1, to: 2 } }],
 		});
-		const { groups } = await align(workspace, {
-			verify: null,
+		const { groups } = align(workspace, {
 			overrides: [{ raw: { from: 1, to: 1 }, human: { from: 1, to: 1 } }],
 		});
 		expect(pairs(groups.slice(0, 2))).toEqual([
@@ -384,11 +366,9 @@ describe("align", () => {
 		expect(groups.map((g) => g.method).slice(0, 2)).toEqual(["manual", "auto"]);
 	});
 
-	test("verify after a budget stop calls only for the groups not yet verified", async () => {
-		const runId = workspace.store.startRun("align");
-		const signal = new AbortController().signal;
+	test("verify after a stop calls only for the groups not yet verified", async () => {
 		const first = fakeProvider({ respond: answering() });
-		// The budget runs out once one group is verified.
+		// The run stops once one group is verified.
 		const limited = () =>
 			({
 				kind: "ready",
@@ -396,24 +376,18 @@ describe("align", () => {
 					id: "claude-api",
 					complete: (request: EngineRequest, s: AbortSignal) =>
 						verifyCalls(first.fake.calls).length > 0
-							? Promise.reject(new BudgetReached(1, 1))
+							? Promise.reject(new EngineError("aborted", "stopped", { engine: "claude-api" }))
 							: first.fake.complete(request, s),
 				},
 			}) as const;
-		const stopped = await align(workspace, {
-			verify: { engines: limited, runId, signal },
-			overrides: [],
-		});
+		const stopped = await aligned(limited);
 		expect(stopped.unverified).toBe(2);
 		const verifiedFirst = stopped.groups.filter((g) => g.method === "verified");
 		expect(verifiedFirst).toHaveLength(1);
 		const checkedFirst = workspace.store.listNotes().map((n) => n.rawIndex);
 
 		const second = fakeProvider({ respond: answering() });
-		const resumed = await align(workspace, {
-			verify: { engines: second.engines, runId, signal },
-			overrides: [],
-		});
+		const resumed = await aligned(second.engines);
 		const sent = verifyCalls(second.fake.calls);
 		expect(sent).toHaveLength(2);
 		const label = `Source chapters ${verifiedFirst[0]?.raw?.from}`;
@@ -429,27 +403,18 @@ describe("align", () => {
 	});
 
 	test("reset drops saved manual and verified groups and restores the automatic alignment", async () => {
-		const automatic = pairs((await align(workspace, { verify: null, overrides: [] })).groups);
-		const runId = workspace.store.startRun("align");
+		const automatic = pairs(align(workspace, { overrides: [] }).groups);
 		const { engines } = fakeProvider({ respond: answering() });
-		const signal = new AbortController().signal;
-		await align(workspace, {
-			verify: { engines, runId, signal },
-			overrides: [{ raw: { from: 1, to: 2 }, human: { from: 1, to: 2 } }],
-		});
-		const { groups } = await align(workspace, { verify: null, overrides: [], reset: true });
+		await aligned(engines, [{ raw: { from: 1, to: 2 }, human: { from: 1, to: 2 } }]);
+		const { groups } = align(workspace, { overrides: [], reset: true });
 		expect(pairs(groups)).toEqual(automatic);
 		expect(groups.every((g) => g.method === "auto")).toBe(true);
 	});
 
 	test("verify with an unavailable engine throws with the reason; engine errors propagate", async () => {
-		const signal = new AbortController().signal;
-		const runId = workspace.store.startRun("align");
 		const unavailable = () =>
 			({ kind: "unavailable", id: "claude-api", reason: "no credentials" }) as const;
-		await expect(
-			align(workspace, { verify: { engines: unavailable, runId, signal }, overrides: [] }),
-		).rejects.toThrow(/no credentials/);
+		await expect(aligned(unavailable)).rejects.toThrow(/no credentials/);
 		const { engines } = fakeProvider({
 			respond: () => ({
 				kind: "error",
@@ -458,10 +423,6 @@ describe("align", () => {
 				}),
 			}),
 		});
-		await expect(
-			align(workspace, { verify: { engines, runId, signal }, overrides: [] }),
-		).rejects.toMatchObject({
-			kind: "credit-exhausted",
-		});
+		expect((await aligned(engines)).stoppedBy).toMatchObject({ kind: "credit-exhausted" });
 	});
 });

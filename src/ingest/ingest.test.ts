@@ -1,17 +1,16 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
 import {
-	buildEpub,
 	chapterFileName,
 	htmlToText,
 	importPath,
 	markdownToXhtml,
 	type OutputChapter,
-	writeChapterFile,
+	writeEpub,
 } from "./index.ts";
 
 const fixtures = join(import.meta.dir, "../../tests/fixtures");
@@ -178,10 +177,10 @@ describe("output", () => {
 		expect(markdownToXhtml("1 < 2 & 3 > 2")).toBe("<p>1 &lt; 2 &amp; 3 &gt; 2</p>");
 	});
 
-	test("buildEpub reopens with chapters in order, escaped text and a nav", async () => {
+	test("writeEpub reopens with chapters in order, escaped text and a nav", async () => {
 		const dir = await tempDir();
 		const path = join(dir, "out", "book.epub");
-		await buildEpub(path, { title: "Book & Co", author: "Someone" }, chapters);
+		await writeEpub(path, { title: "Book & Co", author: "Someone" }, chapters);
 
 		const epub = await Epub.from(path);
 		try {
@@ -201,34 +200,8 @@ describe("output", () => {
 		expect(await readdir(join(dir, "out"))).toEqual(["book.epub"]);
 	});
 
-	test("buildEpub over an existing file replaces it", async () => {
-		const dir = await tempDir();
-		const path = join(dir, "book.epub");
-		await writeFile(path, "not an epub");
-		await buildEpub(path, { title: "Old", author: null }, chapters);
-		await buildEpub(path, { title: "New", author: null }, [
-			{ index: 3, title: "Only", markdown: "# Only\n\nText." },
-		]);
-		const epub = await Epub.from(path);
-		try {
-			expect(await epub.getTitle()).toBe("New");
-			expect((await epub.getSpineItems()).map((s) => s.id)).toEqual(["ch0001"]);
-		} finally {
-			epub.discardAndClose();
-		}
-	});
-
-	test("chapter file names pad to max(4, digits of total)", async () => {
+	test("chapter file names pad to max(4, digits of total)", () => {
 		expect(chapterFileName(7, 180)).toBe("0007.md");
 		expect(chapterFileName(7, 12000)).toBe("00007.md");
-		const dir = await tempDir();
-		const path = await writeChapterFile(
-			join(dir, "chapters"),
-			{ index: 7, title: "T", markdown: "# T" },
-			180,
-		);
-		expect(path).toBe(join(dir, "chapters", "0007.md"));
-		expect(await readFile(path, "utf-8")).toBe("# T\n");
-		expect(await readdir(join(dir, "chapters"))).toEqual(["0007.md"]);
 	});
 });

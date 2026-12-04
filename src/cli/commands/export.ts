@@ -18,7 +18,8 @@ until translate runs again.
   --with-human        Put the human-translated chapters first. Saved to tsuzuki.json, so
                       a bare export and translate's own EPUB rebuilds keep doing it
   --no-with-human     Machine-translated chapters only (the default); saved the same way
-  --epub <path>       Write the EPUB here (default: out/<title>.epub)`,
+  --epub <path>       Write the EPUB here (default: out/<title>.epub). Tsuzuki never
+                      deletes an EPUB it wrote outside the novel folder`,
 	async run(args, cli) {
 		const { values } = parseFlags(args, {
 			"with-human": { type: "boolean" },

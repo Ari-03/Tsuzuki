@@ -3,7 +3,17 @@
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -22,7 +32,12 @@ import type { Chapter, ChapterNotes, Translation } from "../core/types.ts";
 import { ZERO_USAGE } from "../core/types.ts";
 import { chapterFileName } from "../ingest/index.ts";
 import { initWorkspace, openStore, openWorkspace } from "../store/index.ts";
-import { evalStampPath, publishEval, releasedEvalRun } from "../translate/eval-stamp.ts";
+import {
+	evalStampPath,
+	publishEval,
+	releasedEvalRun,
+	type SavedEvalChapter,
+} from "../translate/eval-stamp.ts";
 import { writeChapterOutput } from "../translate/output.ts";
 import { epubState, exportBook, exportNovel, withdrawUnreleased } from "./export.ts";
 
@@ -514,7 +529,7 @@ describe("epubState", () => {
 		expect(existsSync(paths.epub)).toBe(false);
 		expect(existsSync(join(paths.chaptersDir, chapterFileName(11, RAW)))).toBe(false);
 		expect(existsSync(join(paths.chaptersDir, "notes.md"))).toBe(true);
-		expect(existsSync(join(paths.evalDir, String(runId)))).toBe(false);
+		expect(existsSync(side("0009.md"))).toBe(false);
 		expect(existsSync(join(paths.evalDir, `report-${runId}.md`))).toBe(false);
 		// The record stays as its numbers alone (U38): the page still shows them, nothing else is on disk.
 		const record = readFileSync(evalStampPath(paths.evalDir, runId), "utf8");
@@ -549,18 +564,187 @@ describe("epubState", () => {
 		expect(existsSync(file)).toBe(false);
 	});
 
-	test("cleanup removes every chapter file without a released row", async () => {
+	test("cleanup removes every chapter file it wrote without a released row, and none it did not write", async () => {
 		const { store, paths } = workspace;
 		await exportBook(workspace, { withHuman: false, epubPath: null });
 		const file = (i: number) => join(paths.chaptersDir, chapterFileName(i, RAW));
 		expect([11, 12, 13].map((i) => existsSync(file(i)))).toEqual([true, true, true]);
-		writeFileSync(join(paths.chaptersDir, "0005.md"), "# Old\n\nLeft over.");
+		// A chapter-named file Tsuzuki did not write is the owner's, like any other.
+		writeFileSync(join(paths.chaptersDir, "0005.md"), "# Mine\n\nThe owner's.");
 		writeFileSync(join(paths.chaptersDir, "notes.md"), "The owner's file.");
 		store.saveNotes(notes(4, true));
 		expect(store.restampTranslation(11, "translate", "prompt-11", store.clearance())).toBe(true);
 		await exportBook(workspace, { withHuman: false, epubPath: null });
 		expect([11, 12, 13].map((i) => existsSync(file(i)))).toEqual([true, false, false]);
-		expect(existsSync(join(paths.chaptersDir, "0005.md"))).toBe(false);
+		expect(existsSync(join(paths.chaptersDir, "0005.md"))).toBe(true);
 		expect(existsSync(join(paths.chaptersDir, "notes.md"))).toBe(true);
+	});
+
+	describe("round 5: cleanup deletes only what Tsuzuki recorded", () => {
+		const facts = {
+			chapters: 1,
+			models: null,
+			measuredUsd: 0.1,
+			perChapterUsd: null,
+			per1kUsd: null,
+			cacheShare: null,
+			leftChapters: 0,
+			projectedUsd: null,
+			hasEstimate: false,
+		};
+		const evalReport = () => {
+			const chapter: SavedEvalChapter = {
+				rawIndex: 9,
+				status: "done",
+				engine: "claude-api",
+				model: "claude-opus-5-5",
+				costUsd: 0.1,
+				costIsEstimate: false,
+				text: "Eval text 9.",
+				problems: [],
+				warnings: [],
+			};
+			const generation = workspace.store.clearance();
+			return { generation, markdown: "# Report quoting chapter 9", facts, chapters: [chapter] };
+		};
+		const sides = [
+			{ name: "0009.md", content: "Group 9." },
+			{ name: "0010.md", content: "Group 10." },
+		];
+		const owned = (path: string) =>
+			existsSync(path) && readFileSync(path, "utf8").startsWith("Mine");
+
+		test("U52: the owner's files in eval/ stay, in a run's folder and in a numbered one", async () => {
+			const { store, paths } = workspace;
+			const runId = store.startRun("eval");
+			await publishEval(workspace, runId, evalReport(), sides);
+			const sideDir = join(paths.evalDir, String(runId));
+			const mine = [
+				join(sideDir, "editor-notes.txt"),
+				join(paths.evalDir, "2026", "notes.txt"),
+				join(paths.evalDir, "2026", "0009.md"),
+				join(paths.evalDir, "report-2027.md"),
+			];
+			mkdirSync(join(paths.evalDir, "2026"));
+			for (const path of mine) writeFileSync(path, "Mine.");
+
+			// An unchanged reimport ends with a withdrawal; a report rewritten in place drops a group.
+			await withdrawUnreleased(workspace);
+			await publishEval(workspace, runId, evalReport(), sides.slice(0, 1));
+			expect(mine.filter(owned)).toEqual(mine);
+			expect(existsSync(join(sideDir, "0009.md"))).toBe(true);
+			expect(existsSync(join(sideDir, "0010.md"))).toBe(false);
+
+			store.saveNotes(notes(9, true));
+			await withdrawUnreleased(workspace);
+			expect(existsSync(join(sideDir, "0009.md"))).toBe(false);
+			expect(existsSync(join(paths.evalDir, `report-${runId}.md`))).toBe(false);
+			expect(mine.filter(owned)).toEqual(mine);
+		});
+
+		test("U51: cleanup never deletes through a side folder or a chapter folder that is a link", async () => {
+			const { store, paths } = workspace;
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			const runId = store.startRun("eval");
+			await publishEval(workspace, runId, evalReport(), sides);
+			const outside = join(root, "outside");
+			const mine = ["0009.md", "0010.md", "0012.md"].map((name) => join(outside, name));
+			mkdirSync(outside);
+			for (const path of mine) writeFileSync(path, "Mine.");
+			const sideDir = join(paths.evalDir, String(runId));
+			rmSync(sideDir, { recursive: true });
+			symlinkSync(outside, sideDir);
+			rmSync(paths.chaptersDir, { recursive: true });
+			symlinkSync(outside, paths.chaptersDir);
+
+			// Nothing changed: a current run's folder now lists 0012.md, a name no group has.
+			await withdrawUnreleased(workspace);
+			store.saveNotes(notes(9, true));
+			store.saveNotes(notes(12, true));
+			await withdrawUnreleased(workspace);
+			expect(mine.filter(owned)).toEqual(mine);
+		});
+
+		test("U53: an EPUB built under an earlier title is withdrawn with the rest", async () => {
+			const { store } = workspace;
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			const earlier = workspace.paths.epub;
+			workspace.saveConfig({
+				...workspace.config,
+				book: { ...workspace.config.book, title: "Renamed" },
+			});
+			expect(workspace.paths.epub).not.toBe(earlier);
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			expect(existsSync(earlier)).toBe(true);
+
+			store.saveNotes(notes(12, true));
+			await withdrawUnreleased(workspace);
+			expect(existsSync(earlier)).toBe(false);
+			expect(existsSync(workspace.paths.epub)).toBe(false);
+		});
+
+		test("U53: the staging file of a build that crashed before its rename is withdrawn", async () => {
+			const { paths } = workspace;
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			const script = join(root, "crash.ts");
+			const imports = {
+				store: resolve(import.meta.dir, "../store/index.ts"),
+				export: resolve(import.meta.dir, "export.ts"),
+			};
+			writeFileSync(
+				script,
+				`import { openWorkspace } from ${JSON.stringify(imports.store)};
+import { exportBook } from ${JSON.stringify(imports.export)};
+const workspace = openWorkspace(process.argv[2] ?? "");
+await exportBook(workspace, { withHuman: true, epubPath: null }, { rename: async () => process.exit(3) });
+`,
+			);
+			const child = Bun.spawn([process.execPath, script, paths.root], { stderr: "pipe" });
+			expect(await child.exited).toBe(3);
+			const staged = () => readdirSync(join(paths.root, "out")).filter((n) => n.endsWith(".tmp"));
+			expect(staged()).toHaveLength(1);
+
+			await withdrawUnreleased(workspace);
+			expect(staged()).toEqual([]);
+			// The crashed build's manifest does not match the file left in place, so it goes too.
+			expect(existsSync(paths.epub)).toBe(false);
+		});
+
+		test("U54: a stale record whose rewrite fails is deleted, not left holding its text", async () => {
+			const { store, paths } = workspace;
+			const runId = store.startRun("eval");
+			await publishEval(workspace, runId, evalReport(), sides);
+			store.saveNotes(notes(9, true));
+			// The rewrite records its staging name first; that write fails here.
+			const failing: Workspace = {
+				...workspace,
+				store: {
+					...store,
+					recordFile: () => {
+						throw new Error("The disk is full.");
+					},
+				},
+			};
+			await withdrawUnreleased(failing);
+			expect(existsSync(evalStampPath(paths.evalDir, runId))).toBe(false);
+			expect(releasedEvalRun(workspace, runId)).toBeNull();
+			expect(existsSync(join(paths.evalDir, `report-${runId}.md`))).toBe(false);
+		});
+
+		test("U54: when the record can be neither rewritten nor deleted, withdrawal throws", async () => {
+			const { store, paths } = workspace;
+			const runId = store.startRun("eval");
+			await publishEval(workspace, runId, evalReport(), sides);
+			store.saveNotes(notes(9, true));
+			chmodSync(paths.evalDir, 0o555);
+			try {
+				await expect(withdrawUnreleased(workspace)).rejects.toThrow(
+					`eval/report-${runId}.json still holds the text`,
+				);
+			} finally {
+				chmodSync(paths.evalDir, 0o755);
+			}
+			expect(readFileSync(evalStampPath(paths.evalDir, runId), "utf8")).toContain("Eval text 9.");
+		});
 	});
 });

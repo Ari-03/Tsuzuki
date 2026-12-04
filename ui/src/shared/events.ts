@@ -129,6 +129,7 @@ const activity: z.ZodType<Activity> = z.union([
 		kind: z.literal("run"),
 		runId: z.number(),
 		command: oneOf<RunRequest["command"]>({
+			align: true,
 			learn: true,
 			prepass: true,
 			translate: true,

@@ -3,7 +3,7 @@
 // worker that translates one chapter end to end (ARCHITECTURE sections 4, 8
 // and 10).
 
-import { costUsd } from "../core/pricing.ts";
+import { costUsd, type ModelId } from "../core/pricing.ts";
 import type { Job, Step, Worker } from "../core/run.ts";
 import type { SavedTranslation, Workspace } from "../core/store.ts";
 import {
@@ -38,11 +38,14 @@ import { writeChapterOutput } from "./output.ts";
 import { buildChapterPrompt, buildPrefix, type ChapterPromptInput } from "./prompt.ts";
 
 /**
- * A translate or eval job: one raw chapter. A `local` job is a chapter whose
- * notes block it: it is saved as blocked without a call, so its `estimateUsd`
- * is 0 and the controller reserves nothing for it.
+ * A translate or eval job: one raw chapter. `route` is where it goes, in
+ * order (`routeOf`), resolved when the step is built, so the worker sends it
+ * where the plan said; `estimateUsd` prices it on the route's first model. A
+ * `local` job is a chapter whose notes block it: it is saved as blocked
+ * without a call, so its route is empty, its `estimateUsd` is 0 and the
+ * controller reserves nothing for it.
  */
-export type ChapterJob = Job & { rawIndex: number; local: boolean };
+export type ChapterJob = Job & { rawIndex: number; local: boolean; route: ModelChoice[] };
 
 /**
  * A raw chapter in range as a run sees it once its restamps are made (with
@@ -282,24 +285,13 @@ export function translateStep(
 	const selected = options.limit === null ? checked : checked.slice(0, Math.max(0, options.limit));
 	const retranslated = selected.filter((i) => isStale(i) && isClean(notesOf.get(i) ?? null));
 
-	const prefixTokens = estimateTokens(prefix);
-	const bodyOverhead =
-		config.context.tailChars * TOKENS_PER_SOURCE_CHAR +
-		config.context.summaries * TOKENS_PER_SUMMARY +
-		BODY_FIXED_TOKENS;
-	const charsOf = new Map(store.listChapters("raw").map((c) => [c.index, c.charCount]));
+	const priceOf = chapterCost(workspace, prefix, lengthRatio);
 	const jobs = selected.map((rawIndex): ChapterJob => {
-		const chars = charsOf.get(rawIndex) ?? 0;
 		const local = blockedReasonOf(notesOf.get(rawIndex) ?? null, rawIndex) !== null;
-		const estimateUsd = local
-			? 0
-			: costUsd(choice.model, {
-					...ZERO_USAGE,
-					cacheRead: prefixTokens,
-					inputUncached: Math.ceil(chars * TOKENS_PER_SOURCE_CHAR + bodyOverhead),
-					output: Math.ceil((OUTPUT_MARGIN * chars * lengthRatio) / ENGLISH_CHARS_PER_TOKEN),
-				});
-		return { id: `raw:${rawIndex}`, label: `ch ${rawIndex}`, estimateUsd, rawIndex, local };
+		const route = local ? [] : routeOf(project(rawIndex).row);
+		const first = route[0];
+		const estimateUsd = first ? priceOf(rawIndex, first.model) : 0;
+		return { id: `raw:${rawIndex}`, label: `ch ${rawIndex}`, estimateUsd, rawIndex, local, route };
 	});
 
 	const save = (translation: Translation, results: EngineResult[]) =>
@@ -390,7 +382,7 @@ export function translateStep(
 			}
 		};
 
-		const [firstChoice, nextChoice] = routeOf(current);
+		const [firstChoice, nextChoice] = job.route;
 		if (!firstChoice) throw new Error(`Raw chapter ${chapter.index} has no engine left to try`);
 		const first = await call(firstChoice, readyEngine(engines, firstChoice.engine));
 		let result = first;
@@ -451,6 +443,35 @@ export function translateStep(
 		restamped,
 		retranslated,
 		project,
+	};
+}
+
+/**
+ * What translating one raw chapter is expected to cost on `model`: `prefix`
+ * read from the cache, the chapter and its context as fresh input, and a
+ * reply at `lengthRatio` with a margin. Translate's jobs and learn's plan of
+ * what a holdout change sets aside both price with it.
+ */
+export function chapterCost(
+	workspace: Workspace,
+	prefix: string,
+	lengthRatio: number,
+): (rawIndex: number, model: ModelId) => number {
+	const { store, config } = workspace;
+	const prefixTokens = estimateTokens(prefix);
+	const bodyOverhead =
+		config.context.tailChars * TOKENS_PER_SOURCE_CHAR +
+		config.context.summaries * TOKENS_PER_SUMMARY +
+		BODY_FIXED_TOKENS;
+	const charsOf = new Map(store.listChapters("raw").map((c) => [c.index, c.charCount]));
+	return (rawIndex, model) => {
+		const chars = charsOf.get(rawIndex) ?? 0;
+		return costUsd(model, {
+			...ZERO_USAGE,
+			cacheRead: prefixTokens,
+			inputUncached: Math.ceil(chars * TOKENS_PER_SOURCE_CHAR + bodyOverhead),
+			output: Math.ceil((OUTPUT_MARGIN * chars * lengthRatio) / ENGLISH_CHARS_PER_TOKEN),
+		});
 	};
 }
 

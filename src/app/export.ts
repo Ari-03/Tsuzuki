@@ -4,23 +4,19 @@
 // choice. Every caller holds the novel's lock, so no build can publish an EPUB
 // that `withdrawUnreleased` removed meanwhile. An EPUB is published with a
 // manifest of what it holds, and `epubState` is the one read of whether it may
-// be served.
+// be served. Every file is recorded as Tsuzuki's before it is written, and
+// withdrawal deletes only recorded files (src/store/managed.ts).
 
 import { createHash } from "node:crypto";
-import { readdir, readFile, rename, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { readInside } from "../core/fs.ts";
-import type { Store, TranslationInfo, Workspace } from "../core/store.ts";
+import type { ManagedFile, Store, TranslationInfo, Workspace } from "../core/store.ts";
 import type { Chapter, ChapterNotes } from "../core/types.ts";
-import {
-	chapterFileName,
-	chapterTitle,
-	type OutputChapter,
-	writeChapterFile,
-	writeEpubTemp,
-} from "../ingest/index.ts";
+import { chapterFileName, chapterTitle, type OutputChapter, writeEpub } from "../ingest/index.ts";
+import { novelPath, removeManaged, writeStaged } from "../store/index.ts";
 import { rangeOf } from "../translate/chapters.ts";
-import { translateStart, withdrawEvalRecord } from "../translate/index.ts";
+import { translateStart, withdrawEvalRecord, writeChapterOutput } from "../translate/index.ts";
 
 /** Options of `exportBook`. `epubPath` null writes the workspace's default EPUB. */
 export type ExportOptions = { withHuman: boolean; epubPath: string | null };
@@ -71,9 +67,6 @@ export type ExportResult = { chapters: number; epubPath: string | null; counts: 
 
 /** Test seam: how the built file is renamed into place (`fs.rename` by default). */
 export type ExportHooks = { rename?: (from: string, to: string) => Promise<void> };
-
-// Names the chapter writer produces (zero-padded to at least 4 digits); any other file is the user's.
-const CHAPTER_FILE = /^\d{4,}\.md$/;
 
 // One meta row per EPUB path, so `export --epub` elsewhere never vouches for the default file.
 const buildKey = (path: string) => `epub_build:${resolve(path)}`;
@@ -281,13 +274,15 @@ function readBook(store: Store, withHuman: boolean): BookContents | null {
 }
 
 /**
- * Writes a markdown file for every released `done` or `flagged` translation,
- * runs `withdrawUnreleased` (so every other chapter file goes; the owner's own
- * files are kept), and builds the EPUB from `bookContents`. The file is written to a temp file, its
- * manifest is saved, and then it is renamed into place: any interleaving of
- * two builds, or a crash between the two steps, leaves a file and a manifest
- * whose hashes differ, which `epubState` reads as invalid. Builds nothing, and
- * deletes the default EPUB, when no translate row is released.
+ * Writes a markdown file for every released `done` or `flagged` translation
+ * (`writeChapterOutput`), runs `withdrawUnreleased`, and builds the EPUB from
+ * `bookContents` through a recorded staging file (`writeStaged`): the file is
+ * written, its manifest is saved, and then it is renamed into place. Any
+ * interleaving of two builds, or a crash between the two steps, leaves a file
+ * and a manifest whose hashes differ, which `epubState` reads as invalid.
+ * Builds nothing when no translate row is released; the manifests of the
+ * target and the default EPUB are cleared first, so withdrawal removes them
+ * when Tsuzuki wrote them.
  */
 export async function exportBook(
 	workspace: Workspace,
@@ -296,36 +291,37 @@ export async function exportBook(
 ): Promise<ExportResult> {
 	const { store, paths, config } = workspace;
 	const epubPath = options.epubPath ?? paths.epub;
-	const rawCount = store.chapterCount("raw");
 	const contents = bookContents(workspace, options.withHuman);
 	for (const chapter of contents?.chapters ?? []) {
 		if (chapter.item !== null && "raw" in chapter.item) {
-			await writeChapterFile(paths.chaptersDir, chapter, rawCount);
+			await writeChapterOutput(workspace, chapter.index);
 		}
 	}
-	await withdrawUnreleased(workspace);
 	if (contents === null) {
 		store.setMeta(buildKey(epubPath), "");
 		store.setMeta(buildKey(paths.epub), "");
-		await rm(paths.epub, { force: true });
+		await withdrawUnreleased(workspace);
 		return { chapters: 0, epubPath: null, counts: null };
 	}
+	await withdrawUnreleased(workspace);
 
 	const book = { title: config.book.title, author: config.book.author };
-	const temp = await writeEpubTemp(epubPath, book, contents.chapters);
-	try {
-		const manifest: EpubManifest = {
-			sha256: sha256(await readFile(temp)),
-			withHuman: options.withHuman,
-			counts: contents.counts,
-			items: contents.items,
-		};
-		store.setMeta(buildKey(epubPath), JSON.stringify(manifest));
-		await (hooks.rename ?? rename)(temp, epubPath);
-	} catch (error) {
-		await rm(temp, { force: true });
-		throw error;
-	}
+	await writeStaged(
+		workspace,
+		epubPath,
+		{ kind: "epub", runId: null, rawIndex: null },
+		async (temp) => {
+			await writeEpub(temp, book, contents.chapters);
+			const manifest: EpubManifest = {
+				sha256: sha256(await readFile(temp)),
+				withHuman: options.withHuman,
+				counts: contents.counts,
+				items: contents.items,
+			};
+			store.setMeta(buildKey(epubPath), JSON.stringify(manifest));
+		},
+		hooks.rename,
+	);
 	return { chapters: contents.chapters.length, epubPath, counts: contents.counts };
 }
 
@@ -362,35 +358,44 @@ export function epubState(workspace: Workspace, path = workspace.paths.epub): Ep
 }
 
 /**
- * Removes every file the owner can open directly that holds text no longer
- * released (U38): each chapter file in out/chapters/ without a released
- * `done` or `flagged` row (the owner's own files are kept), the workspace's
- * EPUB when `epubState` is `invalid`, and the eval copies (`report-<runId>.md`
- * and `eval/<runId>/`) of a run whose published record is not current, or a
- * side file whose group is not released now. Such a record is rewritten down
- * to its numbers (`withdrawEvalRecord`), which the page still shows. Checked
- * file by file, so a chapter a running translate just saved keeps its file.
- * Call it under the novel's lock: `driveStep` runs it at the end of every
- * run, `importSides` and `alignNovel` at their end, `exportBook` in every build.
+ * Removes every file Tsuzuki wrote that the owner can open directly and that
+ * holds text no longer released (U38). It deletes only files recorded in
+ * `managed_files` (`removeManaged`: one regular file at a time, inside the
+ * novel, never through a link), so a file the owner put in the novel folder,
+ * or one written before schema 6, is never touched, and an uploaded file is
+ * kept. Removed: a chapter file
+ * without a released `done` or `flagged` row or under an old name, an EPUB
+ * (at any path a build wrote, an old title's included) whose `epubState` is
+ * not `valid`, the copies of an eval run (`report-<runId>.md` and its side
+ * files) whose record is not current, a side file whose group is not released
+ * now, and a staging file a crash left. A record that is not current is
+ * rewritten down to its numbers (`withdrawEvalRecord`), which the page still
+ * shows. Checked file by file, so a chapter a running translate just saved
+ * keeps its file. A failure does not stop the rest; it throws once at the
+ * end, naming each file left. Call it under the novel's lock: `driveStep` runs
+ * it at the end of every run, `importSides` and `alignNovel` at their end,
+ * `exportBook` in every build.
  */
 export async function withdrawUnreleased(workspace: Workspace): Promise<void> {
 	const { store, paths } = workspace;
+	const files = store.managedFiles();
+	const failures: string[] = [];
+	const attempt = async <T>(work: () => Promise<T>): Promise<T | null> => {
+		try {
+			return await work();
+		} catch (error) {
+			failures.push(error instanceof Error ? error.message : String(error));
+			return null;
+		}
+	};
+
+	const currentRuns = new Set<number>();
+	for (const file of files) {
+		if (file.kind !== "eval-record" || file.runId === null) continue;
+		if (await attempt(() => withdrawEvalRecord(workspace, file))) currentRuns.add(file.runId);
+	}
+
 	const rawCount = store.chapterCount("raw");
-	for (const name of await readdir(paths.chaptersDir).catch(() => [])) {
-		if (!CHAPTER_FILE.test(name)) continue;
-		const index = Number.parseInt(name, 10);
-		const info = store.translationInfo(index, "translate");
-		const keep = name === chapterFileName(index, rawCount) && hasText(info) && info?.released;
-		if (!keep) await rm(join(paths.chaptersDir, name), { force: true });
-	}
-
-	if (epubState(workspace).kind === "invalid") await rm(paths.epub, { force: true });
-
-	const runs = new Set<number>();
-	for (const name of await readdir(paths.evalDir).catch(() => [])) {
-		const run = /^(?:report-)?(\d+)(?:\.md|\.json)?$/.exec(name)?.[1];
-		if (run !== undefined) runs.add(Number(run));
-	}
 	const alignment = store.getAlignment();
 	// A side file is named by its group's first raw chapter, and quotes the whole group.
 	const groupReleased = (rawFrom: number) =>
@@ -401,28 +406,37 @@ export async function withdrawUnreleased(workspace: Workspace): Promise<void> {
 				rangeOf(raw.from, raw.to).every((i) => store.releasedChapter("raw", i) !== null) &&
 				rangeOf(human.from, human.to).every((i) => store.releasedChapter("human", i) !== null),
 		);
-	for (const runId of runs) {
-		const sideDir = join(paths.evalDir, String(runId));
-		if (!(await currentEvalRecord(workspace, runId))) {
-			await rm(join(paths.evalDir, `report-${runId}.md`), { force: true });
-			await rm(sideDir, { recursive: true, force: true });
-			continue;
-		}
-		for (const name of await readdir(sideDir).catch(() => [])) {
-			if (!CHAPTER_FILE.test(name) || !groupReleased(Number.parseInt(name, 10))) {
-				await rm(join(sideDir, name), { force: true });
+	const keep = (file: ManagedFile): boolean => {
+		const current = file.runId !== null && currentRuns.has(file.runId);
+		switch (file.kind) {
+			// The owner's imported source: replaced only by the next upload (ui/src/server/uploads.ts).
+			case "upload":
+				return true;
+			case "chapter": {
+				if (file.rawIndex === null) return false;
+				const name = join(paths.chaptersDir, chapterFileName(file.rawIndex, rawCount));
+				const info = store.translationInfo(file.rawIndex, "translate");
+				return (
+					file.path === novelPath(paths.root, name) && hasText(info) && info?.released === true
+				);
 			}
+			case "epub":
+				return epubState(workspace, resolve(paths.root, file.path)).kind === "valid";
+			case "eval-record":
+				return true;
+			case "eval-report":
+				return current;
+			case "eval-side":
+				return current && file.rawIndex !== null && groupReleased(file.rawIndex);
+			case "staging":
+				return false;
 		}
+	};
+	for (const file of files) {
+		if (!keep(file)) await attempt(() => removeManaged(workspace, file));
 	}
-}
-
-// True when run `runId`'s published eval record is current; one that is not is rewritten down
-// to its numbers. A record that leads out of the novel folder, or cannot be read, is not current.
-async function currentEvalRecord(workspace: Workspace, runId: number): Promise<boolean> {
-	try {
-		return await withdrawEvalRecord(workspace, runId);
-	} catch {
-		return false;
+	if (failures.length > 0) {
+		throw new Error(`Some files could not be withdrawn: ${failures.join(" ")}`);
 	}
 }
 

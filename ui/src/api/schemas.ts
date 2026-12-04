@@ -4,13 +4,26 @@
 // a range inside the book) is checked by `src/app`, with its own sentences.
 
 import { z } from "zod";
-import type { RunOverrides, RunRequest, TranslateRequest } from "../../../src/app/index.ts";
+import type {
+	AlignOverride,
+	RunOverrides,
+	RunRequest,
+	TranslateRequest,
+} from "../../../src/app/index.ts";
 import type { Control } from "../server/runs.ts";
 
 /** A novel's folder name. The run manager resolves it inside the library and refuses anything else. */
 export const novelName = z.string().min(1).max(255);
 
 const range = z.object({ from: z.number().int().min(1), to: z.number().int().min(1) });
+
+const orderedRange = range.refine((r) => r.from <= r.to, "A range must start before it ends.");
+
+/** One pair fixed by hand on the alignment page. */
+export const alignOverride = z.object({
+	raw: orderedRange,
+	human: orderedRange,
+}) satisfies z.ZodType<AlignOverride>;
 
 const overrides = z.object({
 	engine: z.string().optional(),
@@ -42,8 +55,17 @@ export const translateRequest = z.discriminatedUnion("command", [
 // the novel's lock and refuses the start (`PlanChanged`) when it differs (U28).
 const confirmed = { confirmed: z.string().min(1) };
 
-/** Any run the manager can start. A paid translate or eval start carries the revision the owner confirmed. */
+/**
+ * Any run the manager can start: the pair check, learn, prepass, translate or
+ * eval. A paid translate or eval start carries the revision the owner confirmed.
+ */
 export const runRequest = z.discriminatedUnion("command", [
+	// The paid check of weak pairs; the alignment page starts it with no fixes.
+	z.object({
+		command: z.literal("align"),
+		overrides: z.array(alignOverride).max(1000),
+		reset: z.boolean(),
+	}),
 	z.object({ command: z.literal("learn"), holdout: z.number().int().min(0).nullable() }),
 	z.object({ command: z.literal("prepass"), range: range.nullable() }),
 	translate.extend(confirmed),

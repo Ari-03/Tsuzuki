@@ -14,11 +14,9 @@ import {
 	type Side,
 	type SourceLang,
 } from "../core/types.ts";
-import type { EngineProvider } from "../engines/engine.ts";
 import { importPath } from "../ingest/index.ts";
-import { type AlignOverride, align, budgetGuard } from "../knowledge/index.ts";
+import { type AlignOverride, type AlignSummary, align } from "../knowledge/index.ts";
 import { initWorkspace, workspacePaths } from "../store/index.ts";
-import { workspaceEngines } from "./engines.ts";
 import { withdrawUnreleased } from "./export.ts";
 
 /** The source languages a novel can have. */
@@ -149,60 +147,37 @@ async function replaceSides(
 	}));
 }
 
-/** Options of `alignNovel`. `verify` asks the cheap model about weak groups and costs money. */
-export type AlignNovelOptions = {
-	overrides: AlignOverride[];
-	reset: boolean;
-	verify: boolean;
-	/** Stops verifying; the alignment is still saved. */
-	signal?: AbortSignal;
-};
+/** Options of `alignNovel`: the owner's fixes, and whether to drop the saved ones first. */
+export type AlignNovelOptions = { overrides: AlignOverride[]; reset: boolean };
 
-/** What `alignNovel` returns: the saved groups, the weak ones, and how verifying went. */
-export type AlignResult = Awaited<ReturnType<typeof align>>;
+/** What `alignNovel` returns: the saved groups, the weak ones, and where translation starts. */
+export type AlignResult = AlignSummary;
 
 /**
- * Pairs raw and fan-translated chapters and saves the alignment. With `verify`, a run row is
- * opened and closed around the checks, and the cheap model is reached only through the novel's
- * gated provider behind the budget guard. Throws a plain sentence when a side is not imported.
- * Ends with `withdrawUnreleased`, success or not: a new pairing, or a chapter verify flagged,
- * can set text aside (U38).
+ * Pairs raw and fan-translated chapters and saves the alignment, free of
+ * charge. The paid pair check is a run (`prepareRun` with `align`), so it
+ * shows its cost and honours pause and stop like every other run. Throws a
+ * plain sentence when a side is not imported. Ends with `withdrawUnreleased`,
+ * success or not: a new pairing can set text aside (U38).
  */
 export async function alignNovel(
 	workspace: Workspace,
-	engines: EngineProvider,
 	options: AlignNovelOptions,
 ): Promise<AlignResult> {
+	try {
+		requireBothSides(workspace);
+		return align(workspace, options);
+	} finally {
+		await withdrawUnreleased(workspace);
+	}
+}
+
+/** Throws a plain sentence unless both the raw novel and the fan translation are imported. */
+export function requireBothSides(workspace: Workspace): void {
 	const { store } = workspace;
 	if (store.chapterCount("raw") === 0 || store.chapterCount("human") === 0) {
 		throw new Error(
 			"Both sides must be imported first. Run `tsuzuki import --raw <path> --human <path>`.",
 		);
-	}
-	const runId = options.verify ? store.startRun("align") : null;
-	try {
-		const result = await align(workspace, {
-			overrides: options.overrides,
-			reset: options.reset,
-			verify:
-				runId === null
-					? null
-					: {
-							engines: budgetGuard(
-								workspaceEngines(engines, workspace),
-								store,
-								() => workspace.config.budgetUsd,
-							),
-							runId,
-							signal: options.signal ?? new AbortController().signal,
-						},
-		});
-		if (runId !== null) store.endRun(runId, "finished");
-		return result;
-	} catch (error) {
-		if (runId !== null) store.endRun(runId, "error");
-		throw error;
-	} finally {
-		await withdrawUnreleased(workspace);
 	}
 }

@@ -75,8 +75,9 @@ export const PROVIDER_CHOICES: Record<NovelProvider, string> = {
 /** The banner every page shows while the server runs on the fake engine. */
 export const FAKE_ENGINE_TEXT = "Fake engine: made-up text at $0. Use a throwaway novel folder.";
 
-/** What one job of `command` is called: learn works on pairs, everything else on chapters. */
-const unitOf = (command: string) => (command === "learn" ? "pair" : "chapter");
+/** What one job of `command` is called: learn and the pair check work on pairs, the rest on chapters. */
+const unitOf = (command: string) =>
+	command === "learn" || command === "align" ? "pair" : "chapter";
 
 /** A command's name as a heading, as the pipeline names its steps: "Translate", "Import". */
 export const commandName = (command: string) => capitalize(command);
@@ -416,6 +417,9 @@ function issueMessage(text: string): string | null {
 		return null;
 	}
 }
+
+/** A novel name with no novel folder behind it in the library: the server's refusal and the 404 page. */
+export const noNovelText = (id: string) => `There is no novel "${id}" in the library folder.`;
 
 /** The sentence to show for a failed server call: the server's own words, never a stack. */
 export function problemText(error: unknown): string {

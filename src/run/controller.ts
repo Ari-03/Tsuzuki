@@ -51,42 +51,52 @@ type Settled = { ok: true; result: JobResult } | { ok: false; error: unknown };
 
 /**
  * Paid work after the last job (learn's style and voices calls, the eval
- * judge), run inside the controller so stop aborts its `signal`. It awaits
- * `checkpoint()` before each paid call: that publishes a snapshot, so spend
- * made so far shows, and throws `FinishHalted` once pause or stop was asked
- * for, so the call in flight settles and no further one starts. The finisher
- * lets `FinishHalted` through. Resolves null when it is done, or with the
- * reason the run pauses; after either kind of pause `resume` runs it again
- * from the start, and it skips the work it saved before.
+ * judge), run inside the controller so stop aborts its `signal`. Its calls,
+ * like the jobs', pass `dispatch` before each attempt, so a pause holds the
+ * next one. Resolves null when it is done, or with the reason the run pauses;
+ * after such a pause `resume` runs it again from the start, and it skips the
+ * work it saved before.
  */
-export type Finisher = (
-	signal: AbortSignal,
-	checkpoint: () => Promise<void>,
-) => Promise<PauseReason | null>;
+export type Finisher = (signal: AbortSignal) => Promise<PauseReason | null>;
 
-/** Thrown by a finisher's `checkpoint` once pause or stop was asked for. */
-export class FinishHalted extends Error {
-	override name = "FinishHalted";
+/**
+ * Awaited before each provider attempt of a job or of the finisher, retries
+ * and fallbacks included (the clearance gate's `beforeAttempt`). `signal` is
+ * the job's or the finisher's; `costUsd` is what the attempt is expected to
+ * cost, which only a finisher's attempt reserves, since each job's reserve
+ * is already held. It resolves at once while the run is running and the live
+ * budget covers what is spent and reserved, publishing a snapshot so spend
+ * made so far shows. When the budget does not, the run drains for budget.
+ * While the run drains or is paused, the attempt is held until resume (when
+ * it checks again) or stop (when it rejects with `RunHalted`), so a pause
+ * stops spending at once and a held job keeps what it paid for.
+ */
+export type Dispatch = (signal: AbortSignal, costUsd: number) => Promise<void>;
+
+/** Rejects a held attempt once the run is stopped: nothing more is sent. */
+export class RunHalted extends Error {
+	override name = "RunHalted";
 	constructor() {
-		super("The run was paused or stopped before the next finishing call.");
+		super("The run was stopped before the next call.");
 	}
 }
 
 /**
- * Builds a controller over `options.jobs`. Nothing runs until `start()`.
- * `recordedSpendUsd` reads the novel's recorded spend (the ledger total) live,
- * so a call counts as soon as it is saved, even when its job then fails;
- * without it the controller adds up what finished workers report.
- * `finisher` runs once the queue is empty and nothing is in flight, and not
- * while draining: a pause asked for before it starts holds it for `resume`.
- * The run is `running` (or `draining`) until it resolves, and a rejection
- * other than `FinishHalted` makes `start()` reject. `clock` replaces real
- * time in tests.
+ * Builds a controller over `options.jobs`, with its `dispatch` hook. Nothing
+ * runs until `start()`. `recordedSpendUsd` reads the novel's recorded spend
+ * (the ledger total) live, so a call counts as soon as it is saved, even when
+ * its job then fails; without it the controller adds up what finished
+ * workers report. `finisher` runs once the queue is empty and nothing is in
+ * flight, and not while draining: a pause asked for before it starts holds it
+ * for `resume`. The run is `running` (or `draining`) until it resolves, and a
+ * rejection makes `start()` reject unless a stop caused it. A draining run is
+ * `paused` once every job in flight, and the finisher, has settled or is held
+ * at `dispatch`. `clock` replaces real time in tests.
  */
 export function createRunController<J extends Job>(
 	options: RunOptions<J> & { recordedSpendUsd?: () => number; finisher?: Finisher },
 	clock: RunClock = REAL_CLOCK,
-): RunController {
+): RunController & { dispatch: Dispatch } {
 	type Entry = { job: J; attempts: number; requeues: number };
 	type Flight = { entry: Entry; abort: AbortController };
 
@@ -112,6 +122,12 @@ export function createRunController<J extends Job>(
 	// The finisher's abort while it runs, and whether it is done (true when there is none).
 	let finishing: AbortController | null = null;
 	let finishDone = !options.finisher;
+	// Attempts held at `dispatch`, and how to wake them on resume or stop.
+	let held = 0;
+	const wakers = new Set<() => void>();
+	const wakeHeld = () => {
+		for (const wake of [...wakers]) wake();
+	};
 
 	const spentUsd = options.recordedSpendUsd ?? (() => options.spentBeforeUsd + reportedUsd);
 	const runSpentUsd = () => spentUsd() - options.spentBeforeUsd;
@@ -160,8 +176,9 @@ export function createRunController<J extends Job>(
 		if (state.kind !== "running" && state.kind !== "draining") return;
 		if (queue.length === 0 && flights.size === 0 && finishDone) return end("finished");
 		// Draining before the finisher: a pause holds it until resume, and lets a running one settle.
+		// Attempts held at `dispatch` send nothing until resume, so they do not keep the run draining.
 		if (state.kind === "draining") {
-			if (flights.size === 0 && finishing === null) {
+			if (flights.size + (finishing === null ? 0 : 1) === held) {
 				state = { kind: "paused", reason: state.reason };
 			}
 			return;
@@ -174,7 +191,8 @@ export function createRunController<J extends Job>(
 			const wait = cooldownUntil - clock.now();
 			if (wait > 0) return wake(wait);
 			if (flights.size >= (primed ? effective : 1)) return;
-			if (budgetUsd !== null) {
+			// A job expected to cost nothing makes no call, so spend over the budget never holds it (U60).
+			if (budgetUsd !== null && expectedFor(next.job) > 0) {
 				const reserved = [...flights].reduce(
 					(sum, f) => sum + reserveFor(f.entry.job),
 					reserveFor(next.job),
@@ -223,10 +241,36 @@ export function createRunController<J extends Job>(
 		});
 	};
 
-	// Before each finishing call: publish what was spent, then halt if pause or stop was asked for.
-	const checkpoint = async () => {
-		update();
-		if (state.kind !== "running") throw new FinishHalted();
+	const dispatch: Dispatch = async (signal, costUsd) => {
+		// A launch runs its worker up to here inside `pump`; yield first, so this never re-enters
+		// it, and attempts start in the order their jobs were launched.
+		await Promise.resolve();
+		for (;;) {
+			const stopped = state.kind === "stopping" || state.kind === "stopped";
+			if (signal.aborted || stopped || state.kind === "finished") throw new RunHalted();
+			if (state.kind === "running") {
+				const reserved = [...flights].reduce(
+					(sum, f) => sum + reserveFor(f.entry.job),
+					signal === finishing?.signal ? RESERVE_FACTOR * costUsd : 0,
+				);
+				if (budgetUsd === null || spentUsd() + reserved <= budgetUsd) return update();
+				state = { kind: "draining", reason: { kind: "budget", spentUsd: spentUsd(), budgetUsd } };
+			}
+			// Draining or paused: hold this attempt until resume or stop, then look again.
+			held += 1;
+			const woken = new Promise<void>((resolve) => {
+				const wake = () => {
+					wakers.delete(wake);
+					signal.removeEventListener("abort", wake);
+					resolve();
+				};
+				wakers.add(wake);
+				signal.addEventListener("abort", wake, { once: true });
+			});
+			update();
+			await woken;
+			held -= 1;
+		}
 	};
 
 	// Starts the finisher outside the current update, so its first call cannot re-enter pump.
@@ -234,7 +278,7 @@ export function createRunController<J extends Job>(
 		const abort = new AbortController();
 		finishing = abort;
 		void Promise.resolve()
-			.then(() => finish(abort.signal, checkpoint))
+			.then(() => finish(abort.signal))
 			.then(
 				(reason) => {
 					finishing = null;
@@ -247,8 +291,8 @@ export function createRunController<J extends Job>(
 				},
 				(error: unknown) => {
 					finishing = null;
-					// Halted at a checkpoint: pump settles the pause or the stop.
-					if (error instanceof FinishHalted) return update();
+					// Stopped while held or in a call: pump ends the run as stopped.
+					if (state.kind === "stopping") return update();
 					state = { kind: "stopped" };
 					timers.abort();
 					ended.reject(error);
@@ -336,6 +380,7 @@ export function createRunController<J extends Job>(
 			state = { kind: "running" };
 			streak = 0;
 			update();
+			wakeHeld();
 		},
 		stop() {
 			if (state.kind === "stopping" || state.kind === "stopped" || state.kind === "finished") {
@@ -344,6 +389,7 @@ export function createRunController<J extends Job>(
 			state = { kind: "stopping" };
 			for (const flight of flights) flight.abort.abort();
 			finishing?.abort();
+			wakeHeld();
 			update();
 		},
 		setBudget(next) {
@@ -362,5 +408,6 @@ export function createRunController<J extends Job>(
 			listeners.add(listener);
 			return () => listeners.delete(listener);
 		},
+		dispatch,
 	};
 }

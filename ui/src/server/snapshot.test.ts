@@ -4,15 +4,17 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Store, Workspace } from "../../../src/core/store.ts";
 import { type Chapter, type ChapterNotes, ZERO_USAGE } from "../../../src/core/types.ts";
 import { initWorkspace, openWorkspace } from "../../../src/store/index.ts";
-import { BOOKS } from "../../../tests/e2e/helpers.ts";
+import { BOOKS, fakeEngines } from "../../../tests/e2e/helpers.ts";
 import { chapterRows, chapterView } from "./chapters.ts";
-import { exportView, importTitles, learnedView, workspaceSummary } from "./views.ts";
+import { readNovel } from "./library.ts";
+import { configureRuntime, runtime } from "./runtime.ts";
+import { exportView, importTitles, learnedView, pipelineView, workspaceSummary } from "./views.ts";
 
 const SECRET_TITLE = "这个标题绝不能出现";
 
@@ -209,4 +211,91 @@ test("U49: the library card counts only released translations", () => {
 	expect(store.translationInfo(3, "translate")?.released).toBe(false);
 	const after = workspaceSummary("novel", workspace);
 	expect(after.error === null && after.translate).toEqual({ translated: 0, total: 2 });
+});
+
+// What a learn save in another process does first: unstamp the bundle, then write
+// glossary.json, here with a term the page must not show as current.
+const REBUILT_TERM = "新学的词";
+function startRebuild(dir: string) {
+	const other = openWorkspace(dir);
+	try {
+		other.store.setMeta("learned_generation", "none");
+		const entry = {
+			source: REBUILT_TERM,
+			rendering: "New Word",
+			type: "other",
+			gender: "unknown",
+			aliases: [],
+			status: "provisional",
+			origin: "human",
+			acceptedRenderings: [],
+			reading: null,
+			allowShort: false,
+			chapterCount: 1,
+			firstSeen: 1,
+			note: null,
+		};
+		const glossary = { version: 1, sourceLang: "zh", entries: [entry] };
+		writeFileSync(other.paths.glossary, JSON.stringify(glossary));
+	} finally {
+		other.close();
+	}
+}
+
+/**
+ * Starts a rebuild from another connection right after the first read of the
+ * learned stamp in `workspace`, between the two stamp reads of `readLearned`.
+ */
+function rebuildDuringStampRead(dir: string, workspace: Workspace) {
+	const { store } = workspace;
+	const getMeta = store.getMeta;
+	let fired = false;
+	store.getMeta = (key) => {
+		const value = getMeta(key);
+		if (key === "learned_generation" && !fired) {
+			fired = true;
+			startRebuild(dir);
+		}
+		return value;
+	};
+	cleanups.push(() => {
+		store.getMeta = getMeta;
+	});
+	return () => fired;
+}
+
+describe("U55: a learn save that overlaps a view's read is never shown as current", () => {
+	const { engines } = fakeEngines("zh");
+
+	test("the glossary page", () => {
+		const { dir, workspace } = novel();
+		const fired = rebuildDuringStampRead(dir, workspace);
+		const view = learnedView(workspace);
+		expect(fired()).toBe(true);
+		expect(view.current).toBe(false);
+		expect(JSON.stringify(view)).not.toContain(REBUILT_TERM);
+	});
+
+	test("the pipeline page", () => {
+		const { dir, workspace } = novel();
+		const fired = rebuildDuringStampRead(dir, workspace);
+		const view = pipelineView(workspace, engines);
+		expect(fired()).toBe(true);
+		expect(view.steps.find((step) => step.id === "learn")?.state).not.toBe("done");
+	});
+
+	test("a read server function, whose snapshot holds the whole reply", () => {
+		const { dir } = novel();
+		const before = runtime().libraryRoot;
+		configureRuntime({ libraryRoot: dirname(dir) });
+		cleanups.push(() => configureRuntime({ libraryRoot: before }));
+		const view = readNovel(basename(dir), (workspace) => {
+			// The snapshot has begun; a rebuild starts before the view reads the bundle.
+			workspace.store.clearance();
+			startRebuild(dir);
+			return { learned: learnedView(workspace), pipeline: pipelineView(workspace, engines) };
+		});
+		// What was read before the rebuild began, whole, or nothing from the rebuild.
+		expect(JSON.stringify(view)).not.toContain(REBUILT_TERM);
+	});
 });

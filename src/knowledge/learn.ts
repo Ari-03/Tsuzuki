@@ -38,6 +38,7 @@ import {
 	isSendable,
 	LANGUAGE,
 	type Paired,
+	promptCostUsd,
 	rangeLabel,
 	rangeText,
 } from "./shared.ts";
@@ -61,11 +62,20 @@ export function holdoutStart(groups: AlignmentGroup[], holdout: number): number 
 	return paired[paired.length - holdout]?.raw.from ?? null;
 }
 
+/** Calls a learn run makes on one model, at most, and their estimated cost. */
+export type ModelCalls = { calls: number; estimateUsd: number };
+
 /**
  * Builds the learn step. Training is the paired groups wholly before the
- * holdout. Right after it records the holdout start (with no holdout, the raw
- * chapter after the last pair; a change raises the generation) it reads the
- * clearance generation, which stamps every request and the saved bundle.
+ * holdout. Right after it records the holdout start (`holdoutFrom`: with no
+ * holdout, the raw chapter after the last pair; a change raises the
+ * generation; with `planOnly` nothing is recorded) it reads the clearance
+ * generation, which stamps every request and the saved bundle. `calls` is
+ * what the run would pay for on each model: on the cheap one, a content check
+ * per unchecked raw chapter and a terms call per job that asks for terms; on
+ * the translate one, the style call unless its reply is cached, and the
+ * voices call, priced at its largest prompt, since its prompt depends on the
+ * terms the run learns.
  * Jobs are the training groups with a raw chapter without notes or whose
  * terms prompt has no cached reply, so a rerun resumes; a group a stored note
  * already blocks is a job only for its unchecked chapters, and its estimate
@@ -86,8 +96,13 @@ export function learnStep(
 	workspace: Workspace,
 	engines: EngineProvider,
 	runId: number,
-	options: { holdout: number },
-): Step<Job> & { skipped: number; rebuilt: string | null } {
+	options: { holdout: number; planOnly?: boolean },
+): Step<Job> & {
+	skipped: number;
+	rebuilt: string | null;
+	holdoutFrom: number;
+	calls: { cheap: ModelCalls; translate: ModelCalls };
+} {
 	const { store, config } = workspace;
 	const cheap = engineFor(engines, config.cheap);
 	const translate = engineFor(engines, config.translate);
@@ -100,7 +115,8 @@ export function learnStep(
 		);
 	}
 	const training = start === null ? paired : paired.filter((g) => g.raw.to < start);
-	store.setHoldout(start ?? Math.max(...paired.map((g) => g.raw.to)) + 1);
+	const holdoutFrom = start ?? Math.max(...paired.map((g) => g.raw.to)) + 1;
+	if (options.planOnly !== true) store.setHoldout(holdoutFrom);
 	const generation = store.clearance();
 	const check = contentCheck(workspace, cheap, runId, generation);
 	const unchecked = (g: Paired) =>
@@ -184,10 +200,37 @@ export function learnStep(
 			estimateUsd: checks + terms,
 		};
 	});
+	// The style prompt as `finish` builds it, from the training groups no stored note blocks.
+	const style = stylePrompt(
+		store,
+		config,
+		training.filter((g) => store.listNotes(g.raw).every((notes) => isClean(notes))),
+	);
+	const voiceChars = VOICE_CHARACTERS * (VOICE_LINES * (VOICE_LINE_CHARS + 3) + 80);
+	const styleCached = cachedReply(store, { ...style, choice: config.translate }) !== null;
+	const finishCost = (prefixChars: number, bodyChars: number) =>
+		promptCostUsd(config.translate.model, prefixChars + bodyChars, config.maxOutputTokens);
+	const calls = {
+		cheap: {
+			calls: [...pending.values()].reduce(
+				(sum, { g, asksTerms }) => sum + unchecked(g).length + (asksTerms ? 1 : 0),
+				0,
+			),
+			estimateUsd: jobs.reduce((sum, job) => sum + job.estimateUsd, 0),
+		},
+		translate: {
+			calls: styleCached ? 1 : 2,
+			estimateUsd:
+				(styleCached ? 0 : finishCost(style.prefix.length, style.body.length)) +
+				finishCost(voicesInstructions(LANGUAGE[lang]).length, voiceChars),
+		},
+	};
 	let rebuilt: string | null = null;
 
 	return {
 		jobs,
+		holdoutFrom,
+		calls,
 		get skipped() {
 			return training.filter((g) => !isSendable(store, g.raw)).length;
 		},
@@ -267,12 +310,8 @@ function spread<T>(items: T[], count: number): T[] {
 	).filter((item) => item !== undefined);
 }
 
-async function learnStyle(
-	store: Store,
-	config: NovelConfig,
-	training: Paired[],
-	call: Call,
-): Promise<{ styleGuide: string; examples: ExamplePassage[] }> {
+// The style call's prompt: sampled 1:1 pairs (else any pairs), source then translation.
+function stylePrompt(store: Store, config: NovelConfig, training: Paired[]) {
 	const oneToOne = training.filter((g) => g.raw.from === g.raw.to && g.human.from === g.human.to);
 	const sampled = spread(oneToOne.length > 0 ? oneToOne : training, STYLE_SAMPLES);
 	const samples: Sample[] = sampled.map((g) => ({
@@ -285,14 +324,18 @@ async function learnStyle(
 			(s) => `## Chapter ${s.rawIndex}\n\n### Source\n\n${s.raw}\n\n### Translation\n\n${s.human}`,
 		)
 		.join("\n\n");
-	const instructions = styleInstructions(LANGUAGE[config.book.sourceLang]);
-	const reply = await call(
-		instructions,
-		body,
-		STYLE_SCHEMA,
-		isStyleReply,
-		sampled.map((g) => g.raw),
-	);
+	const prefix = styleInstructions(LANGUAGE[config.book.sourceLang]);
+	return { prefix, body, isValid: isStyleReply, samples, subjects: sampled.map((g) => g.raw) };
+}
+
+async function learnStyle(
+	store: Store,
+	config: NovelConfig,
+	training: Paired[],
+	call: Call,
+): Promise<{ styleGuide: string; examples: ExamplePassage[] }> {
+	const { prefix, body, samples, subjects } = stylePrompt(store, config, training);
+	const reply = await call(prefix, body, STYLE_SCHEMA, isStyleReply, subjects);
 	return {
 		styleGuide: reply.styleGuide.trim(),
 		examples: checkExamples(reply.examples, samples),

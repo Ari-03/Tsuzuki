@@ -15,6 +15,8 @@ const forbidden = (reason: string) =>
  * page on loopback, or null to let it through:
  * - `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (DNS rebinding);
  * - `Origin`, when sent, must be `http://<Host>`;
+ * - `Sec-Fetch-Site` must never be `cross-site`, so another site cannot even
+ *   fetch a page, the event stream or the EPUB (Fable F6);
  * - anything but GET and HEAD must carry `Origin`, and `Sec-Fetch-Site`, when
  *   sent, must be `same-origin`.
  */
@@ -25,9 +27,10 @@ export function checkRequest(request: Request, port: number): Response | null {
 	}
 	const origin = request.headers.get("origin");
 	if (origin !== null && origin !== `http://${host}`) return forbidden("foreign origin");
+	const site = request.headers.get("sec-fetch-site");
+	if (site === "cross-site") return forbidden("cross-site request");
 	if (!SAFE_METHODS.has(request.method)) {
 		if (origin === null) return forbidden("missing origin");
-		const site = request.headers.get("sec-fetch-site");
 		if (site !== null && site !== "same-origin") return forbidden("cross-site request");
 	}
 	return null;

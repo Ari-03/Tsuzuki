@@ -276,6 +276,12 @@ describe("the whole flow", () => {
 		const bytes = readFileSync(await download.path());
 		expect([...bytes.subarray(0, 4)]).toEqual([0x50, 0x4b, 0x03, 0x04]);
 		expect(download.suggestedFilename()).toEndWith(".epub");
+		// Fable 1: the Markdown chapter files, with their folder.
+		const markdown = page.getByRole("region", { name: "Markdown chapters" });
+		await markdown
+			.getByText(new RegExp(`^${TO_TRANSLATE} chapter files, one Markdown file`))
+			.waitFor();
+		await markdown.getByText(join(app.library, ID, "out", "chapters")).waitFor();
 
 		await pipeline(page);
 		expect(await marked(page)).toBeNull();

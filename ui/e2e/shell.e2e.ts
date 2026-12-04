@@ -1,10 +1,12 @@
 // The frame in a real browser: the library, "New novel", and the live run
 // panel steering a run the manager started (DESIGN section 9; P9).
 
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { RunRequest } from "../../src/app/index.ts";
+import { NEEDS_UPGRADE } from "../../src/store/index.ts";
 import { type App, HARNESS_RAW, startApp, until } from "./harness.ts";
 
 const TO_TRANSLATE = HARNESS_RAW - 10;
@@ -27,6 +29,48 @@ const translate = (concurrency: number, limit: number | null = null): RunRequest
 });
 
 describe("shell", () => {
+	test("Fable F8: an unknown novel answers 404 with a plain page", async () => {
+		const response = await fetch(`${app.url}/n/nope`);
+		expect(response.status).toBe(404);
+		expect(await response.text()).toContain("There is no novel");
+		const { page } = app;
+		const answer = await page.goto(`${app.url}/n/nope/glossary`);
+		expect(answer?.status()).toBe(404);
+		await page.getByText(/^There is no novel .nope. in the library folder\.$/).waitFor();
+		await page.getByRole("link", { name: "Go to your novels" }).waitFor();
+		// The browser logs the 404 itself; nothing else may fail.
+		expect(app.errors.filter((error) => !error.includes("404"))).toEqual([]);
+		app.errors.length = 0;
+	});
+
+	test("a novel an older Tsuzuki last used shows how to upgrade it on every page, not a 500", async () => {
+		const dir = join(app.library, await app.makeNovel("imported", "old-novel", "Old Novel"));
+		const db = new Database(join(dir, "tsuzuki.db"));
+		db.run("UPDATE meta SET value = '5' WHERE key = 'schema_version'");
+		db.close();
+		try {
+			const { page } = app;
+			for (const path of ["", "/glossary", "/chapters", "/export"]) {
+				const answer = await page.goto(`${app.url}/n/old-novel${path}`);
+				expect(answer?.status()).toBe(404);
+				await page.getByText(NEEDS_UPGRADE, { exact: true }).waitFor();
+			}
+			await page.goto(app.url);
+			await page.getByText(NEEDS_UPGRADE, { exact: true }).waitFor();
+			// Reading never upgrades: the database is as the older Tsuzuki left it.
+			const after = new Database(join(dir, "tsuzuki.db"), { readonly: true });
+			const version = after
+				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'schema_version'")
+				.get();
+			after.close();
+			expect(version?.value).toBe("5");
+			expect(app.errors.filter((error) => !error.includes("404"))).toEqual([]);
+			app.errors.length = 0;
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("the library lists a fixture novel", async () => {
 		await app.makeNovel("imported", "lotm", "Lord of the Mysteries");
 		const { page } = app;

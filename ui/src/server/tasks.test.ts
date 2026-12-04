@@ -351,42 +351,38 @@ describe("alignment", () => {
 		const { root, novel } = await preparedNovel();
 		const { tasks } = over(root);
 		const fix = { raw: { from: 1, to: 2 }, human: { from: 1, to: 2 } };
-		const saved = await tasks.saveAlignment(NOVEL, {
-			overrides: [fix],
-			reset: false,
-			verify: false,
-		});
-		expect(saved.verify).toBeNull();
+		const saved = await tasks.saveAlignment(NOVEL, { overrides: [fix], reset: false });
 		const group = read(novel, alignmentView).groups.find((g) => g.raw?.from === 1);
 		expect(group).toMatchObject({ ...fix, method: "manual" });
-		expect(saved.alignment.groups.find((g) => g.raw?.from === 1)?.method).toBe("manual");
+		expect(saved.groups.find((g) => g.raw?.from === 1)?.method).toBe("manual");
 	});
 
 	test("before both sides are imported it says so in plain words", async () => {
 		const { root } = await emptyNovel();
 		const { tasks } = over(root);
-		const input = { overrides: [], reset: false, verify: false };
+		const input = { overrides: [], reset: false };
 		await expect(tasks.saveAlignment(NOVEL, input)).rejects.toThrow(
 			"Import both the raw novel and the fan translation first.",
 		);
 	});
 
-	test("Stop while checking weak pairs is a stop, not a failure", async () => {
+	test("Fable 4: the paid pair check is a run, with live spend, Pause and Stop", async () => {
 		const { root, novel } = await preparedNovel();
 		const slow = createFakeEngine({ delayMs: 2000, respond: (r) => reply("zh", r) });
-		const { runs, tasks, events } = over(root, () => ({ kind: "ready", engine: slow }));
-		const saving = tasks.saveAlignment(NOVEL, { overrides: [], reset: false, verify: true });
+		const { runs, events } = over(root, () => ({ kind: "ready", engine: slow }));
+		await runs.start(NOVEL, { command: "align", overrides: [], reset: false });
 		const deadline = Date.now() + 5000;
 		while (slow.inFlight() === 0 && Date.now() < deadline) await Bun.sleep(5);
 		const activity = runs.activity(NOVEL);
-		expect(activity).toMatchObject({ kind: "task", command: "align" });
-		if (activity?.kind !== "task") throw new Error("no task");
-		runs.control(NOVEL, { kind: "task", startedAt: activity.startedAt }, { action: "stop" });
-		const saved = await saving;
-		expect(saved.verify).toEqual({ stoppedBy: "stop" });
-		expect(saved.alignment.pairs).toBeGreaterThan(0);
-		expect(ends(events).map((end) => [end.command, end.outcome])).toEqual([["align", "done"]]);
-		// The run row is closed (src/app records an aborted check as "error"), so it never shows as unfinished.
+		expect(activity).toMatchObject({ kind: "run", command: "align" });
+		if (activity?.kind !== "run") throw new Error("no run");
+		expect(activity.snapshot.spentUsd).toBeGreaterThanOrEqual(0);
+		runs.control(NOVEL, { kind: "run", runId: activity.runId }, { action: "pause" });
+		runs.control(NOVEL, { kind: "run", runId: activity.runId }, { action: "stop" });
+		await waitFor(() => runs.activity(NOVEL) === null);
+		expect(ends(events).map((end) => [end.command, end.outcome])).toEqual([["align", "stopped"]]);
+		// The pairing is saved, and the run row is closed.
+		expect(read(novel, alignmentView).pairs).toBeGreaterThan(0);
 		const lastRun = read(novel, ({ store }) => store.listRuns().at(-1));
 		expect(lastRun?.command).toBe("align");
 		expect(lastRun?.outcome).not.toBeNull();

@@ -1,12 +1,14 @@
 // The pipeline page in a real browser (DESIGN sections 9 and 10; P10): the
 // step marked next at each stage, the translate dialog's plan, starting
-// learn, prepass and translate from the page, and the clearance card after a
-// scripted refusal naming minors, through its three steps.
+// learn, prepass and translate from the page, the clearance card after a
+// scripted refusal naming minors, through its three steps, and chapters that
+// need attention once nothing is pending (Fable 5).
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
-import { prepareRun } from "../../src/app/index.ts";
+import { exportNovel, prepareRun } from "../../src/app/index.ts";
+import { type Translation, ZERO_USAGE } from "../../src/core/types.ts";
 import type { EngineProvider } from "../../src/engines/engine.ts";
 import { createFakeEngine } from "../../src/engines/fake.ts";
 import { openWorkspace } from "../../src/store/index.ts";
@@ -257,6 +259,8 @@ describe("pipeline page", () => {
 		await dialog.getByText(/^Enter a whole number from 0 to /).waitFor();
 		expect(await start.isDisabled()).toBe(true);
 		await field.fill("1");
+		// Start opens once the learn plan for this number has come (Fable 2).
+		await dialog.getByText(/^About \$[\d.]+ in all\./).waitFor();
 		expect(await start.isDisabled()).toBe(false);
 		await start.click();
 		await dialog.waitFor({ state: "hidden" });
@@ -441,4 +445,85 @@ describe("pipeline page", () => {
 			configureRuntime({ engines: before });
 		}
 	});
+});
+
+test("Fable 5: with nothing pending, flagged and refused chapters are named, with a link to the flagged ones", async () => {
+	const id = await app.makeNovel("translated", "attention");
+	// A run that left raw 11 and 12 flagged and 13 refused, then a fresh EPUB, as a terminal would.
+	const workspace = openWorkspace(join(app.library, id), { exclusive: "test" });
+	try {
+		const { store } = workspace;
+		const runId = store.startRun("translate");
+		const choice = { engine: "claude-api", model: "claude-sonnet-5-5" } as const;
+		const base = {
+			purpose: "translate",
+			runId,
+			...choice,
+			requested: { ...choice, effort: "medium", thinking: "adaptive" },
+			attempts: 1,
+			usage: ZERO_USAGE,
+			costUsd: 0.01,
+			costIsEstimate: false,
+			createdAt: new Date().toISOString(),
+			generation: store.clearance(),
+		} as const;
+		const rows: Translation[] = [
+			...[11, 12].map(
+				(rawIndex): Translation => ({
+					...base,
+					rawIndex,
+					status: "flagged",
+					text: `# Chapter ${rawIndex}\n\nMachine text.`,
+					findings: [{ severity: "flag", check: "leftover-cjk", samples: ["青云"] }],
+					prefixHash: "p",
+					promptHash: null,
+				}),
+			),
+			{ ...base, rawIndex: 13, status: "refused", refusedBy: ["claude-api"], detail: "Declined." },
+		];
+		for (const translation of rows) store.saveTranslation(translation, []);
+		store.endRun(runId, "finished");
+		await exportNovel(workspace, { withHuman: null, epubPath: null });
+	} finally {
+		workspace.close();
+	}
+
+	const page = await open(id);
+	await page.getByText(/^Every step is done, but 3 chapters need attention\./).waitFor();
+	const translate = row(page, "Translate");
+	await translate.getByText("Done, 3 chapters need attention.").waitFor();
+	await translate.getByRole("link", { name: "Show the flagged chapters" }).click();
+	await page.waitForURL(/\/chapters\?filter=flagged$/);
+	await page.getByRole("button", { name: "Redo flagged chapters…" }).waitFor();
+	expect(app.errors).toEqual([]);
+});
+
+test("Fable 2 and 3: the learn dialog names each model with its calls and estimate, and what a changed holdout sets aside", async () => {
+	const page = await open(await app.makeNovel("translated", "learn-plan"));
+	const calls = app.fake.calls.length;
+	await row(page, "Learn").getByRole("button", { name: "Learn again…" }).click();
+	const dialog = page.getByRole("dialog", { name: "Learn" });
+	await dialog
+		.getByText(/ checks and reads each pair: at most \d+ calls?, about \$[\d.]+\.$/)
+		.waitFor();
+	await dialog
+		.getByText(/ writes the style guide and the voices: at most \d+ calls?, about \$[\d.]+\.$/)
+		.waitFor();
+	await dialog.getByText(/^About \$[\d.]+ in all\./).waitFor();
+	// The recorded holdout sets nothing aside.
+	expect(await dialog.getByText(/set aside/).count()).toBe(0);
+
+	const field = dialog.getByLabel("Chapters kept back to test quality");
+	await field.fill(String(Number(await field.inputValue()) - 1));
+	await dialog
+		.getByText(
+			new RegExp(
+				`^Keeping back a different number of chapters changes what is learned, so all ${TO_TRANSLATE} translated chapters are set aside\\. Translating them again costs about \\$[\\d.]+\\.$`,
+			),
+		)
+		.waitFor();
+	expect(await dialog.getByRole("button", { name: "Start learning" }).isEnabled()).toBe(true);
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+	expect(app.fake.calls.length).toBe(calls);
+	expect(app.errors).toEqual([]);
 });

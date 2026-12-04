@@ -73,6 +73,12 @@ export const GLOSSARY_REFUSALS = {
 	 */
 	unreadableWhileStale:
 		"The glossary file could not be read, so nothing was changed. Fix it by hand, or run Learn on the pipeline page to write it again.",
+	/**
+	 * The entry is not the one the dialog opened (Learn rebuilt it, say). The
+	 * dialog shows the same sentence over the entry as it is now (U56).
+	 */
+	changed:
+		"This term changed since you opened it, so your changes were not saved. It shows as it is now; make your change again if you still want it.",
 };
 
 /** The glossary file on disk could not be read; nothing was changed. */

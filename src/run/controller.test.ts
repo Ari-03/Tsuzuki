@@ -427,18 +427,16 @@ test("finishing is true while the finisher runs, and false once the run ends", a
 	expect(final.finishing).toBe(false);
 });
 
-test("U42: a pause during a finisher call lets it settle, starts no further call, and resume runs it again", async () => {
+test("U57: a pause during a finisher call holds its next attempt; resume sends it", async () => {
 	const calls: string[] = [];
-	let runs = 0;
 	const controller = createRunController({
 		...options({ jobs: jobs(1), worker: async () => ok() }),
-		finisher: async (_signal, checkpoint) => {
-			runs += 1;
+		finisher: async (signal) => {
 			for (const name of ["a", "b"]) {
-				await checkpoint();
+				await controller.dispatch(signal, 0);
 				calls.push(name);
-				// The owner presses pause while call "a" of the first pass is in flight.
-				if (runs === 1 && name === "a") controller.pause();
+				// The owner presses pause while call "a" is in flight.
+				if (name === "a") controller.pause();
 				await flush();
 			}
 			return null;
@@ -446,32 +444,81 @@ test("U42: a pause during a finisher call lets it settle, starts no further call
 	});
 	const running = controller.start();
 	await until(controller, (s) => s.state.kind === "paused" || s.state.kind === "finished");
-	expect(controller.snapshot().state.kind).toBe("paused");
-	expect(controller.snapshot().finishing).toBe(false);
+	expect(controller.snapshot()).toMatchObject({ state: { kind: "paused" }, finishing: true });
 	expect(calls).toEqual(["a"]);
 
 	controller.resume();
 	const final = await running;
 	expect(final.state.kind).toBe("finished");
-	expect(calls).toEqual(["a", "a", "b"]);
+	expect(calls).toEqual(["a", "b"]);
 });
 
-test("U42: a stop at a finisher checkpoint ends the run stopped", async () => {
+test("U57: a stop while a finisher attempt is held ends the run stopped with nothing sent", async () => {
 	const calls: string[] = [];
 	const controller = createRunController({
 		...options({ jobs: jobs(1), worker: async () => ok() }),
-		finisher: async (_signal, checkpoint) => {
+		finisher: async (signal) => {
 			for (const name of ["a", "b"]) {
-				await checkpoint();
+				await controller.dispatch(signal, 0);
 				calls.push(name);
-				if (name === "a") controller.stop();
+				if (name === "a") controller.pause();
 			}
 			return null;
 		},
 	});
-	const final = await controller.start();
-	expect(final.state.kind).toBe("stopped");
+	const running = controller.start();
+	await until(controller, (s) => s.state.kind === "paused");
+	controller.stop();
+	expect((await running).state.kind).toBe("stopped");
 	expect(calls).toEqual(["a"]);
+});
+
+test("U57: a job's retry held at dispatch lets the run pause, and resume finishes it", async () => {
+	const attempts: number[] = [];
+	const controller = createRunController(
+		options({
+			jobs: jobs(2),
+			concurrency: 1,
+			worker: async (_job, signal) => {
+				for (const attempt of [1, 2]) {
+					await controller.dispatch(signal, 0);
+					attempts.push(attempt);
+					if (attempts.length === 1) controller.pause();
+				}
+				return ok();
+			},
+		}),
+	);
+	const running = controller.start();
+	await until(controller, (s) => s.state.kind === "paused");
+	expect(controller.snapshot()).toMatchObject({ inFlight: 1, done: 0, pending: 1 });
+	expect(attempts).toEqual([1]);
+	controller.resume();
+	expect(await running).toMatchObject({ state: { kind: "finished" }, done: 2 });
+	expect(attempts).toEqual([1, 2, 1, 2]);
+});
+
+test("U57: an attempt the live budget cannot cover is held for budget until a raise and resume", async () => {
+	const sent: string[] = [];
+	const controller = createRunController({
+		...options({ jobs: jobs(1), worker: async () => ok(0.01), budgetUsd: 0.05 }),
+		finisher: async (signal) => {
+			// 1.5 × $0.04 on top of $0.01 spent is over $0.05.
+			await controller.dispatch(signal, 0.04);
+			sent.push("judge");
+			return null;
+		},
+	});
+	const running = controller.start();
+	await until(controller, (s) => s.state.kind === "paused");
+	expect(controller.snapshot().state).toMatchObject({
+		reason: { kind: "budget", budgetUsd: 0.05 },
+	});
+	expect(sent).toEqual([]);
+	controller.setBudget(1);
+	controller.resume();
+	expect((await running).state.kind).toBe("finished");
+	expect(sent).toEqual(["judge"]);
 });
 
 test("U42: a pause while the last job drains leaves the finisher for resume", async () => {
@@ -511,4 +558,19 @@ test("U50: a job expected to cost nothing reserves nothing, so the budget does n
 	void controller.start();
 	await until(controller, (s) => s.state.kind === "paused" || s.state.kind === "finished");
 	expect(controller.snapshot()).toMatchObject({ state: { kind: "finished" }, done: 2 });
+});
+
+test("U60: local jobs that cost nothing finish when earlier spend is over the budget", async () => {
+	const controller = createRunController(
+		options({
+			jobs: jobs(2, 0),
+			concurrency: 1,
+			budgetUsd: 1,
+			spentBeforeUsd: 5,
+			worker: async () => ({ costUsd: 0, costIsEstimate: false, mark: "blocked" }),
+		}),
+	);
+	void controller.start();
+	await until(controller, (s) => s.state.kind === "paused" || s.state.kind === "finished");
+	expect(controller.snapshot()).toMatchObject({ state: { kind: "finished" }, blocked: 2 });
 });

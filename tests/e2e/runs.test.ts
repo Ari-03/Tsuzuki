@@ -11,6 +11,7 @@ import { DEFAULT_CONFIG } from "../../src/core/types.ts";
 import { EngineError, type EngineProvider, type EngineRequest } from "../../src/engines/engine.ts";
 import { createFakeEngine } from "../../src/engines/fake.ts";
 import { NOTES_SCHEMA } from "../../src/knowledge/index.ts";
+import { NEEDS_UPGRADE } from "../../src/store/index.ts";
 import {
 	BOOKS,
 	fakeEngines,
@@ -525,6 +526,86 @@ describe("learn", () => {
 	});
 });
 
+describe("round 5", () => {
+	// init and import of the zh test book, with `engines` for the commands.
+	async function importedNovel(engines: EngineProvider) {
+		const { root, novel, cleanup } = await makeFixtures("zh");
+		cleanups.push(cleanup);
+		const steps = [
+			["init", novel, "--lang", "zh", "--title", "T"],
+			["import", "-C", novel, "--raw", join(root, "raw"), "--human", join(root, "human")],
+		];
+		for (const args of steps) expect((await tsuzuki(args, engines)).code).toBe(0);
+		return novel;
+	}
+
+	test("Fable 4: align --verify runs like the other paid commands, and a zero budget pauses it before any call", async () => {
+		const { fake, engines } = fakeEngines("zh");
+		const novel = await importedNovel(engines);
+		const configPath = join(novel, "tsuzuki.json");
+		const config = JSON.parse(readFileSync(configPath, "utf8"));
+		writeFileSync(configPath, JSON.stringify({ ...config, budgetUsd: 0 }));
+		const paused = await tsuzuki(["align", "-C", novel, "--verify"], engines);
+		expect(paused.code).toBe(0);
+		expect(paused.stdout).toContain("align paused");
+		expect(fake.calls).toHaveLength(0);
+
+		writeFileSync(configPath, JSON.stringify({ ...config, budgetUsd: null }));
+		const checked = await tsuzuki(["align", "-C", novel, "--verify"], engines);
+		expect(checked.code).toBe(0);
+		expect(checked.stdout).toContain("align finished: 1 done");
+		expect(checked.stdout).toContain(`Translation starts at raw chapter ${HUMAN + 1}.`);
+		expect(fake.calls.length).toBeGreaterThan(0);
+	});
+
+	test("an older Tsuzuki's novel: status and a dry run say how to upgrade it and exit 1; export upgrades it", async () => {
+		const { fake, engines } = fakeEngines("zh");
+		const novel = await importedNovel(engines);
+		const database = join(novel, "tsuzuki.db");
+		const versionNow = () => {
+			const db = new Database(database, { readonly: true });
+			const row = db
+				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'schema_version'")
+				.get();
+			db.close();
+			return row?.value;
+		};
+		// Schema 5 is what the Tsuzuki before managed files wrote.
+		const db = new Database(database);
+		db.run("UPDATE meta SET value = '5' WHERE key = 'schema_version'");
+		db.close();
+		for (const args of [
+			["status", "-C", novel],
+			["status", "-C", novel, "--json"],
+			["translate", "-C", novel, "--dry-run"],
+		]) {
+			const result = await tsuzuki(args, engines);
+			expect(result.code).toBe(1);
+			expect(result.stderr.trim()).toBe(NEEDS_UPGRADE);
+			expect(result.stderr).toContain('Run "tsuzuki export" in its folder');
+		}
+		expect(versionNow()).toBe("5");
+		expect(fake.calls).toHaveLength(0);
+		// Export takes the lock, which upgrades the database even with nothing to build yet.
+		await tsuzuki(["export", "-C", novel], engines);
+		expect(versionNow()).not.toBe("5");
+		expect((await tsuzuki(["status", "-C", novel], engines)).code).toBe(0);
+	});
+
+	test("Fable 3: learn with a new holdout says how many translated chapters it sets aside", async () => {
+		const { engines } = fakeEngines("zh");
+		const novel = await novelWithLearned();
+		expect((await tsuzuki(["translate", "-C", novel], engines)).code).toBe(0);
+		const same = await tsuzuki(["learn", "-C", novel, "--holdout", `${HOLDOUT}`], engines);
+		expect(same.stderr).not.toContain("sets aside");
+		const moved = await tsuzuki(["learn", "-C", novel, "--holdout", `${HOLDOUT + 1}`], engines);
+		expect(moved.code).toBe(0);
+		expect(moved.stderr).toMatch(
+			/The new holdout sets aside 3 translated chapters; translating them again costs up to \$[\d.]+\./,
+		);
+	});
+});
+
 // The text of every spine item of the novel's EPUB, in order.
 async function epubTexts(novel: string): Promise<string[]> {
 	const epubFile = readdirSync(join(novel, "out")).find((f) => f.endsWith(".epub")) ?? "";
@@ -832,7 +913,8 @@ describe("clearance generation (ADR 0001)", () => {
 			(await tsuzuki(["learn", "-C", novel, "--holdout", String(HOLDOUT)], engines)).code,
 		).toBe(0);
 		expect((await tsuzuki(["prepass", "-C", novel], engines)).code).toBe(0);
-		expect(existsSync(join(novel, "learned", "style-basis.json"))).toBe(false);
+		// Schema 2's leftover stays: no record proves Tsuzuki wrote it, and nothing reads it.
+		expect(existsSync(join(novel, "learned", "style-basis.json"))).toBe(true);
 		const run = await tsuzuki(["translate", "-C", novel], engines);
 		expect(run.code).toBe(0);
 		expect(run.stdout).toContain("translate finished: 3 done");

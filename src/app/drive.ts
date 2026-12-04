@@ -1,9 +1,9 @@
 // Drives one pipeline Step through the run controller and records the run in
 // the store, without a terminal. The CLI attaches its status line and keys;
 // the web UI attaches its buttons and event stream. Every safety rule a run
-// depends on (clearance gate, budget guard, clearance check around `finish`)
-// is applied here, so no caller can skip it. So is saving a budget changed
-// mid-run to tsuzuki.json.
+// depends on (clearance gate, the controller's hold before each attempt,
+// clearance check around `finish`) is applied here, so no caller can skip
+// it. So is saving a budget changed mid-run to tsuzuki.json.
 
 import type {
 	Job,
@@ -16,8 +16,8 @@ import type {
 } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
 import { EngineError, type EngineProvider, pausesRun } from "../engines/engine.ts";
-import { BudgetReached, budgetGuard } from "../knowledge/index.ts";
-import { createRunController, type Finisher, FinishHalted } from "../run/controller.ts";
+import { requestCostUsd } from "../knowledge/index.ts";
+import { createRunController, type Dispatch, type Finisher } from "../run/controller.ts";
 import { workspaceEngines } from "./engines.ts";
 import { withdrawUnreleased } from "./export.ts";
 
@@ -44,7 +44,7 @@ export type JobOutcome = ({ kind: "saved" } & JobResult) | { kind: "failed"; mes
 /** Everything `driveStep` needs besides the step builder. */
 export type DriveOptions<J extends Job> = {
 	workspace: Workspace;
-	/** The bare provider. driveStep puts the clearance gate, the meter and the budget guard around it. */
+	/** The bare provider. driveStep puts the clearance gate, with the controller's hold, and the meter around it. */
 	engines: EngineProvider;
 	/** Command name, recorded in `runs`. */
 	command: string;
@@ -92,22 +92,22 @@ const savedOf = (s: RunSnapshot) => s.done + s.flagged + s.refused + s.blocked;
 /**
  * Records a run, builds the step for it (`build` gets the run id and an engine
  * provider that meters cache use), and drives it with the controller. Budget
- * is the novel's total: spend before this run counts. `step.finish` runs
- * inside the controller once every job is through, and only with the
- * clearance generation where the step was built. The generation is compared
- * before `finish` and again once it resolves or throws: when it moved (a
- * refusal naming minors there flags chapters) the run ends `paused` for
- * `clearance-changed`, as when the gate stops it. While `finish` runs the run
- * stays `running` with `snapshot.finishing` set: stop aborts its signal and
- * ends the run `stopped`. Each of its paid calls first passes the
- * controller's checkpoint, which publishes a snapshot and, once pause or stop
- * was asked for, starts no further call: the call in flight settles, the run
- * pauses (or stops), and resume runs `finish` again, which skips what it saved
- * (judge verdicts, learn's cached replies). Its calls go through `budgetGuard` with the
- * controller's live budget; a call the budget cannot cover pauses the run with
- * reason budget, and an engine error that pauses runs (credit, spend limit,
- * auth) pauses it with that reason. Resume runs `finish` again. Any other
- * error is rethrown as `FinishFailed`.
+ * is the novel's total: spend before this run counts. Every attempt of every
+ * call, a job's or `finish`'s, retries and fallbacks included, first awaits
+ * the controller's `dispatch` in the clearance gate: once pause is pressed
+ * (or the budget cannot cover it) no further attempt starts, the calls in
+ * flight settle, and resume lets the held ones go; stop ends them with
+ * nothing sent. `step.finish` runs inside the controller once every job is
+ * through, and only with the clearance generation where the step was built.
+ * The generation is compared before `finish` and again once it resolves or
+ * throws: when it moved (a refusal naming minors there flags chapters) the
+ * run ends `paused` for `clearance-changed`, as when the gate stops it. While
+ * `finish` runs the run stays `running` with `snapshot.finishing` set: stop
+ * aborts its signal and ends the run `stopped`. An engine error in `finish`
+ * that pauses runs (credit, spend limit, auth) pauses the run with that
+ * reason, and resume runs `finish` again, which skips what it saved (judge
+ * verdicts, learn's cached replies). Any other error is rethrown as
+ * `FinishFailed`.
  * A pause the caller keeps in the process (`endOnPause` false) rebuilds the
  * EPUB and waits for resume or stop; a `clearance-changed` pause always ends
  * the run, since nothing in this process can fix it and learn needs the lock.
@@ -120,15 +120,17 @@ export async function driveStep<J extends Job>(
 ): Promise<StepOutcome> {
 	const { workspace, command } = options;
 	const { store } = workspace;
+	// The controller's hook, set once it exists; nothing is sent before it starts.
+	let dispatch: Dispatch = async () => {};
 	// First, so a fake-engine folder refuses a real engine before anything is recorded.
-	const source = workspaceEngines(options.engines, workspace);
+	const source = workspaceEngines(options.engines, workspace, (request, signal) =>
+		dispatch(signal, requestCostUsd(request)),
+	);
 	const runId = store.startRun(command);
 	let outcome: StepOutcome | null = null;
 	try {
 		const meter = { cacheRead: 0, prompt: 0, estimate: false };
-		// Set while `step.finish` runs: the controller's checkpoint, passed before each paid call.
-		let checkpoint: (() => Promise<void>) | null = null;
-		const metered: EngineProvider = (id) => {
+		const engines: EngineProvider = (id) => {
 			const availability = source(id);
 			if (availability.kind === "unavailable") return availability;
 			const { engine } = availability;
@@ -137,8 +139,6 @@ export async function driveStep<J extends Job>(
 				engine: {
 					id: engine.id,
 					async complete(request, signal) {
-						// Every earlier call is in the ledger by now, so the snapshot shows its spend.
-						await checkpoint?.();
 						const result = await engine.complete(request, signal);
 						const u = result.usage;
 						meter.cacheRead += u.cacheRead;
@@ -149,11 +149,6 @@ export async function driveStep<J extends Job>(
 				},
 			};
 		};
-		// No budget for the jobs, which the controller guards; its live budget once `finish` runs.
-		const engines = budgetGuard(metered, store, () =>
-			checkpoint ? controller.snapshot().budgetUsd : null,
-		);
-
 		const step = build(runId, engines);
 		// The generation the step was built at: `build` is synchronous, so nothing moved it since.
 		const generation = store.clearance();
@@ -211,11 +206,10 @@ export async function driveStep<J extends Job>(
 		});
 		// Holds the error of a `step.finish` that failed for a reason no pause covers; rethrown at the end.
 		const finishErrors: { error: unknown }[] = [];
-		const finisher: Finisher = async (signal, passed) => {
+		const finisher: Finisher = async (signal) => {
 			// A job may raise the generation with no later attempt left for the gate to stop.
 			if (store.clearance() !== generation) return clearancePause();
 			if (!step.finish) return null;
-			checkpoint = passed;
 			try {
 				await step.finish(signal);
 				// What finish built may be published already; the next run builds it again.
@@ -224,11 +218,6 @@ export async function driveStep<J extends Job>(
 				// A refusal naming minors flagged chapters (or another write moved the generation):
 				// what finish was building is stale, so the run pauses for a rebuild.
 				if (store.clearance() !== generation) return clearancePause();
-				// Pause or stop at a checkpoint: the controller settles it.
-				if (error instanceof FinishHalted) throw error;
-				if (error instanceof BudgetReached) {
-					return { kind: "budget", spentUsd: error.spentUsd, budgetUsd: error.budgetUsd };
-				}
 				// Credit, spend limit or auth: the owner acts, then resume runs finish again.
 				if (error instanceof EngineError && pausesRun(error) && !signal.aborted) {
 					return { kind: "engine", error: error.kind, message: error.message };
@@ -236,8 +225,6 @@ export async function driveStep<J extends Job>(
 				// A stop aborted it; the controller ends the run as stopped.
 				if (!signal.aborted) finishErrors.push({ error });
 				return null;
-			} finally {
-				checkpoint = null;
 			}
 		};
 
@@ -257,6 +244,7 @@ export async function driveStep<J extends Job>(
 			maxAttempts: MAX_ATTEMPTS,
 			finisher,
 		});
+		dispatch = controller.dispatch;
 
 		// EPUB rebuilds run one at a time, in order, and at most one waits: a waiting
 		// rebuild reads every chapter saved by the time it starts, so a second one

@@ -3,6 +3,7 @@
 // server side, so this file is safe in the browser.
 
 import type { AlignmentGroup, ChapterRange } from "../../../src/core/types.ts";
+import type { RunEnd } from "./events.ts";
 import { count, plural, usd } from "./words.ts";
 
 /** How a pair was made, as the table says it. */
@@ -119,44 +120,37 @@ export function verifyConfirmText(state: {
 			: `the ${plural(state.weak, "low-confidence pair")} (at most 30) and the last pair`;
 	const spent = usd(state.spend.totalUsd, state.spend.hasEstimate);
 	return {
-		what: `The cheap model (${state.model}) reads ${pairs} and says whether the chapters really match. Pairs it confirms are marked as checked. Raw chapters without notes get their content check first. This costs a little money.`,
+		what: `The cheap model (${state.model}) reads ${pairs} and says whether the chapters really match. Pairs it confirms are marked as checked. Raw chapters without notes get their content check first. This costs a little money, and the panel above shows it live, with Pause and Stop.`,
 		money:
 			state.spend.budgetUsd === null
 				? `No budget: this check can spend without a cap. Spent so far: ${spent}.`
-				: `Spent so far: ${spent} of the ${usd(state.spend.budgetUsd, false)} budget. The check stops when the budget is reached.`,
+				: `Spent so far: ${spent} of the ${usd(state.spend.budgetUsd, false)} budget. The check pauses when the budget is reached.`,
 	};
 }
 
-/** How the paid check went, as returned by the server. */
-export type VerifyResult =
-	| { stoppedBy: "stop" }
-	| { stoppedBy: "budget" | "clearance" | null; unverified: number; skipped: number };
-
-/** What the page says after the paid check, given how many pairs it newly marked as checked. */
-export function verifyResultText(result: VerifyResult, checked: number): string {
-	if (result.stoppedBy === "stop") {
-		return "Stopped. The pairing is saved, and pairs checked before the stop keep their mark.";
-	}
+/**
+ * What the page says once the paid check (an `align` run) has ended, given
+ * how many pairs it newly marked as checked. Spend, pauses and the budget
+ * show in the run panel while it goes.
+ */
+export function verifyResultText(end: RunEnd, checked: number): string {
 	const marked =
 		checked === 0
 			? "No pair was newly marked as checked."
 			: `${plural(checked, "pair")} ${checked === 1 ? "is" : "are"} now marked as checked.`;
-	const parts = [marked];
-	if (result.stoppedBy === "budget") {
-		parts.push(
-			`The budget was reached, so ${plural(result.unverified, "pair")} ${result.unverified === 1 ? "was" : "were"} not checked. Raise the budget in Settings to check the rest.`,
-		);
-	} else if (result.stoppedBy === "clearance") {
-		parts.push(
-			"The content check flagged a chapter, so checking stopped. That chapter will never be sent. The Pipeline page shows what to do next.",
-		);
+	switch (end.outcome) {
+		case "stopped":
+			return `Stopped. The pairing is saved, and pairs checked before the stop keep their mark. ${marked}`;
+		case "paused":
+			return end.reason.kind === "engine" && end.reason.error === "clearance-changed"
+				? `${marked} The content check flagged a chapter, so checking stopped. That chapter will never be sent. The Pipeline page shows what to do next.`
+				: `${marked} The check paused before the end. Check again to go on with the rest.`;
+		case "error":
+			return `${marked} The check ended with an error; the panel above says why.`;
+		case "finished":
+		case "done":
+			return marked;
 	}
-	if (result.skipped > 0) {
-		parts.push(
-			`${plural(result.skipped, "pair")} ${result.skipped === 1 ? "was" : "were"} not checked because ${result.skipped === 1 ? "its raw chapter is" : "their raw chapters are"} blocked and never sent.`,
-		);
-	}
-	return parts.join(" ");
 }
 
 /** The reset confirmation. */

@@ -6,7 +6,6 @@
 export {
 	type AlignOverride,
 	assertClearance,
-	BudgetReached,
 	notesCurrent,
 	prepassFrom,
 	WEAK_CONFIDENCE,
@@ -70,15 +69,21 @@ export {
 	type NewNovel,
 	type NovelProvider,
 	PROVIDERS,
+	requireBothSides,
 	type SideImport,
 	SOURCE_LANGS,
 } from "./novel.ts";
 export { type ReleasedLearned, releasedLearned } from "./release.ts";
 export {
+	alignLines,
+	describeGroup,
 	InvalidOverride,
+	type LearnModelPlan,
+	type LearnPlan,
 	needsPrepassWarning,
 	PlanChanged,
 	type PreparedRun,
+	planLearn,
 	planTranslate,
 	prepareRun,
 	type RunHooks,

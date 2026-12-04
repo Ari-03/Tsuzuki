@@ -7,10 +7,14 @@ import { attachControls } from "./controls.ts";
 type Call = [method: string, ...args: (number | null)[]];
 
 // A controller that records calls and reports a fixed in-flight count.
-function stub(inFlight: number, finishing = false) {
+function stub(
+	inFlight: number,
+	finishing = false,
+	state: RunSnapshot["state"] = { kind: "running" },
+) {
 	const calls: Call[] = [];
 	const snapshot: RunSnapshot = {
-		state: { kind: "running" },
+		state,
 		total: 10,
 		pending: 5,
 		inFlight,
@@ -42,8 +46,13 @@ function stub(inFlight: number, finishing = false) {
 	return { controller, calls };
 }
 
-function keys(inFlight = 0, setBudget?: RunController["setBudget"], finishing = false) {
-	const { controller: base, calls } = stub(inFlight, finishing);
+function keys(
+	inFlight = 0,
+	setBudget?: RunController["setBudget"],
+	finishing = false,
+	state?: RunSnapshot["state"],
+) {
+	const { controller: base, calls } = stub(inFlight, finishing, state);
 	const controller = setBudget ? { ...base, setBudget } : base;
 	const input = new PassThrough();
 	const raw: boolean[] = [];
@@ -117,6 +126,16 @@ describe("attachControls with a TTY", () => {
 		await press("s");
 		expect(calls).toEqual([]);
 		expect(messages.at(-1)).toContain("press s again");
+		await press("s");
+		detach();
+		expect(calls).toEqual([["stop"]]);
+	});
+
+	test("U57: s on a paused run stops at once: the jobs it holds send nothing more", async () => {
+		const { calls, press, detach } = keys(2, undefined, true, {
+			kind: "paused",
+			reason: { kind: "user" },
+		});
 		await press("s");
 		detach();
 		expect(calls).toEqual([["stop"]]);

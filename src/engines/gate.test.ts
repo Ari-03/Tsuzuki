@@ -115,3 +115,49 @@ describe("clearanceGate", () => {
 		expect(fake.calls).toHaveLength(1);
 	});
 });
+
+describe("round 5", () => {
+	test("U57: the dispatch hook runs before every attempt, a retry included, and a rejection sends nothing", async () => {
+		const provider =
+			(fake: FakeEngine): EngineProvider =>
+			() => ({ kind: "ready", engine: fake });
+		const seen: string[] = [];
+		const fake = createFakeEngine({
+			respond: (_request, call) => (call === 0 ? fail("transient") : { kind: "ok", text: "ok" }),
+		});
+		const hook = async () => {
+			seen.push(`hook ${fake.calls.length}`);
+		};
+		const engine = clearanceGate(provider(fake), store, 0, hook)("claude-api");
+		if (engine.kind !== "ready") throw new Error(engine.reason);
+		await engine.engine.complete(request(), new AbortController().signal);
+		expect(seen).toEqual(["hook 0", "hook 1"]);
+
+		// A hook that throws (a stop) leaves the engine uncalled.
+		const unsent = createFakeEngine();
+		const stopped = clearanceGate(provider(unsent), store, 0, async () => {
+			throw new Error("stopped");
+		})("claude-api");
+		if (stopped.kind !== "ready") throw new Error(stopped.reason);
+		const error = await rejection(stopped.engine.complete(request(), new AbortController().signal));
+		expect(error).toMatchObject({ message: "stopped" });
+		expect(unsent.calls).toHaveLength(0);
+	});
+
+	test("U57: the clearance is checked after the hook resolves, so a raise during a hold sends nothing", async () => {
+		const fake = createFakeEngine();
+		const engine = clearanceGate(
+			() => ({ kind: "ready", engine: fake }),
+			store,
+			0,
+			async () => {
+				// While held (a pause), a flag raises the generation.
+				store.saveNotes(notes(1, true));
+			},
+		)("claude-api");
+		if (engine.kind !== "ready") throw new Error(engine.reason);
+		const error = await rejection(engine.engine.complete(request(), new AbortController().signal));
+		expect(error).toMatchObject({ kind: "clearance-changed" });
+		expect(fake.calls).toHaveLength(0);
+	});
+});

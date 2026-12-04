@@ -39,9 +39,10 @@ export type RunManager = {
 	activity(novel: string): Activity | null;
 	/**
 	 * Resolves once the run is recorded and dispatching. Rejects with a plain
-	 * sentence otherwise, with the lock released and no run recorded; among
-	 * them `PlanChanged` when the request's `confirmed` revision is not the
-	 * plan `prepareRun` makes under the lock.
+	 * sentence otherwise, with the lock released. A refusal before the step
+	 * is built records no run; among them `PlanChanged` when the request's
+	 * `confirmed` revision is not the plan `prepareRun` makes under the lock.
+	 * A step whose build throws leaves its run recorded with outcome `error`.
 	 */
 	start(novel: string, request: RunRequest): Promise<void>;
 	/**

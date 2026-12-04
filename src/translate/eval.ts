@@ -146,18 +146,23 @@ function isJudgeScores(value: unknown): value is JudgeScores {
 const judgeBody = (source: string, human: string, machine: string) =>
 	`## Source\n\n${source}\n\n## Human translation\n\n${human.trim()}\n\n## Machine translation\n\n${machine}\n`;
 
-// A parsed verdict is kept in meta under this key, so an eval resumed after a budget pause
-// skips it. The key names the whole judge choice: another effort or thinking mode judges anew.
+// Every settled verdict of a paid call, scored or not the verdict's shape, is kept in meta under
+// this hash of its prompt, so a resumed eval or a rerun with the same prompt never pays for it
+// again (U58). The key names the whole judge choice: another effort or thinking mode judges anew.
 function judgeKey(choice: ModelChoice, body: string): string {
 	const { engine, model, effort, thinking } = choice;
 	return `eval-judge:${createHash("sha256").update(`${engine}\n${model}\n${effort}\n${thinking}\n${JUDGE_PREFIX}\n${body}`).digest("hex")}`;
 }
 
-// The verdict saved under `key`, or null when there is none to reuse.
-function savedVerdict(store: Store, key: string): JudgeScores | null {
+// The verdict saved under `key`, or null when there is none to reuse. A scored one reads as
+// scores, as older Tsuzuki saved it bare.
+function savedVerdict(store: Store, key: string): JudgeOutcome | null {
 	const saved = store.getMeta(key);
-	const scores: unknown = saved === null ? null : JSON.parse(saved);
-	return isJudgeScores(scores) ? scores : null;
+	const value: unknown = saved === null ? null : JSON.parse(saved);
+	if (isJudgeScores(value)) return { ...value, kind: "scored" };
+	return isRecord(value) && value.kind === "failed" && typeof value.error === "string"
+		? { kind: "failed", error: value.error }
+		: null;
 }
 
 // The translate projection in the report retries no refusal, so it asks no engine.
@@ -180,8 +185,9 @@ export type JudgePlan = {
 	choice: ModelChoice;
 	/**
 	 * Held-out groups the judge could score (`eligible`), and those among them
-	 * whose verdict is saved (`scored`). `calls` is their difference, so the
-	 * dialog can tell "no group can be scored yet" from "all already scored".
+	 * whose verdict is saved (`scored`), a reply that was not a verdict
+	 * included, since it is never asked again. `calls` is their difference, so
+	 * the dialog can tell "no group can be scored yet" from "all already scored".
 	 */
 	groups: { eligible: number; scored: number };
 };
@@ -270,7 +276,7 @@ function* judgeGroups(
 /**
  * The judge calls `writeEvalReport` would make once the eval `step` has run,
  * without a call or a write: one per held-out group that is `fresh`, or
- * `ready` without a saved verdict (`judgeGroups`). Rows come from the step's
+ * `ready` without a saved verdict, scored or failed (`judgeGroups`). Rows come from the step's
  * projection, so a stale row the run restamps counts as released, with its
  * text, and a job counts as being translated. A fresh group's machine
  * translation is guessed at the length of the fan translation.
@@ -323,8 +329,9 @@ export function planJudge(
  * `eval/<runId>/NNNN.md` per sendable aligned group (named by its first raw
  * chapter). A row that is not released is not in the report at all. With
  * `judge`, asks the judge model once about every `ready` group
- * (`judgeGroups`) whose verdict is not saved, and records those calls in the
- * ledger as `eval-judge`. A group that is not sendable is never sent, with or
+ * (`judgeGroups`) whose verdict is not saved, records those calls in the
+ * ledger as `eval-judge`, and saves each verdict, a reply that is not one as
+ * `failed`, so no prompt is paid for twice. A group that is not sendable is never sent, with or
  * without text; its verdict is `failed` with the reason, and the report lists
  * it under "Judge failures" even when none of its chapters has an eval row.
  * The clearance is checked first, after every judge response and before
@@ -406,10 +413,8 @@ export async function writeEvalReport(
 			verdict = { kind: "failed", error: NOT_SENT };
 		} else if (judge && judgeEngine?.kind === "ready" && state.kind === "ready") {
 			const key = judgeKey(judge.choice, state.body);
-			const savedScores = savedVerdict(store, key);
-			if (savedScores !== null) {
-				verdict = { kind: "scored", ...savedScores };
-			} else {
+			verdict = savedVerdict(store, key);
+			if (verdict === null) {
 				const result = await judgeEngine.engine.complete(
 					requestFor(judge.choice, {
 						purpose: "eval-judge",
@@ -429,13 +434,12 @@ export async function writeEvalReport(
 				// A refusal naming minors flagged the group: nothing built from it is published.
 				assertClearance(store, generation, judge.choice.engine);
 				try {
-					const scores = parseJsonReply(result, isJudgeScores);
-					store.setMeta(key, JSON.stringify(scores));
-					verdict = { kind: "scored", ...scores };
+					verdict = { kind: "scored", ...parseJsonReply(result, isJudgeScores) };
 				} catch (error) {
 					if (!(error instanceof EngineError)) throw error;
 					verdict = { kind: "failed", error: error.message };
 				}
+				store.setMeta(key, JSON.stringify(verdict));
 			}
 		}
 		const machine = state.kind === "ready" ? state.machine : null;

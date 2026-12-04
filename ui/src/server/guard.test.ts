@@ -45,6 +45,17 @@ describe("checkRequest", () => {
 		expect(checkRequest(request("DELETE"), PORT)?.status).toBe(403);
 	});
 
+	test("refuses a cross-site GET or HEAD, and passes one from the app, a bookmark or the address bar", () => {
+		for (const method of ["GET", "HEAD"]) {
+			expect(checkRequest(request(method, { "sec-fetch-site": "cross-site" }), PORT)?.status).toBe(
+				403,
+			);
+			for (const site of ["same-origin", "none"]) {
+				expect(checkRequest(request(method, { "sec-fetch-site": site }), PORT)).toBeNull();
+			}
+		}
+	});
+
 	test("refuses a POST whose Sec-Fetch-Site is not same-origin", () => {
 		for (const site of ["cross-site", "same-site", "none"]) {
 			const post = request("POST", { origin: `http://127.0.0.1:${PORT}`, "sec-fetch-site": site });

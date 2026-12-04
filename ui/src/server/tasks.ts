@@ -8,7 +8,6 @@
 import {
 	type AlignOverride,
 	alignNovel,
-	BudgetReached,
 	exportNovel,
 	importSides,
 	type SideImport,
@@ -34,17 +33,11 @@ export type TaskDeps = {
 /** One upload: each side's files (empty when that side is not being replaced) and the EPUB minimum. */
 export type UploadInput = { raw: File[]; human: File[]; minChars: number | null };
 
-/** What the alignment page saves. `verify` asks the cheap model about weak pairs and costs money. */
-export type AlignInput = { overrides: AlignOverride[]; reset: boolean; verify: boolean };
-
 /**
- * How checking weak pairs went: `stop` when the owner pressed Stop, `budget`
- * when the budget could not cover the next check, `clearance` when a refusal
- * naming minors ended it. The pairing itself is saved in every case.
+ * What the alignment page saves: its fixes, and whether to pair from scratch.
+ * The paid check of weak pairs is a run (`align`), started like any other.
  */
-export type VerifyOutcome =
-	| { stoppedBy: "stop" }
-	| { stoppedBy: "budget" | "clearance" | null; unverified: number; skipped: number };
+export type AlignInput = { overrides: AlignOverride[]; reset: boolean };
 
 /**
  * The editable part of tsuzuki.json. Models are plain text here; the config's
@@ -98,7 +91,7 @@ export function createTasks(deps: TaskDeps) {
 			const paths: Partial<Record<Side, string>> = {};
 			const dropped = new Map<Side, Dropped>();
 			for (const side of given) {
-				const saved = await saveUpload(workspace.paths.root, side, input[side]);
+				const saved = await saveUpload(workspace, side, input[side]);
 				paths[side] = saved.path;
 				dropped.set(side, saved.dropped);
 			}
@@ -127,37 +120,17 @@ export function createTasks(deps: TaskDeps) {
 
 	/**
 	 * Pairs the chapters again with the owner's fixes, optionally from scratch
-	 * (`reset`) and optionally checking weak pairs with the cheap model. Stop
-	 * aborts the checks; the pairing is already saved then, so a stop is not a
-	 * failure. Returns the saved alignment as the alignment page shows it.
+	 * (`reset`). Free and quick: the paid check of weak pairs is an `align`
+	 * run. Returns the saved alignment as the alignment page shows it.
 	 */
 	function saveAlignment(novel: string, input: AlignInput) {
-		return deps.runs.task(novel, "align", async (workspace, signal) => {
+		return deps.runs.task(novel, "align", async (workspace) => {
 			const { store } = workspace;
 			if (store.chapterCount("raw") === 0 || store.chapterCount("human") === 0) {
 				throw new Error("Import both the raw novel and the fan translation first.");
 			}
-			let verify: VerifyOutcome | null = null;
-			try {
-				const result = await alignNovel(workspace, deps.engines(), { ...input, signal });
-				if (input.verify) {
-					const { stoppedBy, unverified, skipped } = result;
-					verify = {
-						stoppedBy:
-							stoppedBy === null
-								? null
-								: stoppedBy instanceof BudgetReached
-									? "budget"
-									: "clearance",
-						unverified,
-						skipped,
-					};
-				}
-			} catch (error) {
-				if (!signal.aborted) throw error;
-				verify = { stoppedBy: "stop" };
-			}
-			return { alignment: alignmentView(workspace), verify };
+			await alignNovel(workspace, input);
+			return alignmentView(workspace);
 		});
 	}
 

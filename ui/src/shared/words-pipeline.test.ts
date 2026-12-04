@@ -2,10 +2,16 @@ import { describe, expect, test } from "bun:test";
 import type { RunSnapshot } from "../../../src/core/run.ts";
 import type { RunEnd } from "./events.ts";
 import {
+	allDoneAttentionText,
+	attentionText,
 	budgetLine,
 	busyText,
+	holdoutChangeText,
 	type LastRun,
+	type LearnPlan,
 	lastRunText,
+	learnModelText,
+	learnTotalText,
 	needsPrepassText,
 	pageWords,
 	planChangedText,
@@ -265,6 +271,62 @@ describe("words for the pipeline page", () => {
 		);
 		expect(setAsideText(12)).toBe(
 			"12 translated chapters are set aside until Translate runs again. Their text is not shown or put in the EPUB until then.",
+		);
+	});
+});
+
+describe("Fable 2, 3 and 5 sentences", () => {
+	const choice = {
+		engine: "claude-api",
+		model: "claude-haiku-5-5",
+		effort: "low",
+		thinking: "off",
+	} as const;
+	const plan = (holdoutChange: LearnPlan["holdoutChange"]): LearnPlan => ({
+		holdout: 8,
+		models: [
+			{ role: "cheap", choice, calls: 41, estimateUsd: 0.21 },
+			{
+				role: "translate",
+				choice: { ...choice, model: "claude-sonnet-5-5" },
+				calls: 1,
+				estimateUsd: 0.4,
+			},
+		],
+		estimateUsd: 0.61,
+		holdoutChange,
+	});
+
+	test("each learn model, its calls and its estimate, and the total", () => {
+		const [cheap, translate] = plan(null).models;
+		if (!cheap || !translate) throw new Error("two models");
+		expect(learnModelText(cheap)).toBe(
+			"claude-haiku-5-5 on claude-api, low effort checks and reads each pair: at most 41 calls, about $0.210.",
+		);
+		expect(learnModelText(translate)).toMatch(
+			/writes the style guide and the voices: at most 1 call, about \$0.400\.$/,
+		);
+		expect(learnTotalText(plan(null))).toBe(
+			"About $0.610 in all. A reply already saved is not bought again.",
+		);
+	});
+
+	test("a changed holdout names the chapters set aside and their cost, and says nothing otherwise", () => {
+		expect(holdoutChangeText(plan(null))).toBeNull();
+		expect(holdoutChangeText(plan({ chapters: 0, estimateUsd: 0 }))).toBeNull();
+		expect(holdoutChangeText(plan({ chapters: 300, estimateUsd: 10.8 }))).toBe(
+			"Keeping back a different number of chapters changes what is learned, so all 300 translated chapters are set aside. Translating them again costs about $10.80.",
+		);
+		expect(holdoutChangeText(plan({ chapters: 1, estimateUsd: 0.036 }))).toMatch(
+			/so the translated chapter is set aside\. Translating it again costs about \$0\.036\.$/,
+		);
+	});
+
+	test("chapters that need attention once nothing is pending", () => {
+		expect(attentionText(46)).toBe("Done, 46 chapters need attention.");
+		expect(attentionText(1)).toBe("Done, 1 chapter needs attention.");
+		expect(allDoneAttentionText(3)).toBe(
+			"Every step is done, but 3 chapters need attention. See Translate below.",
 		);
 	});
 });

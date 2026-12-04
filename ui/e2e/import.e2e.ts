@@ -6,7 +6,6 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { alignNovel } from "../../src/app/index.ts";
-import { createFakeEngine } from "../../src/engines/fake.ts";
 import { openWorkspace } from "../../src/store/index.ts";
 import { makeFixtures, RAW } from "../../tests/e2e/helpers.ts";
 import { pipelineView } from "../src/server/views.ts";
@@ -161,6 +160,11 @@ describe("alignment", () => {
 		await dialog.getByText(/This costs a little money/).waitFor();
 		await dialog.getByText(/^No budget: this check can spend without a cap\./).waitFor();
 		await dialog.getByRole("button", { name: "Check the pairs" }).click();
+		// Fable 4: the check is a run, so the panel shows its spend live, with Pause and Stop.
+		const panel = page.getByRole("region", { name: "Run in progress" });
+		await panel.getByRole("button", { name: "Pause" }).waitFor();
+		await panel.getByRole("button", { name: "Stop" }).waitFor();
+		await panel.getByText("Spent", { exact: true }).waitFor();
 		await page.getByText(/now marked as checked\.$/).waitFor({ timeout: 15_000 });
 		expect(app.fake.calls.length).toBeGreaterThan(calls);
 
@@ -190,13 +194,11 @@ describe("alignment", () => {
 
 		// `tsuzuki align --set`: takes the lock, saves a pair by hand and lets go, in a few milliseconds.
 		const alignElsewhere = async (raw: number) => {
-			const engine = createFakeEngine();
 			const workspace = openWorkspace(join(app.library, id), { exclusive: "align" });
 			try {
-				await alignNovel(workspace, () => ({ kind: "ready", engine }), {
+				await alignNovel(workspace, {
 					overrides: [{ raw: { from: raw, to: raw }, human: { from: raw, to: raw } }],
 					reset: false,
-					verify: false,
 				});
 			} finally {
 				workspace.close();

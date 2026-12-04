@@ -87,3 +87,49 @@ test("U48: a stale row outside the translate range, such as one fan text covers 
 		workspace.close();
 	}
 });
+
+test("U61: a stale row before the translate range is not counted as done", () => {
+	const workspace = openWorkspace(novel);
+	try {
+		const before = statusReport(workspace, engines).chapters.translate;
+		const saved = workspace.store.latestTranslation(11, "translate");
+		if (saved?.status !== "done" && saved?.status !== "flagged") throw new Error("no text");
+		const { id: _, ...row } = saved;
+		workspace.store.saveTranslation({ ...row, rawIndex: 2, status: "done", generation: 0 }, []);
+		expect(statusReport(workspace, engines).chapters.translate).toMatchObject({
+			done: before.done,
+			flagged: before.flagged,
+		});
+	} finally {
+		workspace.close();
+	}
+});
+
+test("Fable 5: needsAttention counts the flagged and refused chapters in the translate range", () => {
+	const workspace = openWorkspace(novel);
+	try {
+		const { store } = workspace;
+		const saved = store.latestTranslation(11, "translate");
+		if (!saved) throw new Error("chapter 11 was not translated");
+		const { id: _, ...row } = saved;
+		const start = statusReport(workspace, engines).chapters.translateRange.from;
+		const before = statusReport(workspace, engines).chapters.translate;
+		// A refused chapter in range needs the owner; one before the range does not.
+		const refused = {
+			...row,
+			status: "refused" as const,
+			refusedBy: ["claude-api" as const],
+			detail: "no",
+			generation: store.clearance(),
+		};
+		store.saveTranslation({ ...refused, rawIndex: start + 5 }, []);
+		store.saveTranslation({ ...refused, rawIndex: 3 }, []);
+		const after = statusReport(workspace, engines).chapters.translate;
+		expect(after.needsAttention).toBe(before.needsAttention + 1);
+		const report = statusReport(workspace, engines);
+		const inRange = [...report.flagged, ...report.refused].filter((i) => i >= start);
+		expect(after.needsAttention).toBe(inRange.length);
+	} finally {
+		workspace.close();
+	}
+});

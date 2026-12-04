@@ -10,6 +10,7 @@
 // refused with one sentence that names nothing from that entry. The callers
 // run them inside `RunManager.task(novel, "glossary", ...)`, which holds the lock.
 
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { releasedLearned } from "../../../src/app/index.ts";
 import { readInside, writeFileAtomic } from "../../../src/core/fs.ts";
@@ -24,7 +25,11 @@ import {
 	unreadableText,
 } from "../shared/words-glossary-edit.ts";
 
-/** What the edit dialog sends: the fields the owner can change, and whether this is a new term. */
+/**
+ * What the edit dialog sends: the fields the owner can change, whether this
+ * is a new term, and the `entryVersion` of the entry as the dialog opened it
+ * (null for a new term).
+ */
 export type GlossaryEdit = Pick<
 	GlossaryEntry,
 	| "source"
@@ -36,7 +41,32 @@ export type GlossaryEdit = Pick<
 	| "acceptedRenderings"
 	| "note"
 	| "allowShort"
-> & { adding: boolean };
+> & { adding: boolean; version: string | null };
+
+/**
+ * A short hash of every field of `entry`. The glossary page sends it with each
+ * entry; the edit dialog is keyed by it and sends it back with Save, which is
+ * refused when the entry on disk has another version, as after Learn rebuilt
+ * it while the dialog was open (U56).
+ */
+export function entryVersion(entry: GlossaryEntry): string {
+	const fields = [
+		entry.source,
+		entry.rendering,
+		entry.type,
+		entry.gender,
+		entry.aliases,
+		entry.status,
+		entry.origin,
+		entry.acceptedRenderings,
+		entry.reading,
+		entry.allowShort,
+		entry.chapterCount,
+		entry.firstSeen,
+		entry.note,
+	];
+	return createHash("sha256").update(JSON.stringify(fields)).digest("hex").slice(0, 16);
+}
 
 const termType = z.enum(["character", "place", "organization", "skill", "item", "title", "other"]);
 
@@ -164,6 +194,10 @@ function edited(workspace: Workspace, edit: GlossaryEdit) {
 	const others = glossary.entries.filter((entry) => entry !== current);
 	if (edit.adding && current) throw clash(current, alreadyThereText(source));
 	if (!edit.adding && !current) throw new Error(goneText(source));
+	// Names nothing from the entry, so it is safe whatever the bundle hides now.
+	if (current && !edit.adding && edit.version !== entryVersion(current)) {
+		throw new Error(GLOSSARY_REFUSALS.changed);
+	}
 	if (current && current.origin !== "manual" && !bundle.current) {
 		throw new Error(GLOSSARY_REFUSALS.staleLearned);
 	}
@@ -221,7 +255,8 @@ export function checkGlossaryChange(workspace: Workspace, change: GlossaryChange
  * seen, reading); a new one starts at zero. Refuses an added source that is
  * already there or is another entry's other form, an other form that has an
  * entry of its own, an edit of an entry that is gone, and an edit of a learned
- * entry while the bundle is stale. Returns the saved entry.
+ * entry while the bundle is stale, and an edit of an entry that changed
+ * since the dialog opened it (`entryVersion`). Returns the saved entry.
  */
 export async function saveGlossaryEntry(
 	workspace: Workspace,

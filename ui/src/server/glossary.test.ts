@@ -20,6 +20,7 @@ import {
 import {
 	checkGlossaryChange,
 	deleteGlossaryEntry,
+	entryVersion,
 	type GlossaryEdit,
 	saveGlossaryEntry,
 } from "./glossary.ts";
@@ -74,7 +75,7 @@ function bundle(dir: string) {
 	}
 }
 
-/** An edit of `entry` with `change` applied. */
+/** An edit of `entry`, as a dialog opened on it sends it, with `change` applied. */
 const editOf = (entry: GlossaryEntry, change: Partial<GlossaryEdit> = {}): GlossaryEdit => ({
 	source: entry.source,
 	rendering: entry.rendering,
@@ -86,6 +87,7 @@ const editOf = (entry: GlossaryEntry, change: Partial<GlossaryEdit> = {}): Gloss
 	note: entry.note,
 	allowShort: entry.allowShort,
 	adding: false,
+	version: entryVersion(entry),
 	...change,
 });
 
@@ -101,6 +103,7 @@ const newTerm = (change: Partial<GlossaryEdit> = {}): GlossaryEdit => ({
 	note: null,
 	allowShort: false,
 	adding: true,
+	version: null,
 	...change,
 });
 
@@ -409,6 +412,61 @@ test("the check before the lock refuses as the save would, and never writes", as
 		workspace.close();
 	}
 	expect(readFileSync(path, "utf8")).toBe(before);
+});
+
+test("U56: a save of an entry Learn rebuilt since the dialog opened is refused, and writes nothing", async () => {
+	const { novel } = await learnedNovel();
+	const page = () => {
+		const workspace = openWorkspace(novel);
+		try {
+			return learnedView(workspace).glossary.find((entry) => entry.source === "王明");
+		} finally {
+			workspace.close();
+		}
+	};
+	const opened = page();
+	if (!opened) throw new Error("the fixture has no 王明");
+
+	// Learn rebuilds 王明 while the dialog is open.
+	const workspace = openWorkspace(novel);
+	try {
+		const learned = workspace.loadLearned();
+		if (!learned) throw new Error("nothing learned");
+		const entries = learned.glossary.entries.map((entry) =>
+			entry.source === "王明" ? { ...entry, rendering: "Wang the Rebuilt" } : entry,
+		);
+		workspace.saveLearned(
+			{ glossary: { ...learned.glossary, entries } },
+			workspace.store.clearance(),
+		);
+	} finally {
+		workspace.close();
+	}
+	const path = `${novel}/learned/glossary.json`;
+	const before = readFileSync(path, "utf8");
+
+	const stale = editOf(opened, { note: "mine" });
+	const reader = openWorkspace(novel);
+	try {
+		expect(() => checkGlossaryChange(reader, { save: stale })).toThrow(GLOSSARY_REFUSALS.changed);
+	} finally {
+		reader.close();
+	}
+	await expect(locked(novel, (w) => saveGlossaryEntry(w, stale))).rejects.toThrow(
+		GLOSSARY_REFUSALS.changed,
+	);
+	expect(readFileSync(path, "utf8")).toBe(before);
+
+	// The entry as the page shows it now saves, over the rebuilt fields.
+	const now = page();
+	if (!now) throw new Error("王明 is gone");
+	expect(now.version).not.toBe(opened.version);
+	await locked(novel, (w) => saveGlossaryEntry(w, editOf(now, { note: "mine" })));
+	expect(bundle(novel).entry("王明")).toMatchObject({
+		rendering: "Wang the Rebuilt",
+		origin: "manual",
+		note: "mine",
+	});
 });
 
 describe("deleting an entry", () => {

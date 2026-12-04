@@ -1,8 +1,14 @@
 // `tsuzuki align`: pair raw and human chapters, optionally checked by the cheap model.
 
-import { type AlignOverride, alignNovel, BudgetReached } from "../../app/index.ts";
-import type { AlignmentGroup, ChapterRange } from "../../core/types.ts";
+import {
+	type AlignOverride,
+	alignLines,
+	alignNovel,
+	describeGroup,
+	prepareRun,
+} from "../../app/index.ts";
 import { type Command, parseFlags, print, UsageError, withWorkspace } from "../context.ts";
+import { runPrepared } from "../run-step.ts";
 
 const OVERRIDE = /^raw:(\d+)(?:-(\d+))?=human:(\d+)(?:-(\d+))?$/;
 
@@ -17,13 +23,10 @@ function parseOverride(text: string): AlignOverride {
 	};
 }
 
-const label = (range: ChapterRange | null) =>
-	range === null ? "none" : range.from === range.to ? `${range.from}` : `${range.from}–${range.to}`;
-
-const describe = (g: AlignmentGroup) =>
-	`raw ${label(g.raw)} = human ${label(g.human)}  (${g.confidence.toFixed(2)}, ${g.method})`;
-
-/** Pairs raw and human chapters and prints the low-confidence groups. */
+/**
+ * Pairs raw and human chapters and prints the low-confidence groups. With
+ * `--verify` the pair check is a run, with the status line and key controls.
+ */
 export const alignCommand: Command = {
 	name: "align",
 	summary: "Pair raw and human chapters",
@@ -32,8 +35,9 @@ export const alignCommand: Command = {
 Pairs raw and human chapters by length and chapter numbers. Free unless --verify is given.
 Groups set by hand or checked by --verify are kept when you run it again.
 
-  --verify            Ask the cheap model whether weak groups and the last group match
-                      (stops checking when budgetUsd in tsuzuki.json is reached)
+  --verify            Ask the cheap model whether weak groups and the last group match.
+                      Shows the status line and accepts the key controls; pauses when
+                      budgetUsd in tsuzuki.json is reached; run it again to check the rest
   --set <override>    Set a group by hand, e.g. --set raw:112=human:118-119 (repeatable)
   --reset             Drop the groups set by hand or checked, and start from the automatic pairing
   --show              Print every group`,
@@ -45,37 +49,24 @@ Groups set by hand or checked by --verify are kept when you run it again.
 			show: { type: "boolean" },
 		});
 		const overrides = (values.set ?? []).map(parseOverride);
+		const reset = values.reset ?? false;
 		return withWorkspace(values, "align", async (workspace) => {
-			const result = await alignNovel(workspace, cli.engines, {
-				overrides,
-				reset: values.reset ?? false,
-				verify: values.verify ?? false,
-			});
-			const { groups, weak, firstUntranslatedRaw, unverified, stoppedBy, skipped } = result;
-			const paired = groups.filter((g) => g.raw && g.human).length;
-			print(cli, `${groups.length} groups, ${paired} with both sides.`);
-			if (values.show) for (const g of groups) print(cli, `  ${describe(g)}`);
-			if (weak.length > 0) {
-				print(cli, `${weak.length} low-confidence groups (check them, fix with --set):`);
-				for (const g of weak) print(cli, `  ${describe(g)}`);
+			let code = 0;
+			let lines: string[];
+			if (values.verify) {
+				const prepared = prepareRun(workspace, cli.engines, { command: "align", overrides, reset });
+				const ran = await runPrepared(cli, prepared);
+				code = ran.code;
+				lines = [];
+			} else {
+				lines = alignLines(await alignNovel(workspace, { overrides, reset }), 0);
 			}
-			if (unverified > 0) {
-				print(
-					cli,
-					stoppedBy instanceof BudgetReached
-						? `Budget reached: ${unverified} groups were not checked. Raise budgetUsd in tsuzuki.json and run \`tsuzuki align --verify\` again.`
-						: `Verifying stopped (${stoppedBy?.message ?? "the clearance changed"}): ${unverified} groups were not checked. Run \`tsuzuki align --verify\` again.`,
-				);
+			for (const line of lines) print(cli, line);
+			if (values.show) {
+				for (const g of workspace.store.getAlignment()) print(cli, `  ${describeGroup(g)}`);
 			}
-			if (skipped > 0) {
-				print(
-					cli,
-					`${skipped} groups were not verified because a chapter is blocked or could not be checked for minors in sexual content.`,
-				);
-			}
-			print(cli, `Translation starts at raw chapter ${firstUntranslatedRaw}.`);
 			print(cli, "Next: tsuzuki learn");
-			return 0;
+			return code;
 		});
 	},
 };

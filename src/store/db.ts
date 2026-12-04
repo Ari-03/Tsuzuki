@@ -2,6 +2,7 @@
 
 import { Database } from "bun:sqlite";
 import type {
+	ManagedFile,
 	RunRecord,
 	SavedTranslation,
 	SpendRow,
@@ -33,8 +34,9 @@ import {
  * older one is upgraded on open. 3 replaced the notes' basis with clearance
  * stamps (ADR 0001). 4 added the refused prompts and records blocked texts
  * when a flag lands. 5 added `translations.prompt_hash` for restamps (ADR 0002).
+ * 6 added `managed_files`, the files cleanup may delete (ADR 0002).
  */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 /** Meta keys only the store writes; `setMeta` refuses them. */
 const RESERVED_META = new Set([
@@ -94,6 +96,10 @@ CREATE TABLE IF NOT EXISTS ledger (
   cache_write_short INTEGER NOT NULL, cache_write_long INTEGER NOT NULL,
   output INTEGER NOT NULL, reasoning INTEGER NOT NULL,
   cost_usd REAL NOT NULL, cost_is_estimate INTEGER NOT NULL, outcome TEXT NOT NULL);
+
+-- Files Tsuzuki wrote, recorded before each write; cleanup deletes nothing else (ADR 0002).
+CREATE TABLE IF NOT EXISTS managed_files (
+  path TEXT PRIMARY KEY, kind TEXT NOT NULL, run_id INTEGER, raw_idx INTEGER);
 `;
 
 type Bindings = Record<string, string | number | null>;
@@ -172,6 +178,13 @@ type SpendQueryRow = {
 	has_estimate: number;
 };
 
+type ManagedRow = {
+	path: string;
+	kind: ManagedFile["kind"];
+	run_id: number | null;
+	raw_idx: number | null;
+};
+
 type RunRow = {
 	id: number;
 	command: string;
@@ -187,21 +200,38 @@ type RefusedDetail = { refusedBy: EngineId[]; detail: string };
 type BlockedDetail = { reason: Extract<Translation, { status: "blocked" }>["reason"] };
 
 /**
- * Opens (or creates) the database at `path`, which may be ":memory:". Creates
- * the schema on first open, turns on WAL, foreign keys and a 5 s busy timeout, and throws if the
- * file was written by a newer schema version.
+ * Thrown by an open with `upgrade: false` of a database that needs creating or
+ * upgrading. Every command that takes the novel's lock upgrades it; export is
+ * the one that spends nothing and needs no arguments.
  */
-export function openStore(path: string): Store {
-	const db = new Database(path, { create: true, strict: true });
+export const NEEDS_UPGRADE =
+	'This novel was last used by an older Tsuzuki. Run "tsuzuki export" in its folder once to upgrade it; that spends nothing.';
+
+/**
+ * Opens (or creates) the database at `path`, which may be ":memory:". Creates
+ * the schema on first open, upgrades an older one, turns on WAL, foreign keys
+ * and a 5 s busy timeout, and throws if the file was written by a newer schema
+ * version. With `upgrade: false` (an open without the novel's lock) it writes
+ * nothing: a missing or older database throws `NEEDS_UPGRADE` instead.
+ */
+export function openStore(path: string, options: { upgrade?: boolean } = {}): Store {
+	const upgrade = options.upgrade ?? true;
+	let db: Database;
+	try {
+		db = new Database(path, { readwrite: true, create: upgrade, strict: true });
+	} catch (error) {
+		if (upgrade) throw error;
+		throw new Error(NEEDS_UPGRADE);
+	}
 	try {
 		// Wait up to 5 s for another process's write instead of failing with "database is locked".
 		db.run("PRAGMA busy_timeout = 5000");
 		db.run("PRAGMA journal_mode = WAL");
 		db.run("PRAGMA foreign_keys = ON");
-		db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-		const found = db
-			.query<{ value: string }, Bindings>("SELECT value FROM meta WHERE key = 'schema_version'")
-			.get({});
+		if (upgrade) {
+			db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+		}
+		const found = schemaVersion(db);
 		if (found && Number(found.value) > SCHEMA_VERSION) {
 			throw new Error(
 				`${path} has schema version ${found.value}; this Tsuzuki understands up to ${SCHEMA_VERSION}. Update Tsuzuki.`,
@@ -210,6 +240,7 @@ export function openStore(path: string): Store {
 		// An up-to-date database opens without writing, so status and export never wait on a run
 		// (a read transaction that upgrades to a write fails at once, busy timeout or not).
 		if (found?.value !== String(SCHEMA_VERSION)) {
+			if (!upgrade) throw new Error(NEEDS_UPGRADE);
 			const setMeta = db.query<unknown, Bindings>(
 				"INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value)",
 			);
@@ -239,6 +270,19 @@ export function openStore(path: string): Store {
 		throw error;
 	}
 	return createStore(db);
+}
+
+// The stored schema version, or null for a database without one (or without a meta table).
+function schemaVersion(db: Database): { value: string } | null {
+	const hasMeta = db
+		.query<{ found: number }, Bindings>(
+			"SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+		)
+		.get({});
+	if (!hasMeta) return null;
+	return db
+		.query<{ value: string }, Bindings>("SELECT value FROM meta WHERE key = 'schema_version'")
+		.get({});
 }
 
 /**
@@ -829,6 +873,28 @@ function createStore(db: Database): Store {
 			if (stored !== null && stored !== String(rawFrom)) bump("the holdout changed");
 			writeMeta("holdout_raw_from", String(rawFrom));
 		}),
+
+		recordFile: (file) =>
+			exec(
+				`INSERT OR REPLACE INTO managed_files (path, kind, run_id, raw_idx)
+				 VALUES ($path, $kind, $runId, $rawIdx)`,
+				{ path: file.path, kind: file.kind, runId: file.runId, rawIdx: file.rawIndex },
+			),
+
+		managedFiles: () =>
+			db
+				.query<ManagedRow, Bindings>("SELECT * FROM managed_files ORDER BY path")
+				.all({})
+				.map(
+					(row): ManagedFile => ({
+						path: row.path,
+						kind: row.kind,
+						runId: row.run_id,
+						rawIndex: row.raw_idx,
+					}),
+				),
+
+		forgetFile: (path) => exec("DELETE FROM managed_files WHERE path = $path", { path }),
 
 		getMeta,
 

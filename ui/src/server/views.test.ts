@@ -1,10 +1,11 @@
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Workspace } from "../../../src/core/store.ts";
 import type { EngineProvider } from "../../../src/engines/engine.ts";
 import { createEngine } from "../../../src/engines/factory.ts";
-import { openWorkspace } from "../../../src/store/index.ts";
+import { initWorkspace, NEEDS_UPGRADE, openWorkspace } from "../../../src/store/index.ts";
 import {
 	fakeEngines,
 	HOLDOUT,
@@ -159,6 +160,11 @@ describe("pipelineView through the pipeline", () => {
 				counts: { translated: RAW - HUMAN, flagged: 0, refused: 0, blocked: 0, pending: 0 },
 			},
 		});
+		// Fable 1: the Markdown chapter files are named with their folder.
+		expect(read(exportView).markdown).toEqual({
+			path: read((w) => w.paths.chaptersDir),
+			files: RAW - HUMAN,
+		});
 		const download = read(epubDownload);
 		if ("refused" in download) throw new Error(download.refused);
 		expect(Buffer.from(download.bytes).equals(readFileSync(read((w) => w.paths.epub)))).toBe(true);
@@ -239,7 +245,17 @@ describe("novelSummary", () => {
 		mkdirSync(join(root, "broken"));
 		writeFileSync(join(root, "broken", "tsuzuki.json"), "{ not json");
 		const summary = novelSummary("broken", root);
+		expect(summary.error).toStartWith("This folder's settings cannot be read: ");
 		expect(summary.error).toContain("tsuzuki.json");
+	});
+
+	test("a novel an older Tsuzuki last used says how to upgrade it, and nothing else", () => {
+		const old = initWorkspace(join(root, "old"), { title: "Old", author: null, sourceLang: "zh" });
+		old.close();
+		const db = new Database(join(root, "old", "tsuzuki.db"));
+		db.run("UPDATE meta SET value = '5' WHERE key = 'schema_version'");
+		db.close();
+		expect(novelSummary("old", root).error).toBe(NEEDS_UPGRADE);
 	});
 });
 

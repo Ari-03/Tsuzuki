@@ -1,5 +1,5 @@
-// Small helpers shared by align, learn and prepass, and the budget guard
-// for paid calls made outside the run controller.
+// Small helpers shared by align, learn and prepass, and what a request is
+// expected to cost.
 
 import { costUsd, type ModelId } from "../core/pricing.ts";
 import type { Store } from "../core/store.ts";
@@ -63,56 +63,27 @@ export function estimateUsd(
 	});
 }
 
-/** Thrown by a budget-guarded engine instead of starting a call the budget cannot cover. */
-export class BudgetReached extends Error {
-	constructor(
-		readonly spentUsd: number,
-		readonly budgetUsd: number,
-	) {
-		super(`Budget reached: $${spentUsd.toFixed(4)} of $${budgetUsd.toFixed(2)} spent`);
-	}
+/**
+ * What one request is expected to cost: all its prompt text as uncached
+ * input and a reply a quarter that long, at most `maxOutputTokens`. The run
+ * controller reserves 1.5 times this for a finishing call before it starts.
+ */
+export function requestCostUsd(request: EngineRequest): number {
+	return promptCostUsd(
+		request.model,
+		request.prefix.length + request.body.length,
+		request.maxOutputTokens,
+	);
 }
 
-/**
- * Wraps `engines` for paid calls the run controller does not dispatch (align
- * --verify, learn's style and voices calls, the eval judge). A call starts
- * only when the novel's recorded spend plus 1.5 times its estimate (all
- * prompt text as uncached input, a reply a quarter that long) stays within
- * `budgetUsd()`; otherwise it rejects with BudgetReached. Null means no
- * budget. Callers book each answered call in the ledger before the next one.
- */
-export function budgetGuard(
-	engines: EngineProvider,
-	store: Store,
-	budgetUsd: () => number | null,
-): EngineProvider {
-	const estimate = (request: EngineRequest) => {
-		const input = Math.ceil((request.prefix.length + request.body.length) / CHARS_PER_TOKEN);
-		return costUsd(request.model, {
-			...ZERO_USAGE,
-			inputUncached: input,
-			output: Math.min(request.maxOutputTokens, Math.ceil(input / 4)),
-		});
-	};
-	return (id) => {
-		const availability = engines(id);
-		if (availability.kind === "unavailable") return availability;
-		const { engine } = availability;
-		return {
-			kind: "ready",
-			engine: {
-				id: engine.id,
-				async complete(request, signal) {
-					const budget = budgetUsd();
-					const spent = store.totalSpendUsd();
-					if (budget !== null && spent + 1.5 * estimate(request) > budget) {
-						throw new BudgetReached(spent, budget);
-					}
-					return engine.complete(request, signal);
-				},
-			},
-		};
-	};
+/** `requestCostUsd` for a prompt of `promptChars` characters on `model`, before it is built. */
+export function promptCostUsd(model: ModelId, promptChars: number, maxOutputTokens: number) {
+	const input = Math.ceil(promptChars / CHARS_PER_TOKEN);
+	return costUsd(model, {
+		...ZERO_USAGE,
+		inputUncached: input,
+		output: Math.min(maxOutputTokens, Math.ceil(input / 4)),
+	});
 }
 
 /** The text of a run of chapters on one side, joined by blank lines. */

@@ -25,6 +25,7 @@ import {
 	STYLE_SCHEMA,
 	TERMS_SCHEMA,
 	VOICES_SCHEMA,
+	verifyStep,
 } from "./index.ts";
 import { chapter, LANGUAGES, oneToOneBook, runStep, tempWorkspace } from "./test-books.ts";
 
@@ -208,11 +209,18 @@ test("A25: align --verify blocks a group refused for minors and never sends its 
 		),
 	);
 	const verifies = () => fake.calls.filter((c) => c.json === SAME_SCHEMA && c.body.includes(last));
-	await align(workspace, { verify: { engines, runId: 1, signal }, overrides: [] });
+	// The check's jobs, one after another; the refused one blocks its group and pauses the run.
+	const check = async (runId: number) => {
+		align(workspace, { overrides: [] });
+		const step = verifyStep(workspace, engines, runId);
+		for (const job of step.jobs) await step.worker(job, signal).catch(() => undefined);
+		return step;
+	};
+	await check(1);
 	expect(verifies()).toHaveLength(1);
 	expect(workspace.store.getNotes(10)?.contentFlags.minorsInSexualContent).toBe(true);
 
-	const again = await align(workspace, { verify: { engines, runId: 2, signal }, overrides: [] });
+	const again = await check(2);
 	expect(verifies()).toHaveLength(1);
 	expect(again.skipped).toBe(1);
 });

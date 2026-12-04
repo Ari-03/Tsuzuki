@@ -94,9 +94,12 @@ function GlossaryPage() {
 		void navigate({ search: (prev) => ({ ...prev, ...change }), replace: true });
 	const { lock } = layout.useLoaderData();
 	const { activity } = useNovelEvents();
-	// The open dialog: the source of the term to change (an entry's id), or null for a new one.
-	// The entry itself is looked up in the released list on every render, never kept.
-	const [editing, setEditing] = useState<{ source: string | null } | null>(null);
+	// The open dialog: the source of the term to change (an entry's id) and its version as
+	// opened, or nulls for a new one. The entry itself is looked up in the released list on
+	// every render, never kept; a version that moved on means Learn rebuilt it (U56).
+	const [editing, setEditing] = useState<{ source: string | null; version: string | null } | null>(
+		null,
+	);
 	const edited =
 		editing?.source == null
 			? null
@@ -170,7 +173,7 @@ function GlossaryPage() {
 						blocked={blocked}
 						onEdit={(entry) => {
 							setNotice(null);
-							setEditing({ source: entry?.source ?? null });
+							setEditing({ source: entry?.source ?? null, version: entry?.version ?? null });
 						}}
 					/>
 				)}
@@ -182,9 +185,10 @@ function GlossaryPage() {
 			</Tabs>
 			{editing !== null && !gone && (
 				<GlossaryEditDialog
-					key={editing.source ?? ""}
+					key={`${editing.source ?? ""}:${edited?.version ?? ""}`}
 					novel={novel}
 					entry={edited}
+					changed={edited !== null && edited.version !== editing.version}
 					sourceLang={learned.sourceLang}
 					busy={busyText(activity?.kind === "run" ? activity : null, lockText(lock) !== null)}
 					onClose={() => setEditing(null)}

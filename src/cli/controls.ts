@@ -35,7 +35,8 @@ const ENTER = new Set(["\r", "\n"]);
 
 /**
  * Maps keys to controller calls: p pause, r resume, s stop (a second s
- * confirms while jobs are in flight or the step's paid `finish` runs), b then a dollar amount and Enter sets
+ * confirms while jobs are in flight or the step's paid `finish` runs, unless
+ * the run is paused, when nothing is sent), b then a dollar amount and Enter sets
  * the budget (Esc cancels), + and - change concurrency, Ctrl-C once pauses
  * and twice stops. Without a TTY, SIGINT once pauses and twice stops.
  * A budget the controller refuses (an amount below zero, or tsuzuki.json
@@ -124,8 +125,9 @@ export function attachControls(
 			case "r":
 				return controller.resume();
 			case "s": {
-				const { inFlight, finishing } = controller.snapshot();
-				if (inFlight === 0 && !finishing) return controller.stop();
+				const { inFlight, finishing, state } = controller.snapshot();
+				// A paused run's jobs and finishing calls are held before their next attempt: nothing to cut off.
+				if ((inFlight === 0 && !finishing) || state.kind === "paused") return controller.stop();
 				mode = { kind: "confirm-stop" };
 				return message(
 					finishing

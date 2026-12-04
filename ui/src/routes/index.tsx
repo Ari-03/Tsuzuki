@@ -67,9 +67,7 @@ function NovelCard({ novel }: { novel: Summary }) {
 		return (
 			<Card className="h-full border-brick/40">
 				<h2 className="font-serif text-ink text-xl">{novel.id}</h2>
-				<p className="mt-2 text-brick text-sm leading-relaxed">
-					This folder's settings cannot be read: {novel.error}
-				</p>
+				<p className="mt-2 text-brick text-sm leading-relaxed">{novel.error}</p>
 			</Card>
 		);
 	}

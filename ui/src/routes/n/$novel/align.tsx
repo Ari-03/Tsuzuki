@@ -2,12 +2,15 @@
 // and fan-translated chapters, low-confidence ones first; a fix by hand with a
 // four-number form; a reset after a confirmation; and the paid check of weak
 // pairs with the cheap model, confirmed first with the budget shown. Every
-// change goes through `saveAlignment`, a task holding the novel's lock.
+// free change goes through `saveAlignment`, a task holding the novel's lock;
+// the paid check is an `align` run, so the run panel shows its cost live,
+// with Pause and Stop, like every other run.
 
 import { createFileRoute, getRouteApi, Link, useRouter } from "@tanstack/react-router";
 import { type FormEvent, useState } from "react";
 import type { AlignmentGroup, ChapterRange } from "../../../../../src/core/types.ts";
 import { getAlignment, getSettings } from "../../../api/novel.ts";
+import { startRun } from "../../../api/runs.ts";
 import { saveAlignment } from "../../../api/tasks.ts";
 import { Badge, type BadgeTone } from "../../../components/badge.tsx";
 import { Button } from "../../../components/button.tsx";
@@ -91,19 +94,17 @@ function rowsFor(alignment: Alignment, filter: AlignFilter): Group[] {
 	}
 }
 
-// One call to the align task. Resolves with the server's answer, or the sentence of a refusal.
+// One call to the server: a save of the alignment, or the start of the paid check. Resolves
+// with the server's answer, or null after showing the sentence of a refusal.
 function useSave(novel: string) {
 	const router = useRouter();
 	const [pending, setPending] = useState<"fix" | "reset" | "verify" | "pair" | null>(null);
 	const [error, setError] = useState<string | null>(null);
-	const save = async (
-		kind: NonNullable<typeof pending>,
-		input: { overrides: Fix[]; reset: boolean; verify: boolean },
-	) => {
+	const act = async <T,>(kind: NonNullable<typeof pending>, send: () => Promise<T>) => {
 		setPending(kind);
 		setError(null);
 		try {
-			const result = await saveAlignment({ data: { novel, ...input } });
+			const result = await send();
 			await router.invalidate();
 			return result;
 		} catch (failure) {
@@ -113,7 +114,9 @@ function useSave(novel: string) {
 			setPending(null);
 		}
 	};
-	return { save, pending, error };
+	const save = (kind: "fix" | "reset" | "pair", input: { overrides: Fix[]; reset: boolean }) =>
+		act(kind, () => saveAlignment({ data: { novel, ...input } }));
+	return { act, save, pending, error };
 }
 
 function AlignPage() {
@@ -121,8 +124,10 @@ function AlignPage() {
 	const { show = "weak" } = Route.useSearch();
 	const { alignment, cheap } = Route.useLoaderData();
 	const { summary, lock } = layout.useLoaderData();
-	const { activity } = useNovelEvents();
-	const { save, pending, error } = useSave(novel);
+	const { activity, last } = useNovelEvents();
+	const { act, save, pending, error } = useSave(novel);
+	// The check this page started: its run, and how many pairs were checked before it.
+	const [check, setCheck] = useState<{ runId: number; before: number } | null>(null);
 	const [notice, setNotice] = useState<string | null>(null);
 	const [editing, setEditing] = useState<number | null>(null);
 	const [confirm, setConfirm] = useState<"verify" | "reset" | null>(null);
@@ -136,7 +141,8 @@ function AlignPage() {
 	const unpaired = alignment.groups.filter(isUnpaired).length;
 
 	async function saveFix(fix: Fix) {
-		const result = await save("fix", { overrides: [fix], reset: false, verify: false });
+		setCheck(null);
+		const result = await save("fix", { overrides: [fix], reset: false });
 		if (result) {
 			setEditing(null);
 			setNotice(fixSavedText(fix));
@@ -144,21 +150,26 @@ function AlignPage() {
 		return result !== null;
 	}
 
+	const verified = alignment.groups.filter((g) => g.method === "verified").length;
 	async function verify() {
 		setConfirm(null);
 		setNotice(null);
-		const before = alignment.groups.filter((g) => g.method === "verified").length;
-		const result = await save("verify", { overrides: [], reset: false, verify: true });
-		if (result?.verify) {
-			const after = result.alignment.groups.filter((g) => g.method === "verified").length;
-			setNotice(verifyResultText(result.verify, Math.max(0, after - before)));
-		}
+		const started = await act("verify", () =>
+			startRun({ data: { novel, request: { command: "align", overrides: [], reset: false } } }),
+		);
+		if (started?.kind === "run") setCheck({ runId: started.runId, before: verified });
 	}
+	// Once that run has ended, how it went; the page's data is reloaded on the end.
+	const checked =
+		check !== null && last?.runId === check.runId
+			? verifyResultText(last, Math.max(0, verified - check.before))
+			: null;
 
 	async function reset() {
 		setConfirm(null);
 		setNotice(null);
-		const result = await save("reset", { overrides: [], reset: true, verify: false });
+		setCheck(null);
+		const result = await save("reset", { overrides: [], reset: true });
 		if (result) setNotice("The chapters are paired again from scratch.");
 	}
 
@@ -174,7 +185,7 @@ function AlignPage() {
 						<Button
 							variant="primary"
 							disabled={locked}
-							onClick={() => void save("pair", { overrides: [], reset: false, verify: false })}
+							onClick={() => void save("pair", { overrides: [], reset: false })}
 						>
 							{pending === "pair" ? "Pairing…" : "Pair the chapters"}
 						</Button>
@@ -236,7 +247,7 @@ function AlignPage() {
 					</nav>
 					<div className="flex flex-wrap gap-2">
 						<Button disabled={locked} onClick={() => setConfirm("verify")}>
-							{pending === "verify" ? "Checking…" : "Check weak pairs…"}
+							{pending === "verify" ? "Starting…" : "Check weak pairs…"}
 						</Button>
 						<Button variant="quiet" disabled={locked} onClick={() => setConfirm("reset")}>
 							{pending === "reset" ? "Resetting…" : "Reset…"}
@@ -244,17 +255,12 @@ function AlignPage() {
 					</div>
 				</div>
 				{blocked && <p className="mt-3 text-muted text-sm">{blocked}</p>}
-				{pending === "verify" && (
-					<p className="mt-3 text-ink-soft text-sm">
-						Checking with the cheap model. You can stop it in the panel above.
-					</p>
-				)}
-				{notice && (
+				{(notice ?? checked) && (
 					<p
 						role="status"
 						className="mt-4 rounded-md bg-moss-soft px-4 py-3 text-ink text-sm leading-relaxed"
 					>
-						{notice}
+						{notice ?? checked}
 					</p>
 				)}
 				{error && <Problem text={error} />}

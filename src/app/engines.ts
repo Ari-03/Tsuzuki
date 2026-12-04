@@ -5,7 +5,7 @@
 import type { Workspace } from "../core/store.ts";
 import type { EngineId, ModelChoice } from "../core/types.ts";
 import type { EngineProvider } from "../engines/engine.ts";
-import { clearanceGate } from "../engines/gate.ts";
+import { type BeforeAttempt, clearanceGate } from "../engines/gate.ts";
 
 /** Meta key set on a novel folder the first time an engine is called with TSUZUKI_ENGINE=fake. */
 export const FAKE_ENGINE_META_KEY = "fake_engine_used";
@@ -63,10 +63,16 @@ export function markFakeUse(
  * same gate. Nothing else may hand a provider to a step that sends. Throws
  * without the fake engine in a folder the fake engine was used in, so commands
  * that send nothing (export, import, align without --verify) still work there.
+ * `beforeAttempt` is the run controller's hook (`driveStep`), which the gate
+ * awaits before each attempt.
  */
-export function workspaceEngines(engines: EngineProvider, workspace: Workspace): EngineProvider {
+export function workspaceEngines(
+	engines: EngineProvider,
+	workspace: Workspace,
+	beforeAttempt?: BeforeAttempt,
+): EngineProvider {
 	guardFakeMarker(workspace);
-	return markFakeUse(workspace, clearanceGate(engines, workspace.store));
+	return markFakeUse(workspace, clearanceGate(engines, workspace.store, undefined, beforeAttempt));
 }
 
 /** What to do when an engine is missing, by engine. */

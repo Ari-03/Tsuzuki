@@ -1,25 +1,30 @@
 // The align stage: deterministic chapter pairing, manual overrides and the
-// optional model check of weak groups (ARCHITECTURE section 4).
+// optional model check of weak groups, run as a step through the run
+// controller (ARCHITECTURE section 4).
 
+import type { Job, Step } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
 import type { AlignmentGroup, ChapterRange } from "../core/types.ts";
 import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
-import { EngineError, type EngineProvider, type EngineResult } from "../engines/engine.ts";
+import type { EngineProvider, EngineResult } from "../engines/engine.ts";
 import { alignChapters } from "../text/index.ts";
 import { contentCheck } from "./prepass.ts";
 import { isSameReply, SAME_SCHEMA } from "./schemas.ts";
 import {
-	BudgetReached,
+	DEFAULT_LENGTH_RATIO,
 	engineFor,
+	estimateUsd,
 	isClean,
 	isPaired,
 	isSendable,
 	LANGUAGE,
+	type Paired,
 	rangeLabel,
 	rangeText,
+	requestCostUsd,
 } from "./shared.ts";
 
-/** Groups below this confidence are listed for review and checked by `--verify`. */
+/** Groups below this confidence are listed for review and checked by the pair check (`--verify`). */
 export const WEAK_CONFIDENCE = 0.6;
 const MAX_VERIFIED = 30;
 const VERIFIED_CONFIDENCE = 0.9;
@@ -28,52 +33,32 @@ const EXCERPT_CHARS = 600;
 /** A hand-set group from `align --set raw:112=human:118-119`. */
 export type AlignOverride = { raw: ChapterRange; human: ChapterRange };
 
-/**
- * What `align` needs beyond the workspace. `verify: null` makes no model calls.
- * `reset` drops the saved manual and verified groups instead of keeping them.
- */
-export type AlignOptions = {
-	verify: { engines: EngineProvider; runId: number; signal: AbortSignal } | null;
-	overrides: AlignOverride[];
-	reset?: boolean;
-};
+/** What `align` needs beyond the workspace. `reset` drops the saved manual and verified groups instead of keeping them. */
+export type AlignOptions = { overrides: AlignOverride[]; reset?: boolean };
 
 /**
- * Aligns the imported chapters and saves the result. Saved `manual` groups
- * and the new overrides are resolved first, the new ones winning where they
- * overlap, so a dropped manual group gives its chapters back to the automatic
- * alignment; each winner then replaces every automatic group it overlaps and
- * is marked `manual`. A
- * recomputed group with the same ranges as a saved `verified` one stays
- * verified, so `--verify` does not pay for it again. The alignment is saved
- * before `verify` builds anything to send, so changed ranges raise the
- * generation first and the checks carry nothing learned through the old
- * pairing; the verified marks are saved after. With `verify`, the cheap model
- * checks the weakest groups (at most 30) and the last paired group: a yes
- * marks a group `verified` with confidence at least 0.9; a no leaves it, and
- * it stays in `weak`. `firstUntranslatedRaw` is the raw chapter after the last
- * group that has a human side, where translation starts. A check the
- * budget cannot cover (BudgetReached from a `budgetGuard` provider) ends
- * verifying: the rest stay unchecked, counted in `unverified`, and the
- * alignment is still saved; so does a `clearance-changed` error, which
- * follows a refusal naming minors (the gate flagged that group's raw
- * chapters); `stoppedBy` is the error that ended it. Before its call, a group's raw chapters without notes get the
- * content check; a group that is not sendable then (section 10) is never
- * sent, is counted in `skipped` and stays as it is.
+ * The saved alignment, its weak groups (automatic, below 0.6 or answered "no"
+ * by the pair check) and `firstUntranslatedRaw`, the raw chapter after the
+ * last group that has a human side, where translation starts.
  */
-export async function align(
-	workspace: Workspace,
-	options: AlignOptions,
-): Promise<{
+export type AlignSummary = {
 	groups: AlignmentGroup[];
 	weak: AlignmentGroup[];
 	firstUntranslatedRaw: number;
-	unverified: number;
-	stoppedBy: BudgetReached | EngineError | null;
-	skipped: number;
-}> {
-	const { store, config } = workspace;
-	const engine = options.verify ? engineFor(options.verify.engines, config.cheap) : null;
+};
+
+/**
+ * Aligns the imported chapters and saves the result, free of charge. Saved
+ * `manual` groups and the new overrides are resolved first, the new ones
+ * winning where they overlap, so a dropped manual group gives its chapters
+ * back to the automatic alignment; each winner then replaces every automatic
+ * group it overlaps and is marked `manual`. A recomputed group with the same
+ * ranges as a saved `verified` one stays verified, so the pair check does not
+ * pay for it again. Changed ranges raise the generation as they are saved, so
+ * a later pair check carries nothing learned through the old pairing.
+ */
+export function align(workspace: Workspace, options: AlignOptions): AlignSummary {
+	const { store } = workspace;
 	const counts = { raw: store.chapterCount("raw"), human: store.chapterCount("human") };
 	// A reimport clears the saved alignment, so saved groups always fit the current chapters.
 	const saved = options.reset ? [] : store.getAlignment();
@@ -100,98 +85,149 @@ export async function align(
 			? (verifiedBefore.find((v) => sameRange(v.raw, g.raw) && sameRange(v.human, g.human)) ?? g)
 			: g,
 	);
-
-	// Changed ranges are committed (raising the generation) before anything is built to send,
-	// so nothing learned through the old pairing goes out with a verify call.
 	store.saveAlignment(groups);
-	const rejected = new Set<AlignmentGroup>();
-	let unverified = 0;
-	let stoppedBy: BudgetReached | EngineError | null = null;
-	let skipped = 0;
-	if (options.verify && engine) {
-		const { runId, signal } = options.verify;
-		const generation = store.clearance();
-		const check = contentCheck(workspace, engine, runId, generation);
-		// Known not sendable from notes already stored; unchecked groups stay candidates.
-		const knownBlocked = (range: ChapterRange) =>
-			store.listNotes(range).some((notes) => !isClean(notes));
-		const paired = groups.filter(isPaired).filter((g) => g.method === "auto");
-		const low = paired.filter((g) => g.confidence < WEAK_CONFIDENCE);
-		const last = groups.filter(isPaired).at(-1);
-		const candidates = new Set(last?.method === "auto" ? [...low, last] : low);
-		const blocked = [...candidates].filter((g) => knownBlocked(g.raw));
-		skipped = blocked.length;
-		const weakest = low
-			.filter((g) => !blocked.includes(g))
-			.sort((a, b) => a.confidence - b.confidence)
-			.slice(0, MAX_VERIFIED);
-		const toCheck = [
-			...new Set(last?.method === "auto" && !blocked.includes(last) ? [...weakest, last] : weakest),
-		];
-		for (const [i, group] of toCheck.entries()) {
-			let result: EngineResult;
-			try {
-				await check.checkRange(group.raw, signal);
-				// Read after the checks: a chapter may be flagged, refused, or flagged by a concurrent job.
-				if (!isSendable(store, group.raw)) {
-					skipped += 1;
-					continue;
-				}
-				result = await engine.complete(
-					requestFor(config.cheap, {
-						purpose: "align",
-						prefix: verifyInstructions(LANGUAGE[config.book.sourceLang]),
-						body: [
-							excerpt(
-								`Source chapters ${rangeLabel(group.raw)}`,
-								rangeText(store, "raw", group.raw),
-							),
-							excerpt(
-								`Translation chapters ${rangeLabel(group.human)}`,
-								rangeText(store, "human", group.human),
-							),
-						].join("\n\n"),
-						json: SAME_SCHEMA,
-						maxOutputTokens: config.maxOutputTokens,
-						cacheTtl: config.cacheTtl,
-						generation,
-						// The human excerpt is cleared by the whole raw range, so it is all a subject.
-						subjects: [group.raw],
-					}),
-					signal,
-				);
-			} catch (error) {
-				// A minors refusal raised the generation: nothing more is sent, the alignment is saved.
-				const stopped =
-					error instanceof BudgetReached ||
-					(error instanceof EngineError && error.kind === "clearance-changed");
-				if (!stopped) throw error;
-				stoppedBy = error;
-				unverified = toCheck.length - i;
-				break;
-			}
-			store.addLedger([ledgerEntry(result, { runId, purpose: "align", rawIndex: group.raw.from })]);
-			if (sameEvents(result)) {
-				const verified: AlignmentGroup = {
-					...group,
-					method: "verified",
-					confidence: Math.max(group.confidence, VERIFIED_CONFIDENCE),
-				};
-				groups = groups.map((g) => (g === group ? verified : g));
-			} else {
-				rejected.add(group);
-			}
-		}
-		// Same ranges, so this save only records the verified marks and raises nothing.
-		store.saveAlignment(groups);
-	}
+	return summarize(groups, new Set());
+}
 
+// The summary of `groups`, where `rejected` holds the first raw chapter of each group the check said no to.
+function summarize(groups: AlignmentGroup[], rejected: Set<number>): AlignSummary {
 	const weak = groups.filter(
-		(g) => g.method === "auto" && (g.confidence < WEAK_CONFIDENCE || rejected.has(g)),
+		(g) =>
+			g.method === "auto" &&
+			(g.confidence < WEAK_CONFIDENCE || (g.raw !== null && rejected.has(g.raw.from))),
 	);
 	const lastRaw = Math.max(0, ...groups.filter(isPaired).map((g) => g.raw.to));
-	return { groups, weak, firstUntranslatedRaw: lastRaw + 1, unverified, stoppedBy, skipped };
+	return { groups, weak, firstUntranslatedRaw: lastRaw + 1 };
 }
+
+/**
+ * The pair check (`align --verify`) as a run step, over the alignment `align`
+ * saved: the cheap model checks the weakest automatic groups (at most 30) and
+ * the last paired group when it is automatic, one job each. A group a stored
+ * note already blocks is no job and counts in `skipped`. A job first runs the
+ * content check on the group's raw chapters without notes; a group that is
+ * not sendable then (section 10) is never sent, is `blocked`, counts in
+ * `skipped` and stays as it is. Otherwise it asks whether the excerpts tell
+ * the same events: a yes saves the group `verified` with confidence at least
+ * 0.9 (same ranges, so the generation does not move) and the job is `done`; a
+ * no leaves it, and it stays weak in `summary()`, and the job is `flagged`. A
+ * reply that is not a clean `{ same }` counts as a no. Every request carries
+ * the generation read when the step is built, so the gate stops the run once
+ * a refusal naming minors flags a chapter. Throws when the cheap engine is
+ * unavailable.
+ */
+export function verifyStep(
+	workspace: Workspace,
+	engines: EngineProvider,
+	runId: number,
+): Step<Job> & { skipped: number; summary: () => AlignSummary } {
+	const { store, config } = workspace;
+	const engine = engineFor(engines, config.cheap);
+	const generation = store.clearance();
+	const check = contentCheck(workspace, engine, runId, generation);
+	const groups = store.getAlignment();
+	// Known not sendable from notes already stored; unchecked groups stay candidates.
+	const knownBlocked = (range: ChapterRange) =>
+		store.listNotes(range).some((notes) => !isClean(notes));
+	const paired = groups.filter(isPaired);
+	const low = paired.filter((g) => g.method === "auto" && g.confidence < WEAK_CONFIDENCE);
+	const last = paired.at(-1);
+	const candidates = [...new Set(last?.method === "auto" ? [...low, last] : low)];
+	const blocked = candidates.filter((g) => knownBlocked(g.raw));
+	const weakest = low
+		.filter((g) => !blocked.includes(g))
+		.sort((a, b) => a.confidence - b.confidence)
+		.slice(0, MAX_VERIFIED);
+	const toCheck = [
+		...new Set(last?.method === "auto" && !blocked.includes(last) ? [...weakest, last] : weakest),
+	];
+	let skipped = blocked.length;
+	const rejected = new Set<number>();
+
+	const requestOf = (group: Paired) =>
+		requestFor(config.cheap, {
+			purpose: "align",
+			prefix: verifyInstructions(LANGUAGE[config.book.sourceLang]),
+			body: [
+				excerpt(`Source chapters ${rangeLabel(group.raw)}`, rangeText(store, "raw", group.raw)),
+				excerpt(
+					`Translation chapters ${rangeLabel(group.human)}`,
+					rangeText(store, "human", group.human),
+				),
+			].join("\n\n"),
+			json: SAME_SCHEMA,
+			maxOutputTokens: config.maxOutputTokens,
+			cacheTtl: config.cacheTtl,
+			generation,
+			// The human excerpt is cleared by the whole raw range, so it is all a subject.
+			subjects: [group.raw],
+		});
+	const charsOf = new Map(store.listChapters("raw").map((c) => [c.index, c.charCount]));
+	const lengthRatio = workspace.loadLearned()?.lengthRatio ?? DEFAULT_LENGTH_RATIO;
+	const jobs = toCheck.map((group) => {
+		const checks = rangeOf(group.raw)
+			.filter((index) => store.getNotes(index) === null)
+			.reduce(
+				(sum, index) =>
+					sum +
+					estimateUsd(config.cheap.model, {
+						prefixChars: check.prefixChars,
+						sourceChars: charsOf.get(index) ?? 0,
+						lengthRatio,
+					}),
+				0,
+			);
+		return {
+			id: `align:${group.raw.from}`,
+			label: `raw ${rangeLabel(group.raw)} = human ${rangeLabel(group.human)}`,
+			estimateUsd: checks + requestCostUsd(requestOf(group)),
+			group,
+		};
+	});
+	const groupOf = new Map(jobs.map((job) => [job.id, job.group]));
+
+	return {
+		jobs: jobs.map(({ group: _, ...job }) => job),
+		primeFirst: false,
+		get skipped() {
+			return skipped;
+		},
+		summary: () => summarize(store.getAlignment(), rejected),
+		worker: async (job, signal) => {
+			const group = groupOf.get(job.id);
+			if (!group) throw new Error(`Unknown align job ${job.id}`);
+			const checked = await check.checkRange(group.raw, signal);
+			// Read after the checks: a chapter may be flagged, refused, or flagged by a concurrent job.
+			if (!isSendable(store, group.raw)) {
+				skipped += 1;
+				return { ...checked, mark: "blocked" };
+			}
+			const result = await engine.complete(requestOf(group), signal);
+			store.addLedger([ledgerEntry(result, { runId, purpose: "align", rawIndex: group.raw.from })]);
+			const spent = {
+				costUsd: checked.costUsd + result.costUsd,
+				costIsEstimate: checked.costIsEstimate || result.costIsEstimate,
+			};
+			if (!sameEvents(result)) {
+				rejected.add(group.raw.from);
+				return { ...spent, mark: "flagged" };
+			}
+			const verified: AlignmentGroup = {
+				...group,
+				method: "verified",
+				confidence: Math.max(group.confidence, VERIFIED_CONFIDENCE),
+			};
+			// Same ranges, so this save only records the verified mark and raises nothing.
+			const same = (g: AlignmentGroup) =>
+				sameRange(g.raw, group.raw) && sameRange(g.human, group.human);
+			store.saveAlignment(store.getAlignment().map((g) => (same(g) ? verified : g)));
+			return { ...spent, mark: "done" };
+		},
+	};
+}
+
+const rangeOf = (range: ChapterRange) =>
+	Array.from({ length: range.to - range.from + 1 }, (_, i) => range.from + i);
 
 // A reply that is not a clean `{ same }` counts as "not confirmed"; the call is already in the ledger.
 function sameEvents(result: EngineResult): boolean {

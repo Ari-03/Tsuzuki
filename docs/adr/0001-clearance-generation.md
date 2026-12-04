@@ -117,7 +117,7 @@ In the upgrade transaction:
 - `meta.clearance_generation` is set to 1, with reason `this novel folder was last used by an older Tsuzuki`. `meta.learned_generation` is absent.
 - `learn:terms:%` meta rows are deleted. `learn:reply:%` and `eval-judge:%` rows are keyed by prompt hash and stay.
 
-Every existing stamp is NULL, so every existing artifact is stale. Flags are kept, so no chapter loses its block. The owner runs `learn` and `prepass` once. Old `basis` fields in `learned/*.json` and in `detail_json` are ignored on read and dropped at the next write. `learned/style-basis.json` is removed by the next `saveLearned`. No owner data exists yet, so this costs nothing in practice.
+Every existing stamp is NULL, so every existing artifact is stale. Flags are kept, so no chapter loses its block. The owner runs `learn` and `prepass` once. Old `basis` fields in `learned/*.json` and in `detail_json` are ignored on read and dropped at the next write. `learned/style-basis.json` is ignored and left in place (round 5: Tsuzuki deletes only files it recorded writing, [ADR 0002](0002-release-and-publish.md)). No owner data exists yet, so this costs nothing in practice.
 
 ## What gets deleted
 
