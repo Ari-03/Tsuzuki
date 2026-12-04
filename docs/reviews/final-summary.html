@@ -1,0 +1,136 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: var(--font-sans); color: var(--foreground); line-height: 1.5; font-size: 14px; }
+  h2 { font-size: 15px; margin: 26px 0 10px; }
+  p { margin: 6px 0; }
+  .muted { color: var(--muted-foreground); }
+  .small { font-size: 12.5px; }
+  code { font-family: var(--font-mono); font-size: 12.5px; background: var(--code-background); padding: 1px 4px; border-radius: 4px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+  .lead .big { font-size: 16.5px; font-weight: 600; margin: 0 0 6px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 10px; }
+  @media (max-width: 560px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+  .stat .n { font-size: 21px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat .l { font-size: 12px; color: var(--muted-foreground); }
+  .flow { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+  @media (max-width: 620px) { .flow { grid-template-columns: repeat(2, 1fr); } }
+  .step { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; background: var(--card); }
+  .step .h { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--primary); }
+  .step .d { font-size: 12px; color: var(--muted-foreground); margin-top: 4px; }
+  .timeline { display: grid; gap: 6px; }
+  .row { display: grid; grid-template-columns: 150px 1fr; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+  @media (max-width: 520px) { .row { grid-template-columns: 1fr; gap: 2px; } }
+  .row .who { font-weight: 600; font-size: 13px; }
+  .row .who span { display: block; font-weight: 400; font-size: 11.5px; color: var(--muted-foreground); }
+  .row .what { font-size: 13px; }
+  .bars { display: grid; gap: 5px; margin-top: 8px; }
+  .bar { display: grid; grid-template-columns: 74px 1fr 30px; align-items: center; gap: 8px; font-size: 12px; }
+  .bar .track { height: 12px; background: color-mix(in srgb, var(--border) 60%, transparent); border-radius: 3px; overflow: hidden; }
+  .bar .fill { height: 100%; background: var(--chart-1); border-radius: 3px; }
+  .bar .v { font-variant-numeric: tabular-nums; color: var(--muted-foreground); text-align: right; }
+  pre { margin: 0; font-family: var(--font-mono); font-size: 12px; line-height: 1.6; background: var(--code-background); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; overflow-x: auto; }
+  .c { color: var(--muted-foreground); }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 560px) { .two { grid-template-columns: 1fr; } }
+  ul { margin: 6px 0; padding-left: 18px; }
+  li { margin: 4px 0; }
+  .badge { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted-foreground); }
+  .q { border-left: 3px solid var(--warning); padding: 2px 0 2px 12px; margin: 10px 0; }
+  .q b { display: block; font-size: 13px; }
+  .q span { font-size: 12.5px; color: var(--muted-foreground); }
+</style>
+</head>
+<body>
+
+<div class="card lead">
+  <p class="big">Tsuzuki is built, reviewed and ready for its first run with real API keys.</p>
+  <p class="small">It's a command-line tool. It reads the fan translation you have, learns its names, tone and character voices, then translates the remaining raw chapters with Claude or OpenAI, using the API credit your plans include. Fable 5.2 checked it against your requirements and called it <b>ready</b>. Gemini 4 Neon checked it against what you asked for and said it <b>matches</b>. Everything is committed on <code>main</code> in <code>~/Code/Personal/Tsuzuki</code>. It has no remote and nothing is pushed.</p>
+  <div class="stats">
+    <div class="card stat"><div class="n">382</div><div class="l">tests pass · 2 smoke tests skipped · 0 fail</div></div>
+    <div class="card stat"><div class="n">5</div><div class="l">Astra review rounds, plus checks by Fable and Neon</div></div>
+    <div class="card stat"><div class="n">2</div><div class="l">providers, each usable alone</div></div>
+    <div class="card stat"><div class="n">0</div><div class="l">real API calls made so far (no keys yet)</div></div>
+  </div>
+</div>
+
+<h2>What it does</h2>
+<div class="flow">
+  <div class="step"><div class="h">import</div><div class="d">Raw and fan translation, from an EPUB or a folder of .txt, .md or .html files</div></div>
+  <div class="step"><div class="h">align</div><div class="d">Pairs raw chapters with translated ones, including split and merged chapters</div></div>
+  <div class="step"><div class="h">learn</div><div class="d">Glossary, style guide, example passages and character voices; keeps the last chapters back for a test</div></div>
+  <div class="step"><div class="h">prepass</div><div class="d">A cheap model writes a summary of each raw chapter, lists its names and runs the safety check</div></div>
+  <div class="step"><div class="h">translate</div><div class="d">Live cost display, <code>p</code> to pause, <code>s</code> to stop, a budget cap; each chapter is saved as it finishes</div></div>
+  <div class="step"><div class="h">export</div><div class="d">Markdown per chapter and an EPUB, fan translation first</div></div>
+</div>
+<p class="small muted" style="margin-top:8px">Use <code>tsuzuki eval</code> before a full run. It translates the held-back test chapters without showing the model the human version, then writes a report comparing them with the human translation and giving the real cost per chapter. The plain-language guide is in <code>docs/OVERVIEW.md</code>.</p>
+
+<h2>How the team got here</h2>
+<div class="timeline">
+  <div class="row"><div class="who">Fable 5.2<span>architect</span></div><div class="what">Wrote the architecture, the work packages and the acceptance list. Later, when patching kept failing, replaced the safety design (ADR 0001).</div></div>
+  <div class="row"><div class="who">Opus 5.5<span>builders</span></div><div class="what">Built every module. In each fix round they added a test that reproduced the problem, adversarial checkers tried to break the fix, and an integrator committed it.</div></div>
+  <div class="row"><div class="who">GPT-6.2 Astra<span>review loop</span></div><div class="what">Five rounds. Most findings were ways content from a chapter flagged for minors could still be sent somewhere. Patch-by-patch fixes didn't hold, so after round 4 the safety design was replaced. Round 5 confirmed all eight round-4 findings were fixed.
+    <div class="bars">
+      <div class="bar"><span>Round 1</span><div class="track"><div class="fill" style="width:100%"></div></div><span class="v">13</span></div>
+      <div class="bar"><span>Round 2</span><div class="track"><div class="fill" style="width:31%"></div></div><span class="v">4</span></div>
+      <div class="bar"><span>Round 3</span><div class="track"><div class="fill" style="width:46%"></div></div><span class="v">6</span></div>
+      <div class="bar"><span>Round 4</span><div class="track"><div class="fill" style="width:62%"></div></div><span class="v">8</span></div>
+      <div class="bar"><span>Round 5</span><div class="track"><div class="fill" style="width:69%"></div></div><span class="v">9</span></div>
+    </div>
+    <p class="small muted">Open or new findings in each round. All were fixed except four, which were declined with reasons and are listed as known limits.</p>
+  </div></div>
+  <div class="row"><div class="who">Fable 5.2<span>acceptance check</span></div><div class="what">Ran the whole pipeline from the real CLI: OpenAI only, Claude only, EPUB and folder input, pause/resume/stop, the budget cap. Verdict: <b>ready</b>. Its three should-fix items are fixed: <code>init --provider</code>, <code>translate --retry-refused</code>, and <code>export --with-human</code> now remembered.</div></div>
+  <div class="row"><div class="who">Gemini 4 Neon<span>final check</span></div><div class="what">Verdict: <b>matches</b> what you asked for. It found one bug in the no-key demo, now fixed, and wrote the plain-language guide.</div></div>
+</div>
+
+<h2>Your first run</h2>
+<pre><span class="c"># 1. Link your API credit (once, in a browser)</span>
+<span class="c">#    Claude: claude.ai → Settings → Billing → API credits → link a Console org</span>
+<span class="c">#    OpenAI: an API org with the same email as ChatGPT Pro</span>
+<span class="c">#    Set a monthly spending limit in each. Leave auto-reload off.</span>
+
+<span class="c"># 2. Install (in ~/Code/Personal/Tsuzuki)</span>
+bun install &amp;&amp; bun link
+
+<span class="c"># 3. Prove the keys work (one tiny call per provider)</span>
+export ANTHROPIC_API_KEY=…   <span class="c"># and/or OPENAI_API_KEY=…</span>
+TSUZUKI_SMOKE=1 bun test tests/smoke
+
+<span class="c"># 4. A real novel, small first</span>
+<span class="c"># only have OpenAI? add --provider openai</span>
+tsuzuki init ~/novels/my-novel --lang zh --title "My Novel"
+cd ~/novels/my-novel
+tsuzuki import --raw ~/raws/novel.epub --human ~/fan-tl/
+tsuzuki align --show
+tsuzuki learn &amp;&amp; tsuzuki prepass
+tsuzuki eval --budget 10                  <span class="c"># read eval/report-1.md</span>
+tsuzuki translate --limit 5 --budget 10   <span class="c"># watch the cost; try p / r / s</span>
+tsuzuki export --with-human               <span class="c"># read those 5 chapters</span>
+tsuzuki translate --budget 60             <span class="c"># the rest</span></pre>
+<p class="small muted" style="margin-top:6px">To try it with no keys first, put <code>TSUZUKI_ENGINE=fake</code> in front of each command in a throwaway folder. The text it produces is made up and it costs $0. If a run ever pauses with "What was learned is out of date", run <code>tsuzuki learn</code>, then <code>tsuzuki prepass</code>, then the same command again.</p>
+
+<h2>Three decisions for you</h2>
+<div class="q"><b>1. When Claude refuses a chapter citing minors, should it also block the context sent with it?</b><span>Today only that chapter is blocked. The neighbouring chapters and example passages sent with it each passed their own safety check. Blocking them too would cost several clean chapters every time this happens. Astra rated this a blocker, and I declined it until you decide.</span></div>
+<div class="q"><b>2. Should it rebuild automatically instead of pausing?</b><span>This is Fable's biggest simplification. When a chapter is flagged mid-run, or you fix an alignment, translation pauses and asks you to run <code>tsuzuki learn</code> and then <code>tsuzuki prepass</code>. In testing both cost $0, so translate could just run them itself.</span></div>
+<div class="q"><b>3. Should the surface be trimmed?</b><span><code>align --verify</code>, <code>eval --judge</code> and most of the settings in <code>tsuzuki.json</code> are things you never asked for. They could go if you don't use them.</span></div>
+
+<h2>Known limits</h2>
+<div class="two">
+  <div class="card"><div class="badge">Not tested yet</div><ul class="small">
+    <li>No real API call has been made, so the cost per chapter is still an estimate until <code>eval</code> measures it.</li>
+    <li>The EPUB has well-formed files that re-import cleanly, but hasn't been through <code>epubcheck</code>, the official EPUB validator.</li>
+  </ul></div>
+  <div class="card"><div class="badge">Not in v1</div><ul class="small">
+    <li>Half-price batch mode and OpenAI's discounted background mode.</li>
+    <li>The engine that runs on your Claude subscription via the Agent SDK.</li>
+    <li>A refusal that doesn't give a reason isn't treated as a minors refusal.</li>
+    <li>If a chapter pairing is wrong, the fan translation's text is only as safe as that pairing, since it's cleared through its own raw chapter.</li>
+  </ul></div>
+</div>
+<p class="small muted" style="margin-top:10px">Test folders made with the fake engine are still in the session scratchpad. Each holds a small SQLite file of made-up data. I left them in place rather than delete anything.</p>
+
+</body>
+</html>
