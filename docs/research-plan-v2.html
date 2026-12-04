@@ -1,0 +1,148 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: var(--font-sans); color: var(--foreground); line-height: 1.5; font-size: 14px; }
+  h2 { font-size: 15px; margin: 28px 0 10px; }
+  h2:first-child { margin-top: 0; }
+  p { margin: 6px 0; }
+  .muted { color: var(--muted-foreground); }
+  .small { font-size: 12.5px; }
+  code { font-family: var(--font-mono); font-size: 12.5px; background: var(--code-background); padding: 1px 4px; border-radius: 4px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+  .lead .big { font-size: 16.5px; font-weight: 600; margin: 0 0 6px; }
+
+  .tbl { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 560px; }
+  th, td { text-align: left; vertical-align: top; padding: 8px 8px; border-bottom: 1px solid var(--border); }
+  th { font-weight: 600; color: var(--muted-foreground); font-size: 11.5px; }
+  td:first-child { font-weight: 600; white-space: nowrap; }
+  .y { color: var(--success); font-weight: 600; }
+  .n { color: var(--destructive); font-weight: 600; }
+  .m { color: var(--warning); font-weight: 600; }
+  tr.pick td { background: color-mix(in srgb, var(--success) 8%, transparent); }
+
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  @media (max-width: 560px) { .stats { grid-template-columns: 1fr; } }
+  .stat .n2 { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat .l { font-size: 12px; color: var(--muted-foreground); }
+
+  /* architecture */
+  .arch { display: grid; gap: 8px; }
+  .lane { display: grid; grid-template-columns: 1fr; gap: 8px; }
+  .box { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; background: var(--card); }
+  .box .h { font-weight: 600; font-size: 13px; }
+  .box .d { font-size: 12px; color: var(--muted-foreground); }
+  .arrow { text-align: center; color: var(--muted-foreground); font-size: 13px; line-height: 1; }
+  .engines { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  @media (max-width: 560px) { .engines { grid-template-columns: 1fr; } }
+  .box.primary { border-color: var(--primary); }
+  .box.opt { border-style: dashed; }
+  .side { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  @media (max-width: 560px) { .side { grid-template-columns: 1fr; } }
+
+  pre { margin: 0; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; background: var(--code-background); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; overflow-x: auto; }
+  .k { color: var(--chart-2); } .s { color: var(--chart-3); } .c { color: var(--muted-foreground); }
+  .term .ok { color: var(--success); } .term .dim { color: var(--muted-foreground); } .term .hl { color: var(--chart-1); }
+
+  ul, ol { margin: 6px 0; padding-left: 20px; }
+  li { margin: 4px 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 560px) { .two { grid-template-columns: 1fr; } }
+  .badge { font-size: 11px; font-weight: 600; color: var(--muted-foreground); text-transform: uppercase; letter-spacing: .04em; }
+</style>
+</head>
+<body>
+
+<div class="card lead">
+  <p class="big">The Agent SDK works on your plan, but you don't need it. Both plans already include $200 a month of API credit.</p>
+  <p class="small">Claude Ultra and ChatGPT Pro 200 each come with <b>$200 of API credit every month</b>, separate from your chat and coding usage. You just have to link it once in a browser. The API is the officially supported route for automation. It gives an exact dollar meter, a hard spending limit and a half-price bulk mode, and it doesn't touch your weekly Claude Code or Codex allowance.</p>
+</div>
+
+<h2>The four ways to run it</h2>
+<div class="tbl">
+<table>
+  <tr><th>Engine</th><th>Allowed for this?</th><th>Real $ meter</th><th>Bulk discount</th><th>Hard spending limit</th><th>Uses up your coding allowance</th></tr>
+  <tr class="pick"><td>Claude API<br><span class="muted small">Ultra credit</span></td><td class="y">Yes, the recommended route</td><td class="y">Exact</td><td class="y">50% (Batches)</td><td class="y">Yes</td><td class="y">No</td></tr>
+  <tr class="pick"><td>OpenAI API<br><span class="muted small">Pro credit</span></td><td class="y">Yes, the recommended route</td><td class="y">Exact</td><td class="m">Not confirmed the credit covers Batch. Background mode is 30–40% off</td><td class="y">Yes</td><td class="y">No</td></tr>
+  <tr><td>Claude Agent SDK<br><span class="muted small">plan login</span></td><td class="m">Documented, but a gray area: limits "assume ordinary, individual usage"</td><td class="m">Estimate only, plus weekly %</td><td class="n">No</td><td class="n">No</td><td class="n">Yes, same weekly pool</td></tr>
+  <tr><td>Codex SDK<br><span class="muted small">ChatGPT login</span></td><td class="n">Terms ban "automatically extracting" output</td><td class="m">Tokens + weekly %</td><td class="n">No</td><td class="n">No</td><td class="n">Yes, plus a coding agent's built-in tools you can't turn off</td></tr>
+</table>
+</div>
+<p class="small muted" style="margin-top:8px">Anthropic says a planned change to how Agent SDK use is billed on plans is only "paused," so the subscription route could change under you. It stays in the design as an optional third engine, clearly labeled, in case you want to spend leftover weekly allowance.</p>
+
+<h2>What $400 a month gets you</h2>
+<div class="stats">
+  <div class="card stat"><div class="n2">~2,600</div><div class="l">chapters per $200 on Sonnet 5.5 or GPT-6.2 Sol, one at a time</div></div>
+  <div class="card stat"><div class="n2">~5,300</div><div class="l">per $200 using Claude's half-price batch mode</div></div>
+  <div class="card stat"><div class="n2">~50,000+</div><div class="l">per $200 on Haiku 5.5 or GPT-6 Luna, if the quality holds up</div></div>
+</div>
+<p class="small muted" style="margin-top:8px">Assumes about 12.5k tokens in and 5k out per chapter. These are estimates; the tool's first job is to measure real numbers on your book. Credit expires at the end of each billing cycle and doesn't roll over.</p>
+
+<h2>How it fits together</h2>
+<div class="arch">
+  <div class="box"><div class="h">Input: EPUB file or a folder</div><div class="d">EPUB chapter order comes from the book's own reading order. A folder can hold <code>.txt</code> / <code>.md</code> / <code>.html</code>, sorted by number. Japanese furigana is kept as <code>強敵[とも]</code>. Raw chapters and the existing fan translation load the same way.</div></div>
+  <div class="arrow">↓</div>
+  <div class="box"><div class="h">Pipeline: the same for every engine</div><div class="d">Match chapters → build glossary and style guide → pre-pass → build prompt (fixed part first, so it can be cached) → free checks → retranslate if flagged</div></div>
+  <div class="arrow">↓ <span class="small">one small <code>Engine</code> interface</span></div>
+  <div class="engines">
+    <div class="box primary"><div class="h">Claude API</div><div class="d">Official Anthropic SDK. Messages + Batches. 1-hour cache.</div></div>
+    <div class="box primary"><div class="h">OpenAI API</div><div class="d">Official OpenAI SDK. Responses API + background mode.</div></div>
+    <div class="box opt"><div class="h">Claude plan (optional)</div><div class="d">Agent SDK, no tools, no personal settings loaded, weekly % shown.</div></div>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="side">
+    <div class="box"><div class="h">Meter and budget guard</div><div class="d">Each response's token counts × a price table for each provider = exact dollars. It stops sending new chapters before your budget runs out. Each provider's own spending limit is the backstop.</div></div>
+    <div class="box"><div class="h">State</div><div class="d">A SQLite row per chapter: pending, running, done, flagged. Every chapter is saved the moment it finishes, so nothing is lost when you stop.</div></div>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="box"><div class="h">Output</div><div class="d">Markdown for each chapter plus a rebuilt EPUB with only new chapters added, for KOReader or your phone.</div></div>
+</div>
+
+<h2>The engine interface</h2>
+<pre><span class="c">// Every engine translates one prepared chapter.</span>
+<span class="c">// The rest of the pipeline never knows which one ran.</span>
+<span class="k">export interface</span> Engine {
+  <span class="k">readonly</span> id: <span class="s">"claude-api"</span> | <span class="s">"openai-api"</span> | <span class="s">"claude-plan"</span>
+  translate(req: ChapterPrompt, signal: AbortSignal): Promise&lt;Translation&gt;
+}
+
+<span class="k">export type</span> Translation = {
+  text: <span class="k">string</span>
+  newTerms: Term[]
+  usage: { input: <span class="k">number</span>; cachedRead: <span class="k">number</span>; cacheWrite: <span class="k">number</span>; output: <span class="k">number</span> }
+  costUsd: <span class="k">number</span>          <span class="c">// exact for API engines; "API-equivalent" estimate for claude-plan</span>
+}</pre>
+<p class="small muted" style="margin-top:6px">The adapters handle the provider differences in one place. For example, Anthropic's input count excludes cached tokens while OpenAI's includes them, and each provider handles cache markers differently.</p>
+
+<h2>Watching cost and stopping</h2>
+<pre class="term"><span class="hl">translating</span>  ch 412 / 1,180  ████████░░░░░░░░░░ 35%    engine claude-api · sonnet-5.5
+<span class="ok">spent $14.82</span> of $60.00 budget   ·  $0.036/chapter  ·  est. total $42.40
+credit left this cycle  $185.18     flagged  3     refusals  0
+<span class="dim">[p] pause   [s] stop now   [r] resume   [b] change budget</span></pre>
+<div class="two" style="margin-top:10px">
+  <div class="card"><div class="badge">Pause</div><p class="small">Lets the chapters already being translated finish, then stops. Claude still bills a request you cut off mid-reply, so letting it finish wastes nothing.</p></div>
+  <div class="card"><div class="badge">Stop</div><p class="small">Cancels immediately. Resume skips finished chapters. In batch mode, cancelling means unfinished requests aren't billed.</p></div>
+</div>
+<p class="small muted" style="margin-top:8px">The tool also pauses itself when a provider reports a spending limit or that credit has run out, so it never fails silently halfway through.</p>
+
+<h2>Stack</h2>
+<ul class="small">
+  <li><b>TypeScript + bun</b>, with the official <code>@anthropic-ai/sdk</code> and <code>openai</code> packages behind the interface, and <code>bun:sqlite</code> for state.</li>
+  <li><b>EPUB:</b> <code>@storyteller-platform/epub</code> to read and write (actively maintained; bun compatibility to be checked on day one). <code>linkedom</code> to clean up the chapter HTML.</li>
+  <li>I didn't pick the Vercel AI SDK, even though it supports both providers. Its batch support is experimental, and you'd still need each provider's raw token counts to compute cost. Two thin adapters are simpler.</li>
+</ul>
+
+<h2>Your setup, about 10 minutes plus waiting</h2>
+<ol class="small">
+  <li><b>Claude:</b> claude.ai → Settings → Billing → API credits → link or create a Console organization. Make a separate workspace for this with a monthly spending limit, and leave auto-reload <b>off</b>.</li>
+  <li><b>OpenAI:</b> link the Pro credit to an API organization that uses <b>the same email</b> as your ChatGPT account. Make a project with a spending limit.</li>
+  <li>Both require the plan to be at least 7 days old, and you can link only one organization per plan.</li>
+  <li>Sign-in: <code>ant auth login</code> for Claude (no key to copy around), and an OpenAI API key from the project.</li>
+</ol>
+
+</body>
+</html>

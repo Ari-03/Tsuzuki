@@ -1,0 +1,145 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: var(--font-sans); color: var(--foreground); line-height: 1.5; font-size: 14px; }
+  h2 { font-size: 15px; margin: 28px 0 10px; letter-spacing: .01em; }
+  h2:first-child { margin-top: 0; }
+  p { margin: 6px 0; }
+  .muted { color: var(--muted-foreground); }
+  .small { font-size: 12.5px; }
+  code { font-family: var(--font-mono); font-size: 12.5px; background: var(--code-background); padding: 1px 4px; border-radius: 4px; }
+
+  .verdict { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+  .verdict .big { font-size: 17px; font-weight: 600; margin: 0 0 6px; }
+  .pill { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; background: var(--success); color: var(--success-foreground); margin-right: 6px; vertical-align: 1px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { font-weight: 600; color: var(--muted-foreground); font-size: 12px; }
+  td:first-child { color: var(--muted-foreground); width: 40%; }
+
+  .flow { display: grid; gap: 0; }
+  .stage { display: grid; grid-template-columns: 30px 1fr; gap: 12px; position: relative; padding-bottom: 14px; }
+  .stage:not(:last-child)::before { content: ""; position: absolute; left: 14px; top: 28px; bottom: 0; width: 2px; background: var(--border); }
+  .num { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-weight: 600; font-size: 13px; background: var(--secondary); color: var(--secondary-foreground); border: 1px solid var(--border); position: relative; z-index: 1; }
+  .stage.key .num { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+  .stage .t { font-weight: 600; }
+  .stage .t .tag { font-weight: 500; font-size: 11.5px; color: var(--muted-foreground); margin-left: 6px; }
+  .loop { margin: 2px 0 0 42px; font-size: 12.5px; color: var(--muted-foreground); }
+
+  .bars { display: grid; gap: 10px; margin-top: 8px; }
+  .row { display: grid; grid-template-columns: 92px 1fr; gap: 10px; align-items: center; }
+  .row .lbl { font-size: 13px; font-weight: 500; }
+  .track { position: relative; height: 22px; }
+  .bar { height: 22px; background: var(--chart-1); border-radius: 0 4px 4px 0; min-width: 3px; }
+  .val { position: absolute; top: 2px; font-size: 12.5px; white-space: nowrap; }
+  .row:hover .bar { filter: brightness(1.12); }
+  .row { cursor: default; }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 560px) { .grid2 { grid-template-columns: 1fr; } td:first-child { width: 38%; } }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+  .card h3 { font-size: 13.5px; margin: 0 0 4px; }
+  .good { border-left: 3px solid var(--success); }
+  .ok { border-left: 3px solid var(--info); }
+  .warn { border-left: 3px solid var(--warning); }
+  .bad { border-left: 3px solid var(--destructive); }
+  .badge { font-size: 11px; font-weight: 600; color: var(--muted-foreground); text-transform: uppercase; letter-spacing: .04em; }
+
+  ul { margin: 6px 0; padding-left: 18px; }
+  li { margin: 3px 0; }
+  .steps { display: grid; gap: 10px; }
+</style>
+</head>
+<body>
+
+<div class="verdict">
+  <p class="big"><span class="pill">Feasible</span>Yes, you can build this, and most of the parts already exist.</p>
+  <p>Expect output about as good as a <b>competent fan translation</b>: names stay consistent and the English reads well. It will be weaker than a good human on puns, poetry and subtle foreshadowing. All three advisors (Fable 5.2, Gemini 4 Neon, GPT-6.2 Sol) and six reviewers who double-checked the claims agree on one change to your design: <b>the human translation is the teacher, and Google Translate stays out of the loop.</b></p>
+</div>
+
+<h2>Your idea vs. the revised version</h2>
+<table>
+  <tr><th>Your idea</th><th>Revised</th></tr>
+  <tr><td>Raw → Google Translate → AI</td><td><b>Raw → AI directly.</b> Current models read Chinese, Korean and Japanese better than Google Translate does. A Google draft also passes along its wrong guesses about who is speaking and what the names are, and the AI tends to copy them. Google Translate is useful only as an optional check for missing paragraphs.</td></tr>
+  <tr><td>AI learns from pairs of Google output and the human translation</td><td><b>Pull the lessons out of the raw and the human translation side by side:</b> a locked list of names, terms, ranks and honorifics; a one-page style guide; and two or three example passages to imitate. No retraining (fine-tuning) needed.</td></tr>
+  <tr><td>Translate chapters one by one, in order</td><td><b>Read every raw chapter once first</b> to collect terms, characters and short summaries. After that, chapters can be translated in parallel batches at half price.</td></tr>
+  <tr><td>Hope it's good</td><td><b>Keep the last 5–10 human-translated chapters aside.</b> Have the AI translate them without seeing the human version, then compare. You can't read the source, so this comparison is how you judge every change.</td></tr>
+</table>
+
+<h2>How the system works</h2>
+<div class="flow">
+  <div class="stage"><div class="num">0</div><div><div class="t">Fetch<span class="tag">raws + fan translation</span></div>
+    <p class="small muted">Reuse lightnovel-crawler (300+ sites, EPUB output). Detect scrambled fonts (Qidian) and send those chapters to OCR. Store a content hash for each raw chapter.</p></div></div>
+  <div class="stage"><div class="num">1</div><div><div class="t">Align<span class="tag">the step people skip</span></div>
+    <p class="small muted">Fan translators split and merge chapters, so "chapter 50" isn't always raw chapter 50. Build a map such as <code>raw 112 = TL 118a + 118b</code>. Start translating from the raw paragraph right after the last one the fan translation covered.</p></div></div>
+  <div class="stage key"><div class="num">2</div><div><div class="t">Learn<span class="tag">once per novel</span></div>
+    <p class="small muted">From the matched raw and human chapters, build: a <b>glossary</b> (name, aliases, gender, honorific and romanization rules), a <b>style guide</b>, <b>example passages</b>, and a <b>voice sheet</b> for each character. Set the held-out chapters aside as the test set.</p></div></div>
+  <div class="stage"><div class="num">3</div><div><div class="t">Pre-pass<span class="tag">cheap model, batched</span></div>
+    <p class="small muted">Run every raw chapter through a cheap model to pull out new terms and characters and write a one-paragraph summary from the raw text. Merge the results so the glossary is <b>settled before any translation starts</b>.</p></div></div>
+  <div class="stage key"><div class="num">4</div><div><div class="t">Translate<span class="tag">batched, half price</span></div>
+    <p class="small muted">The prompt has two parts. First, the part that never changes and gets cached: style guide, examples and core glossary. Second, the part specific to this chapter: glossary entries that appear in it, summaries of the previous chapters, the end of the previous raw chapter, and this raw chapter. The AI returns the English plus a list of any new terms it found.</p></div></div>
+  <div class="stage"><div class="num">5</div><div><div class="t">Check<span class="tag">free checks first</span></div>
+    <p class="small muted">Free automatic checks: locked names are rendered correctly, paragraph count and length are in the expected range, no Chinese/Korean/Japanese characters are left over, and the AI didn't refuse. Then compare the end of each chapter with the start of the next to catch breaks. Optionally, a second model from another company flags passages where the two disagree. Retranslate only the chapters that get flagged.</p></div></div>
+  <div class="stage"><div class="num">6</div><div><div class="t">Read</div>
+    <p class="small muted">Build an EPUB (copy FanFicFare's approach of adding only new chapters) and read it in KOReader or a phone app. Translator notes for puns and double meanings go in footnotes.</p></div></div>
+  <div class="loop">↻ Check for new chapters on a schedule. If an author edits an old chapter, its hash changes and it gets retranslated.</div>
+</div>
+
+<h2>Cost per 1,000 chapters</h2>
+<p class="small muted">Regular (non-batch) price to translate, with the fixed part of the prompt cached. Batching brings this to about 56%. A cheap Haiku review pass adds about $2. Output is about 80% of the bill.</p>
+<div class="bars" role="img" aria-label="Cost per 1000 chapters: Haiku 5.5 about 4 dollars, Sonnet 5.5 about 85, Opus 5.5 about 170, Fable 5.2 about 400">
+  <div class="row" title="Haiku 5.5: ~$4 standard, ~$2 batched"><div class="lbl">Haiku 5.5</div><div class="track"><div class="bar" style="width:1%"></div><span class="val" style="left:calc(1% + 6px)">~$4 <span class="muted">· batch ~$2 · rough</span></span></div></div>
+  <div class="row" title="Sonnet 5.5: ~$85 standard, ~$48 batched"><div class="lbl">Sonnet 5.5</div><div class="track"><div class="bar" style="width:21.25%"></div><span class="val" style="left:calc(21.25% + 6px)">~$85 <span class="muted">· batch ~$48</span></span></div></div>
+  <div class="row" title="Opus 5.5: ~$170 standard, ~$95 batched"><div class="lbl">Opus 5.5</div><div class="track"><div class="bar" style="width:42.5%"></div><span class="val" style="left:calc(42.5% + 6px)">~$170 <span class="muted">· batch ~$95</span></span></div></div>
+  <div class="row" title="Fable 5.2: ~$400 standard, ~$225 batched"><div class="lbl">Fable 5.2</div><div class="track"><div class="bar" style="width:72%"></div><span class="val" style="left:calc(72% + 6px)">~$400</span></div></div>
+</div>
+<p class="small muted" style="margin-top:10px">These are estimates, not measurements. Before trusting them, run Anthropic's free token counter on 20 of your real chapters and translate 10 for real. Korean chapters cost roughly the same as Chinese ones.</p>
+
+<h2>Subscription or API?</h2>
+<div class="grid2">
+  <div class="card good"><div class="badge">Best route</div><h3>Claude Max / Ultra API credits</h3><p class="small">Max includes <b>$100 a month</b> and Ultra <b>$200 a month</b> in API credit for a linked Claude Console account, and it covers the half-price batch option. $100 is roughly <b>2,000 chapters on Sonnet</b> or <b>1,000 on Opus</b> each month. Credit expires at the end of each billing cycle. Pro plans get none.</p></div>
+  <div class="card ok"><div class="badge">Fine for reading pace</div><h3><code>claude -p</code> on your plan login</h3><p class="small">Officially allowed, but it uses the same 5-hour and weekly limits as your normal Claude use. Fine for a few chapters a day as you read, not for a backlog.</p></div>
+  <div class="card warn"><div class="badge">Gray area</div><h3>ChatGPT plan + <code>codex exec</code></h3><p class="small">OpenAI's terms forbid "programmatically extract[ing] Output," and OpenAI recommends API keys for automation. If you use OpenAI, use an API key.</p></div>
+  <div class="card ok"><div class="badge">Cheapest</div><h3>Plain API, cheap models</h3><p class="small">Haiku 5.5 or GPT-6 Luna costs a few dollars per 1,000 chapters. Use your held-out test chapters to see whether the quality loss is noticeable.</p></div>
+</div>
+
+<h2>Where the advisors disagreed, and what checking found</h2>
+<table>
+  <tr><th>Question</th><th>Finding</th></tr>
+  <tr><td>Does a Google Translate draft hurt?</td><td>"Hurts" isn't proven, but a weak draft drags the final result toward it. <b>Leave it out by default.</b> If you're curious, compare both ways on the held-out chapters.</td></tr>
+  <tr><td>Can chapters be translated in parallel batches, or must they go in order?</td><td><b>Parallel batches work</b> if the pre-pass runs first. In studies, consistency came mostly from the glossary and quality from the text just before the passage. A running English summary added little over a summary of the raw text.</td></tr>
+  <tr><td>Will violent chapters get refused?</td><td>No evidence that ordinary cultivation or fantasy violence is refused often. <b>Explicit sex is a real refusal risk,</b> and anything sexual involving characters who read as minors is a hard no. Detect refusals, retry on another model, flag the chapter, and test on the novel's darkest chapters early.</td></tr>
+</table>
+
+<h2>Watch-outs</h2>
+<ul class="small">
+  <li><b>Getting the raws is the hardest part.</b> Qidian locks later chapters behind a paywall and scrambles its fonts. KakaoPage and Naver are paid and go after pirates. Syosetu and Kakuyomu (Japanese) are free and easy. Buy chapters where they're paid, and never redistribute the output.</li>
+  <li><b>The fan translation can be wrong.</b> Locked terms copy its mistakes, so let yourself mark a term "fan choice, maybe wrong."</li>
+  <li><b>Korean:</b> particles attach to names (철수가, 철수는), so simple text matching fails. Strip particles before matching. Switches between casual and polite speech carry meaning. Lock the fan translation's romanization of names.</li>
+  <li><b>Japanese:</b> the small reading guides above kanji (furigana) can carry a double meaning, e.g. 強敵 ("rival") read as とも ("friend"). Keep them as <code>base[reading]</code>. A character's word for "I" (俺/僕/私) is part of their voice.</li>
+  <li><b>Chinese:</b> a short name can match inside other words, so require a minimum length and match the longest form first. Track aliases and titles such as 师兄 ("senior brother").</li>
+  <li><b>Pronouns:</b> all three languages often drop the subject, so the AI guesses he or she. The character sheet and the checks have to catch these.</li>
+</ul>
+
+<h2>Build order</h2>
+<div class="steps">
+  <div class="card"><div class="badge">Hour 1 · before building anything</div><p class="small">Pick a novel. Use a browser extension or <b>TranslateBooksWithLLMs</b> with your own API key and a glossary you write by hand, and translate the held-out chapters. Compare them with the human version. If this already reads well, you know the model works on this novel.</p></div>
+  <div class="card"><div class="badge">Weekend v1</div><p class="small">One novel, with raws gathered by hand. Build the glossary and style guide interactively in Claude Code. Then write one script that, for each chapter, adds the glossary hits, style guide, examples and previous summary, translates, runs the free checks, and saves markdown. Score it on the held-out chapters.</p></div>
+  <div class="card"><div class="badge">Later</div><p class="small">Pre-pass plus half-price batches using your Max credit, refusal fallback, automatic chapter matching, lightnovel-crawler for fetching, EPUB output, checking for new chapters, and a second-model check.</p></div>
+</div>
+
+<h2>Prior art to borrow from</h2>
+<ul class="small">
+  <li><b>ebook_translater</b>: matches an existing translation against its source to start a glossary. This is closest to your "learn from the good translation" idea.</li>
+  <li><b>TranslateBooksWithLLMs</b>: EPUB translation that keeps formatting, can resume, and uses glossaries. One source says it was archived, so check before relying on it.</li>
+  <li><b>lightnovel-crawler</b> for fetching, <b>FanFicFare</b> for adding new chapters to an EPUB, and the <b>Calibre Ebook Translator</b> plugin for glossaries.</li>
+  <li class="muted">GPT-6.2 Sol also named LN-Translator and NyaaReader. A second check couldn't confirm they exist, so verify them before relying on them.</li>
+</ul>
+
+</body>
+</html>
