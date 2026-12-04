@@ -20,9 +20,10 @@ const byString = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  * for `prepass`, it is provisional. `note` lists every rendering seen when
  * there was more than one. A Korean form that is another known form plus a
  * particle, with the same rendering (철수가 next to 철수), counts for that
- * form, and an existing entry for the longer form is dropped unless it is
- * one of those kept below; a form is never shortened to one nobody observed
- * (김민아 stays).
+ * form. An existing entry for the longer form is dropped only when it is a
+ * provisional prepass entry with that same rendering, so a human or manual
+ * entry, or one that means someone else (김민아 "Kim Mina"), stays; a form is
+ * never shortened to one nobody observed (김민아 stays).
  *
  * Existing entries that are locked or manual are never changed, and prepass
  * never changes a human entry. Other existing entries are recomputed from the
@@ -59,15 +60,17 @@ export function mergeTerms(
 	};
 
 	const groups = new Map<string, TermObservation[]>();
-	// Particle forms folded into a shorter form; a standalone entry left for one is stale.
-	const folded = new Set<string>();
+	// Renderings of particle forms folded into a shorter form; a prepass entry left for one is stale.
+	const folded = new Map<string, Set<string>>();
 	const ordered = [...observations].sort((a, b) => a.rawIndex - b.rawIndex);
 	for (const observation of ordered) {
 		const rendering = observation.term.rendering.trim();
 		const normalized = normalize(observation.term.source);
 		const form = stemOf(normalized, rendering);
 		if (form.length === 0 || rendering.length === 0) continue;
-		if (form !== normalized) folded.add(normalized);
+		if (form !== normalized) {
+			folded.set(normalized, (folded.get(normalized) ?? new Set()).add(rendering));
+		}
 		const key = bySource.has(form) ? form : (aliasOwner.get(form) ?? form);
 		groups.set(key, [...(groups.get(key) ?? []), observation]);
 	}
@@ -78,8 +81,16 @@ export function mergeTerms(
 			current.origin === "manual" ||
 			(origin === "prepass" && current.origin === "human"));
 	const entries = new Map(bySource);
-	for (const form of folded) {
-		if (!groups.has(form) && !kept(bySource.get(form))) entries.delete(form);
+	for (const [form, foldedRenderings] of folded) {
+		const stale = bySource.get(form);
+		if (
+			!groups.has(form) &&
+			stale?.origin === "prepass" &&
+			stale.status === "provisional" &&
+			foldedRenderings.has(stale.rendering)
+		) {
+			entries.delete(form);
+		}
 	}
 	for (const [source, group] of groups) {
 		const current = bySource.get(source);

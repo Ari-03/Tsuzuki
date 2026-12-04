@@ -125,6 +125,26 @@ describe("align", () => {
 		expect(workspace.store.getAlignment()).toEqual(result.groups);
 	});
 
+	test("verify never sends a group whose raw chapter is flagged for minors", async () => {
+		workspace.store.saveNotes({
+			rawIndex: 5,
+			summary: "",
+			terms: [],
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+			model: "claude-haiku-5-5",
+		});
+		const runId = workspace.store.startRun("align");
+		const { fake, engines } = fakeProvider({
+			respond: () => ({ kind: "ok", text: JSON.stringify({ same: true }) }),
+		});
+		const signal = new AbortController().signal;
+		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
+		expect(result.skipped).toBe(1);
+		expect(fake.calls).toHaveLength(2);
+		for (const call of fake.calls) expect(call.body).not.toContain("chapters 5–6");
+		expect(result.groups.find((g) => g.raw?.from === 5)?.method).toBe("auto");
+	});
+
 	test("a no keeps the group weak and unverified", async () => {
 		const runId = workspace.store.startRun("align");
 		const { engines } = fakeProvider({

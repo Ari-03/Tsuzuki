@@ -16,7 +16,8 @@ import { type Command, parseFlags, print, withWorkspace } from "../context.ts";
 export type ExportOptions = { withHuman: boolean; epubPath: string | null };
 
 const HEADING = /^\s*#\s+([^\n]+)/;
-const CHAPTER_FILE = /^\d+\.md$/;
+// Names the chapter writer produces (zero-padded to at least 4 digits); any other file is the user's.
+const CHAPTER_FILE = /^\d{4,}\.md$/;
 
 /**
  * Writes a markdown file for every current `done` or `flagged` translation

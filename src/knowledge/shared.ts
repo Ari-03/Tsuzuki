@@ -124,6 +124,18 @@ export function rangeText(store: Store, side: Side, range: ChapterRange): string
 	return texts.join("\n\n");
 }
 
+/**
+ * True when a raw chapter in `range` has prepass notes flagging sexual content
+ * with minors. Such a chapter is never sent to an engine (section 10), so
+ * align and learn skip every group that contains one.
+ */
+export function hasBlockedRaw(store: Store, range: ChapterRange): boolean {
+	for (let index = range.from; index <= range.to; index++) {
+		if (store.getNotes(index)?.contentFlags.minorsInSexualContent) return true;
+	}
+	return false;
+}
+
 /** A glossary with no entries, used before learn has written one. */
 export function emptyGlossary(sourceLang: SourceLang): Glossary {
 	return { version: 1, sourceLang, entries: [] };

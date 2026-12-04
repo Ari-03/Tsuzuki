@@ -68,7 +68,7 @@ Pairs raw and human chapters by length and chapter numbers. Free unless --verify
 				if (runId !== null) store.endRun(runId, "error");
 				throw error;
 			}
-			const { groups, weak, firstUntranslatedRaw, unverified } = result;
+			const { groups, weak, firstUntranslatedRaw, unverified, skipped } = result;
 			const paired = groups.filter((g) => g.raw && g.human).length;
 			print(cli, `${groups.length} groups, ${paired} with both sides.`);
 			if (values.show) for (const g of groups) print(cli, `  ${describe(g)}`);
@@ -80,6 +80,12 @@ Pairs raw and human chapters by length and chapter numbers. Free unless --verify
 				print(
 					cli,
 					`Budget reached: ${unverified} groups were not checked. Raise budgetUsd in tsuzuki.json and run \`tsuzuki align --verify\` again.`,
+				);
+			}
+			if (skipped > 0) {
+				print(
+					cli,
+					`${skipped} groups were not checked because a chapter is blocked (minors in sexual content).`,
 				);
 			}
 			print(cli, `Translation starts at raw chapter ${firstUntranslatedRaw}.`);

@@ -2,7 +2,7 @@
 // eval, preconditions, status without keys, and help.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
 import { COMMANDS } from "../../src/cli/main.ts";
@@ -164,6 +164,16 @@ describe("export", () => {
 		expect((await tsuzuki(["export", "-C", novel])).code).toBe(1);
 		expect(readdirSync(chapters)).toEqual([]);
 		expect(epub()).toEqual([]);
+	});
+
+	test("a file the chapter writer cannot produce survives export", async () => {
+		const novel = await novelWithLearned();
+		const { engines } = fakeEngines("zh");
+		expect((await tsuzuki(["translate", "-C", novel], engines)).code).toBe(0);
+		const own = join(novel, "out", "chapters", "1.md");
+		writeFileSync(own, "# My notes\n");
+		expect((await tsuzuki(["export", "-C", novel])).code).toBe(0);
+		expect(existsSync(own)).toBe(true);
 	});
 
 	test("a chapter the provider blocked for minors says so in the EPUB, not that the prepass caught it", async () => {

@@ -194,27 +194,31 @@ export function translateStep(
 		const previousRow = store.currentTranslation(chapter.index, purpose);
 		const retryFindings: QcFinding[] =
 			options.retryFlagged && previousRow?.status === "flagged" ? previousRow.findings : [];
-		const prompt = buildChapterPrompt({
-			prefix,
-			prefixHash,
-			learned,
-			config,
-			chapter,
-			...contextOf(workspace, chapter.index),
-			retryFindings,
-		});
-		const parts = {
+		// Built per call: a neighbour blocked while the primary call ran (concurrent jobs)
+		// must not reach the fallback through the context.
+		const promptNow = () =>
+			buildChapterPrompt({
+				prefix,
+				prefixHash,
+				learned,
+				config,
+				chapter,
+				...contextOf(workspace, chapter.index),
+				retryFindings,
+			});
+		const partsOf = (p: ReturnType<typeof promptNow>) => ({
 			purpose,
-			prefix: prompt.prefix,
-			body: prompt.body,
+			prefix: p.prefix,
+			body: p.body,
 			json: null,
 			maxOutputTokens: config.maxOutputTokens,
 			cacheTtl: config.cacheTtl,
-		};
+		});
+		const prompt = promptNow();
 		const expectedChars = [...stripRuby(chapter.text).trim()].length * learned.lengthRatio;
 
 		const results: EngineResult[] = [];
-		const call = async (engineChoice: ModelChoice, engine: Engine) => {
+		const call = async (engineChoice: ModelChoice, engine: Engine, parts = partsOf(prompt)) => {
 			try {
 				const result = await engine.complete(requestFor(engineChoice, parts), signal);
 				results.push(result);
@@ -244,7 +248,9 @@ export function translateStep(
 			fallbackChoice.engine !== choice.engine
 		) {
 			const fallback = engines(fallbackChoice.engine);
-			if (fallback.kind === "ready") result = await call(fallbackChoice, fallback.engine);
+			if (fallback.kind === "ready") {
+				result = await call(fallbackChoice, fallback.engine, partsOf(promptNow()));
+			}
 		}
 
 		const totals = {

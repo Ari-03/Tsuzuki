@@ -198,6 +198,33 @@ describe("refusals", () => {
 		expect(fallback.calls).toHaveLength(1);
 	});
 
+	test("the fallback leaves out a neighbour blocked while the primary call ran", async () => {
+		const ws = book("zh", { raw: 6, human: 3 });
+		const notes = ws.store.getNotes(5);
+		if (!notes) throw new Error("no notes for chapter 5");
+		// Chapter 5 is blocked by a concurrent job while chapter 6's primary call is out.
+		const primary = createFakeEngine({
+			id: "claude-api",
+			respond: () => {
+				ws.store.saveNotes({
+					...notes,
+					contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+				});
+				return { kind: "refusal" };
+			},
+		});
+		const fallback = fallbackFake("zh");
+		const step = translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws));
+		const six = step.jobs.find((j) => j.rawIndex === 6);
+		if (!six) throw new Error("no job for chapter 6");
+		await step.worker(six, signal);
+		expect(primary.calls[0]?.body).toContain("Summary of chapter 5.");
+		expect(primary.calls[0]?.body).toContain("End of the previous chapter");
+		expect(fallback.calls[0]?.body).not.toContain("Summary of chapter 5.");
+		expect(fallback.calls[0]?.body).not.toContain("End of the previous chapter");
+		expect(fallback.calls[0]?.body).toContain("Summary of chapter 4.");
+	});
+
 	test("a refusal that names minors is saved blocked with its cost and no fallback", async () => {
 		const ws = book("ko", { raw: 4, human: 3 });
 		const primary = primaryFake("ko", () => ({

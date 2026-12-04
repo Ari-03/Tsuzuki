@@ -109,6 +109,28 @@ describe("mergeTerms", () => {
 		]);
 	});
 
+	test("a fold drops only a provisional prepass entry with the folded rendering", () => {
+		const mina = entry("김민아", {
+			rendering: "Kim Mina",
+			status: "provisional",
+			origin: "prepass",
+		});
+		const cheolsu = entry("철수가", { rendering: "Cheolsu", status: "provisional" });
+		const existing: Glossary = { ...empty("ko"), entries: [mina, cheolsu] };
+		const glossary = mergeTerms(
+			[
+				...seen(term("김민", "Kim Min"), 1),
+				...seen(term("김민아", "Kim Min"), 2),
+				...seen(term("철수", "Cheolsu"), 1),
+				...seen(term("철수가", "Cheolsu"), 2),
+			],
+			existing,
+			"human",
+		);
+		expect(glossary.entries.find((e) => e.source === "김민아")).toEqual(mina);
+		expect(glossary.entries.find((e) => e.source === "철수가")).toEqual(cheolsu);
+	});
+
 	test("never alters an existing manual or locked entry", () => {
 		const manual = entry("王明", { status: "provisional", origin: "manual" });
 		const locked = entry("青云宗", { type: "organization", gender: "unknown" });

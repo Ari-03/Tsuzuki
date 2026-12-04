@@ -33,6 +33,7 @@ import {
 	emptyGlossary,
 	engineFor,
 	estimateUsd,
+	hasBlockedRaw,
 	isPaired,
 	LANGUAGE,
 	type Paired,
@@ -73,15 +74,17 @@ export function termsKey(rawFrom: number): string {
  * pair), so the meta always names the split the saved glossary was built
  * for. When that split changed, human-origin entries are rebuilt from the
  * current training groups instead of merged into, keeping manual and
- * prepass entries. Throws when an engine is unavailable or there is nothing
- * to learn from.
+ * prepass entries. A training group with a raw chapter the prepass flagged
+ * for sexual content with minors is never sent to an engine: it gets no job
+ * and no style or voice samples, and `skipped` counts such groups. Throws
+ * when an engine is unavailable or there is nothing to learn from.
  */
 export function learnStep(
 	workspace: Workspace,
 	engines: EngineProvider,
 	runId: number,
 	options: { holdout: number },
-): Step<Job> {
+): Step<Job> & { skipped: number } {
 	const { store, config } = workspace;
 	const cheap = engineFor(engines, config.cheap);
 	const translate = engineFor(engines, config.translate);
@@ -95,6 +98,9 @@ export function learnStep(
 	}
 	const training = start === null ? paired : paired.filter((g) => g.raw.to < start);
 	const holdoutFrom = String(start ?? Math.max(...paired.map((g) => g.raw.to)) + 1);
+	// Only these groups reach a model; stored terms and the length ratio still use all of `training`.
+	const sendable = training.filter((g) => !hasBlockedRaw(store, g.raw));
+	if (sendable.length === 0) throw new Error("Every aligned pair to learn from is blocked");
 
 	const lang = config.book.sourceLang;
 	const prefix = termsInstructions(LANGUAGE[lang]);
@@ -110,7 +116,7 @@ export function learnStep(
 	const lengthRatio = workspace.loadLearned()?.lengthRatio ?? DEFAULT_LENGTH_RATIO;
 
 	const pending = new Map(
-		training
+		sendable
 			.filter((g) => store.getMeta(termsKey(g.raw.from)) === null)
 			.map((g) => [`learn:${g.raw.from}`, g]),
 	);
@@ -127,6 +133,7 @@ export function learnStep(
 
 	return {
 		jobs,
+		skipped: training.length - sendable.length,
 		primeFirst: false,
 		worker: async (job, signal) => {
 			const group = pending.get(job.id);
@@ -167,8 +174,8 @@ export function learnStep(
 				"human",
 			);
 			const call = callFor(translate, store, config, runId, signal);
-			const { styleGuide, examples } = await learnStyle(store, config, training, call);
-			const voices = await learnVoices(store, config, training, glossary, call);
+			const { styleGuide, examples } = await learnStyle(store, config, sendable, call);
+			const voices = await learnVoices(store, config, sendable, glossary, call);
 			workspace.saveLearned({
 				glossary,
 				styleGuide,

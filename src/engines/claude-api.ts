@@ -11,6 +11,7 @@ import type {
 } from "@anthropic-ai/sdk/resources/messages/messages";
 import { costUsd, type ModelId, type PRICES, providerOf } from "../core/pricing.ts";
 import type { Usage } from "../core/types.ts";
+import { looksLikeRefusal } from "../text/index.ts";
 import { toEngineError } from "./call.ts";
 import { type Engine, EngineError, type EngineRequest, type EngineResult } from "./engine.ts";
 
@@ -130,15 +131,21 @@ function resultFrom(request: EngineRequest, message: Message): EngineResult {
 		case "stop_sequence":
 			return { ...billed, kind: "ok", text };
 		case "refusal":
-			// Claude may give its reason as text instead of, or besides, the explanation. Keep
-			// both so the pipeline can see a refusal that names minors.
+			// The detail is the pipeline's minors evidence. Claude may give its reason as text
+			// instead of, or besides, the explanation; that text is kept only when it reads as a
+			// refusal message, never when it is the partial translation streamed before the stop.
+			// A refusal reply has no expected length, so only the phrase test applies.
 			return {
 				...billed,
 				kind: "refusal",
 				category: message.stop_details?.category ?? null,
 				detail:
-					[message.stop_details?.explanation, text.trim()].filter(Boolean).join(" — ") ||
-					"stop_reason: refusal",
+					[
+						message.stop_details?.explanation,
+						looksLikeRefusal(text, Number.POSITIVE_INFINITY) !== null && text.trim(),
+					]
+						.filter(Boolean)
+						.join(" — ") || "stop_reason: refusal",
 			};
 		default:
 			// max_tokens and model_context_window_exceeded; tool_use and pause_turn

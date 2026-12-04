@@ -7,7 +7,15 @@ import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import type { EngineProvider, EngineResult } from "../engines/engine.ts";
 import { alignChapters } from "../text/index.ts";
 import { isSameReply, SAME_SCHEMA } from "./schemas.ts";
-import { BudgetReached, engineFor, isPaired, LANGUAGE, rangeLabel, rangeText } from "./shared.ts";
+import {
+	BudgetReached,
+	engineFor,
+	hasBlockedRaw,
+	isPaired,
+	LANGUAGE,
+	rangeLabel,
+	rangeText,
+} from "./shared.ts";
 
 /** Groups below this confidence are listed for review and checked by `--verify`. */
 export const WEAK_CONFIDENCE = 0.6;
@@ -33,7 +41,9 @@ export type AlignOptions = {
  * group that has a human side, where translation starts. A check the
  * budget cannot cover (BudgetReached from a `budgetGuard` provider) ends
  * verifying: the rest stay unchecked, counted in `unverified`, and the
- * alignment is still saved.
+ * alignment is still saved. A group with a raw chapter the prepass flagged
+ * for sexual content with minors is never sent; such groups are counted in
+ * `skipped` and stay as they are.
  */
 export async function align(
 	workspace: Workspace,
@@ -43,6 +53,7 @@ export async function align(
 	weak: AlignmentGroup[];
 	firstUntranslatedRaw: number;
 	unverified: number;
+	skipped: number;
 }> {
 	const { store, config } = workspace;
 	const engine = options.verify ? engineFor(options.verify.engines, config.cheap) : null;
@@ -56,15 +67,22 @@ export async function align(
 
 	const rejected = new Set<AlignmentGroup>();
 	let unverified = 0;
+	let skipped = 0;
 	if (options.verify && engine) {
 		const { runId, signal } = options.verify;
 		const paired = groups.filter(isPaired).filter((g) => g.method === "auto");
-		const weakest = paired
-			.filter((g) => g.confidence < WEAK_CONFIDENCE)
+		const low = paired.filter((g) => g.confidence < WEAK_CONFIDENCE);
+		const last = groups.filter(isPaired).at(-1);
+		const candidates = new Set(last?.method === "auto" ? [...low, last] : low);
+		const blocked = [...candidates].filter((g) => hasBlockedRaw(store, g.raw));
+		skipped = blocked.length;
+		const weakest = low
+			.filter((g) => !blocked.includes(g))
 			.sort((a, b) => a.confidence - b.confidence)
 			.slice(0, MAX_VERIFIED);
-		const last = groups.filter(isPaired).at(-1);
-		const toCheck = [...new Set(last?.method === "auto" ? [...weakest, last] : weakest)];
+		const toCheck = [
+			...new Set(last?.method === "auto" && !blocked.includes(last) ? [...weakest, last] : weakest),
+		];
 		for (const [i, group] of toCheck.entries()) {
 			const result = await engine
 				.complete(
@@ -114,7 +132,7 @@ export async function align(
 		(g) => g.method === "auto" && (g.confidence < WEAK_CONFIDENCE || rejected.has(g)),
 	);
 	const lastRaw = Math.max(0, ...groups.filter(isPaired).map((g) => g.raw.to));
-	return { groups, weak, firstUntranslatedRaw: lastRaw + 1, unverified };
+	return { groups, weak, firstUntranslatedRaw: lastRaw + 1, unverified, skipped };
 }
 
 // A reply that is not a clean `{ same }` counts as "not confirmed"; the call is already in the ledger.

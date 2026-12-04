@@ -33,8 +33,14 @@ Shows the status line and accepts the key controls; run it again to resume.
 			requireEngine(cli, config.cheap);
 			requireEngine(cli, config.translate);
 			const holdout = holdoutFlag ?? config.holdout;
+			// Groups left out because a raw chapter is blocked; set when the step is built.
+			let skipped = 0;
 			const outcome = await runStep(
-				(runId, engines) => learnStep(workspace, engines, runId, { holdout }),
+				(runId, engines) => {
+					const step = learnStep(workspace, engines, runId, { holdout });
+					skipped = step.skipped;
+					return step;
+				},
 				{
 					cli,
 					workspace,
@@ -43,6 +49,12 @@ Shows the status line and accepts the key controls; run it again to resume.
 					concurrency: config.concurrency,
 				},
 			);
+			if (skipped > 0) {
+				print(
+					cli,
+					`${skipped} aligned pairs were left out of learning because a chapter is blocked (minors in sexual content).`,
+				);
+			}
 			const code = reportOutcome(cli, "learn", outcome);
 			if (outcome.kind === "finished") {
 				const learned = workspace.loadLearned();

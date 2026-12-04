@@ -296,6 +296,20 @@ describe("claude-api results", () => {
 		});
 	});
 
+	test("a refusal leaves partial translation text out of the detail", async () => {
+		const { engine } = stubClient(() =>
+			messageStream({
+				text: "The child waved",
+				stopReason: "refusal",
+				stopDetails: { type: "refusal", category: null, explanation: "graphic violence" },
+			}),
+		);
+		expect(await engine.complete(request(), signal())).toMatchObject({
+			kind: "refusal",
+			detail: "graphic violence",
+		});
+	});
+
 	test("max_tokens and model_context_window_exceeded map to truncated", async () => {
 		for (const stopReason of ["max_tokens", "model_context_window_exceeded"]) {
 			const { engine } = stubClient(() => messageStream({ text: "# One\n\nHal", stopReason }));
