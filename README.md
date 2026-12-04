@@ -17,7 +17,7 @@ Set up at least one provider. Neither is required, and you do not need both:
 
 The defaults translate with Claude and retry a refused chapter once on OpenAI. If OpenAI is not set up, refusals are simply not retried. To run on OpenAI only, change the `engine` and `model` fields in `tsuzuki.json`. `tsuzuki status` shows which engines are usable.
 
-To try every command with no keys, set `TSUZUKI_ENGINE=fake`: a fake engine answers every call with made-up text at $0, so use a throwaway novel folder.
+To try every command with no keys, set `TSUZUKI_ENGINE=fake`: a fake engine answers every call with made-up text at $0, so use a throwaway novel folder. The folder is marked as fake, and real-engine commands refuse to run in it afterwards (its content checks are fake), so start a new folder with `tsuzuki init` once you have keys.
 
 Run the CLI as `bun run tsuzuki <command>`, or as `tsuzuki <command>` after `bun link`. Every command takes `-C <novel folder>` (default: the current folder) and `--help`.
 

@@ -23,6 +23,26 @@ async function novelWithLearned() {
 	return fixtures.novel;
 }
 
+describe("fake engine marker", () => {
+	test("a folder used with TSUZUKI_ENGINE=fake refuses later real-engine commands", async () => {
+		const novel = await novelWithLearned();
+		const before = process.env.TSUZUKI_ENGINE;
+		try {
+			process.env.TSUZUKI_ENGINE = "fake";
+			expect((await tsuzuki(["prepass", "-C", novel], fakeEngines("zh").engines)).code).toBe(0);
+			delete process.env.TSUZUKI_ENGINE;
+			const { engines, fake } = fakeEngines("zh");
+			const real = await tsuzuki(["translate", "-C", novel], engines);
+			expect(real.code).toBe(1);
+			expect(real.stderr).toContain("TSUZUKI_ENGINE=fake");
+			expect(fake.calls).toHaveLength(0);
+		} finally {
+			if (before === undefined) delete process.env.TSUZUKI_ENGINE;
+			else process.env.TSUZUKI_ENGINE = before;
+		}
+	});
+});
+
 describe("translate runs", () => {
 	test("a second run makes no engine calls", async () => {
 		const novel = await novelWithLearned();

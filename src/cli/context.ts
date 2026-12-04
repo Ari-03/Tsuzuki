@@ -110,6 +110,28 @@ export function rangeFlags(
 	return range;
 }
 
+/** Meta key set on a novel folder the first time a mutating command runs with TSUZUKI_ENGINE=fake. */
+export const FAKE_ENGINE_META_KEY = "fake_engine_used";
+
+/**
+ * The fake engine's content checks always come back clean, so its notes must never
+ * clear a chapter for a real model. A mutating command under TSUZUKI_ENGINE=fake marks
+ * the folder; a mutating command without it refuses to run on a marked folder.
+ */
+function guardFakeMarker(workspace: Workspace, env: NodeJS.ProcessEnv = process.env): void {
+	const marked = workspace.store.getMeta(FAKE_ENGINE_META_KEY) !== null;
+	if (env.TSUZUKI_ENGINE === "fake") {
+		if (!marked) workspace.store.setMeta(FAKE_ENGINE_META_KEY, new Date().toISOString());
+		return;
+	}
+	if (marked) {
+		throw new Error(
+			"This novel folder was used with TSUZUKI_ENGINE=fake, so its content checks are fake. " +
+				'Start a new folder with "tsuzuki init" before using a real engine.',
+		);
+	}
+}
+
 /**
  * Opens the workspace named by `-C` (default: the current folder), runs `fn`, and closes it.
  * A mutating command passes its name as `exclusive` to hold the novel's lock meanwhile;
@@ -122,6 +144,7 @@ export async function withWorkspace<T>(
 ): Promise<T> {
 	const workspace = openWorkspace(values.dir ?? ".", exclusive === null ? {} : { exclusive });
 	try {
+		if (exclusive !== null) guardFakeMarker(workspace);
 		return await fn(workspace);
 	} finally {
 		workspace.close();
