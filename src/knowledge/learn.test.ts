@@ -425,6 +425,66 @@ describe("learnStep", () => {
 		}
 	});
 
+	test("a terms refusal naming minors flags the group, and no later learn sends it again", async () => {
+		const workspace = book("zh");
+		const base = responder("zh", verbatimExamples("zh"));
+		const respond = (request: EngineRequest): FakeReply =>
+			request.json === TERMS_SCHEMA && request.body.startsWith("Source chapters 3:")
+				? { kind: "refusal", category: "sexual content involving minors" }
+				: base(request);
+		const { fake, engines } = fakeProvider({ respond });
+		const before = workspace.store.clearance();
+		const first = learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 });
+		await runStep(first).catch(() => undefined);
+		expect(workspace.store.getNotes(3)?.contentFlags.minorsInSexualContent).toBe(true);
+		expect(workspace.store.clearance()).toBeGreaterThan(before);
+
+		const sentFirst = fake.calls.length;
+		await learn(workspace, engines, 0);
+		const [rawOpening, humanOpening] = [LANGUAGES.zh.raw(3)[0], LANGUAGES.zh.human(3)[0]];
+		for (const call of fake.calls.slice(sentFirst)) {
+			expect(call.body).not.toContain(rawOpening);
+			expect(call.body).not.toContain(humanOpening);
+		}
+		const refusedTerms = fake.calls.filter(
+			(c) => c.json === TERMS_SCHEMA && c.body.startsWith("Source chapters 3:"),
+		);
+		expect(refusedTerms).toHaveLength(1);
+	});
+
+	test("a style refusal naming minors flags every sampled group; the next learn sends none of them", async () => {
+		const workspace = book("zh");
+		const base = responder("zh", verbatimExamples("zh"));
+		let refused = false;
+		const respond = (request: EngineRequest): FakeReply => {
+			if (request.json === STYLE_SCHEMA && !refused) {
+				refused = true;
+				return { kind: "refusal", category: "minors" };
+			}
+			return base(request);
+		};
+		const { fake, engines } = fakeProvider({ respond });
+		const first = learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 });
+		await expect(runStep(first)).rejects.toThrow(/naming minors/);
+		const styleCall = fake.calls.find((c) => c.json === STYLE_SCHEMA);
+		const sampled = [...(styleCall?.body ?? "").matchAll(/^## Chapter (\d+)$/gmu)].map((m) =>
+			Number(m[1]),
+		);
+		expect(sampled.length).toBeGreaterThan(0);
+		for (const index of sampled) {
+			expect(workspace.store.getNotes(index)?.contentFlags.minorsInSexualContent).toBe(true);
+		}
+
+		const sentFirst = fake.calls.length;
+		await learn(workspace, engines, 0);
+		for (const call of fake.calls.slice(sentFirst)) {
+			for (const index of sampled) {
+				expect(call.body).not.toContain(LANGUAGES.zh.raw(index)[0]);
+				expect(call.body).not.toContain(LANGUAGES.zh.human(index)[0]);
+			}
+		}
+	});
+
 	test("a group whose raw chapter is flagged for minors is never sent and is counted", async () => {
 		const workspace = book("zh");
 		workspace.store.saveNotes({

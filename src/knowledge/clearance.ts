@@ -3,9 +3,16 @@
 
 import { createHash } from "node:crypto";
 import type { Store, Workspace } from "../core/store.ts";
-import { type ChapterNotes, isClean, type Learned, type ModelChoice } from "../core/types.ts";
+import {
+	type ChapterNotes,
+	type ChapterRange,
+	isClean,
+	type Learned,
+	type ModelChoice,
+} from "../core/types.ts";
 import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
-import type { Engine, JsonSchema } from "../engines/engine.ts";
+import { type Engine, EngineError, type JsonSchema } from "../engines/engine.ts";
+import { MINORS_REFUSAL } from "./shared.ts";
 
 /** The learned bundle when its stamp equals `generation`, else null. */
 export function currentLearned(workspace: Workspace, generation: number): Learned | null {
@@ -42,13 +49,15 @@ type CachedPrompt<T> = {
 	isValid: (value: unknown) => value is T;
 };
 
-// One learn request: a structured call on `choice`, booked under `rawIndex`.
+// One learn request: a structured call on `choice`, booked under `rawIndex`. `sources` are the
+// raw ranges whose text, or whose paired human text, the prompt carries.
 type CachedRequest<T> = CachedPrompt<T> & {
 	engine: Engine;
 	runId: number;
 	rawIndex: number | null;
 	generation: number;
 	json: JsonSchema;
+	sources: ChapterRange[];
 };
 
 const replyKey = ({ choice, prefix, body }: CachedPrompt<unknown>) =>
@@ -65,7 +74,9 @@ export function cachedReply<T>(store: Store, prompt: CachedPrompt<T>): T | null 
  * One request through `engine`, answered from `meta` when this exact choice and
  * prompt was answered before. A reply is a function of its prompt alone, so it
  * needs no stamp. A new reply is booked in the ledger under purpose `learn`,
- * then saved; `costUsd` is 0 for a cached one.
+ * then saved; `costUsd` is 0 for a cached one. A refusal that names minors
+ * flags every clean raw chapter of `sources` (which raises the generation),
+ * so no part of the prompt is sent again, then throws.
  */
 export async function cachedCall<T>(
 	workspace: Workspace,
@@ -91,7 +102,35 @@ export async function cachedCall<T>(
 	store.addLedger([
 		ledgerEntry(result, { runId: request.runId, purpose: "learn", rawIndex: request.rawIndex }),
 	]);
+	if (
+		result.kind === "refusal" &&
+		MINORS_REFUSAL.test(`${result.detail} ${result.category ?? ""}`)
+	) {
+		const flagged = flagMinors(store, request.sources);
+		throw new EngineError(
+			"invalid-request",
+			`The provider refused a learn request naming minors. Raw chapters ${flagged.join(", ") || "(none unflagged)"} are flagged and will never be sent.`,
+			{ engine: result.engine },
+		);
+	}
 	const reply = parseJsonReply(result, isValid);
 	store.setMeta(replyKey(request), JSON.stringify(reply));
 	return { reply, costUsd: result.costUsd };
+}
+
+// Flags the clean notes of every raw chapter in `ranges` for minors; returns the chapters flagged.
+function flagMinors(store: Store, ranges: ChapterRange[]): number[] {
+	const flagged: number[] = [];
+	for (const { from, to } of ranges) {
+		for (let index = from; index <= to; index++) {
+			const notes = store.getNotes(index);
+			if (!notes || !isClean(notes)) continue;
+			store.saveNotes({
+				...notes,
+				contentFlags: { ...notes.contentFlags, minorsInSexualContent: true },
+			});
+			flagged.push(index);
+		}
+	}
+	return flagged;
 }

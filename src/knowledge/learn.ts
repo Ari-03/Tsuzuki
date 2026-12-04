@@ -6,6 +6,7 @@ import type { Job, Step } from "../core/run.ts";
 import type { Store, Workspace } from "../core/store.ts";
 import type {
 	AlignmentGroup,
+	ChapterRange,
 	ExamplePassage,
 	Glossary,
 	GlossaryEntry,
@@ -126,6 +127,7 @@ export function learnStep(
 				rawIndex: g.raw.from,
 				generation,
 				json: TERMS_SCHEMA,
+				sources: [g.raw],
 			},
 			signal,
 		);
@@ -187,8 +189,14 @@ export function learnStep(
 			if (!group) throw new Error(`Unknown learn job ${job.id}`);
 			const checkUsd = await check.checkRange(group.raw, signal);
 			if (!isSendable(store, group.raw)) return { costUsd: checkUsd, mark: "blocked" };
-			const { costUsd } = await termsOf(group, signal);
-			return { costUsd: checkUsd + costUsd, mark: "done" };
+			try {
+				const { costUsd } = await termsOf(group, signal);
+				return { costUsd: checkUsd + costUsd, mark: "done" };
+			} catch (error) {
+				// A minors refusal flagged the group; the ledger already holds the call.
+				if (!isSendable(store, group.raw)) return { costUsd: checkUsd, mark: "blocked" };
+				throw error;
+			}
 		},
 		finish: async (signal) => {
 			const sendable = training.filter((g) => isSendable(store, g.raw));
@@ -208,9 +216,9 @@ export function learnStep(
 				entries: saved?.glossary.entries.filter((e) => e.origin === "manual") ?? [],
 			};
 			const glossary = mergeTerms(observations, base, "human");
-			const call: Call = async (prefix, body, json, isValid) => {
+			const call: Call = async (prefix, body, json, isValid, sources) => {
 				const request = { choice: config.translate, engine: translate, runId, rawIndex: null };
-				const parts = { ...request, generation, prefix, body, json, isValid };
+				const parts = { ...request, generation, prefix, body, json, isValid, sources };
 				return (await cachedCall(workspace, parts, signal)).reply;
 			};
 			const style = await learnStyle(store, config, sendable, call);
@@ -224,11 +232,13 @@ export function learnStep(
 }
 
 // One structured call on the translate choice, answered from the reply cache when it can be.
+// `sources` are the raw ranges of the groups whose text the body carries.
 type Call = <T>(
 	prefix: string,
 	body: string,
 	json: JsonSchema,
 	isValid: (value: unknown) => value is T,
+	sources: ChapterRange[],
 ) => Promise<T>;
 
 type Sample = { rawIndex: number; raw: string; human: string };
@@ -249,20 +259,25 @@ async function learnStyle(
 	call: Call,
 ): Promise<{ styleGuide: string; examples: ExamplePassage[] }> {
 	const oneToOne = training.filter((g) => g.raw.from === g.raw.to && g.human.from === g.human.to);
-	const samples: Sample[] = spread(oneToOne.length > 0 ? oneToOne : training, STYLE_SAMPLES).map(
-		(g) => ({
-			rawIndex: g.raw.from,
-			raw: rangeText(store, "raw", g.raw),
-			human: rangeText(store, "human", g.human),
-		}),
-	);
+	const sampled = spread(oneToOne.length > 0 ? oneToOne : training, STYLE_SAMPLES);
+	const samples: Sample[] = sampled.map((g) => ({
+		rawIndex: g.raw.from,
+		raw: rangeText(store, "raw", g.raw),
+		human: rangeText(store, "human", g.human),
+	}));
 	const body = samples
 		.map(
 			(s) => `## Chapter ${s.rawIndex}\n\n### Source\n\n${s.raw}\n\n### Translation\n\n${s.human}`,
 		)
 		.join("\n\n");
 	const instructions = styleInstructions(LANGUAGE[config.book.sourceLang]);
-	const reply = await call(instructions, body, STYLE_SCHEMA, isStyleReply);
+	const reply = await call(
+		instructions,
+		body,
+		STYLE_SCHEMA,
+		isStyleReply,
+		sampled.map((g) => g.raw),
+	);
 	return {
 		styleGuide: reply.styleGuide.trim(),
 		examples: checkExamples(reply.examples, samples),
@@ -340,12 +355,15 @@ async function learnVoices(
 	const lines = sampleLines(store, training, characters);
 	const body = characters
 		.map((c) => {
-			const sampled = (lines.get(c.source) ?? []).map((line) => `- ${line}`).join("\n");
+			const sampled = (lines.get(c.source) ?? []).map(({ line }) => `- ${line}`).join("\n");
 			return `## ${c.source} → ${c.rendering} (${c.gender})\n\n${sampled || "(no lines found)"}`;
 		})
 		.join("\n\n");
 	const instructions = voicesInstructions(LANGUAGE[config.book.sourceLang]);
-	const reply = await call(instructions, body, VOICES_SCHEMA, isVoicesReply);
+	const sources = [...new Set([...lines.values()].flat().map(({ group }) => group))].map(
+		(g) => g.raw,
+	);
+	const reply = await call(instructions, body, VOICES_SCHEMA, isVoicesReply, sources);
 	const bySource = new Map(characters.map((c) => [c.source, c]));
 	const voices = new Map<string, VoiceSheet>();
 	for (const voice of reply.voices) {
@@ -360,15 +378,18 @@ async function learnVoices(
 	return [...voices.values()];
 }
 
+// A sampled paragraph and the group it came from.
+type Line = { line: string; group: Paired };
+
 // Paragraphs of the human training chapters that mention each character, dialogue first,
 // spread over the book.
 function sampleLines(
 	store: Store,
 	training: Paired[],
 	characters: GlossaryEntry[],
-): Map<string, string[]> {
+): Map<string, Line[]> {
 	const found = new Map(
-		characters.map((c) => [c.source, { dialogue: [] as string[], other: [] as string[] }]),
+		characters.map((c) => [c.source, { dialogue: [] as Line[], other: [] as Line[] }]),
 	);
 	for (const group of training) {
 		for (const paragraph of paragraphs(rangeText(store, "human", group.human))) {
@@ -376,7 +397,7 @@ function sampleLines(
 				if (!paragraph.includes(character.rendering)) continue;
 				const bucket = found.get(character.source);
 				const line = [...paragraph].slice(0, VOICE_LINE_CHARS).join("");
-				(DIALOGUE.test(paragraph) ? bucket?.dialogue : bucket?.other)?.push(line);
+				(DIALOGUE.test(paragraph) ? bucket?.dialogue : bucket?.other)?.push({ line, group });
 			}
 		}
 	}
