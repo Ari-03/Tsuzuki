@@ -2,7 +2,7 @@
 
 A local control panel for Tsuzuki. It runs on the owner's Mac, in the browser, on the same novel folders the CLI uses. The CLI stays and keeps working. `docs/ARCHITECTURE.md` is still the design of the pipeline; this document only adds the UI on top of it. Where the two disagree about pipeline behaviour, ARCHITECTURE wins.
 
-Companion files: `work-packages.md` (build order) and `ACCEPTANCE.md` (what the owner must be able to do at the end).
+Companion files: `work-packages.md` (build order), `ACCEPTANCE.md` (what the owner must be able to do at the end) and `round3.md` (the boundaries every page reads through: release, contained open, publish, run end, revision; decided in ADR 0002).
 
 ## 1. Decisions in one page
 
@@ -180,7 +180,7 @@ export type DriveOptions<J extends Job> = {
 };
 export type RunMeter = { cacheShare: number | null; hasEstimate: boolean };
 export type JobOutcome =
-	| { kind: "saved"; mark: JobResult["mark"]; costUsd: number }
+	| { kind: "saved"; mark: JobResult["mark"]; costUsd: number; costIsEstimate: boolean }
 	| { kind: "failed"; message: string };
 
 export function driveStep<J extends Job>(
@@ -193,7 +193,8 @@ The CLI's `runStep` becomes: `driveStep` with `attach` creating the status write
 
 - the provider handed to a step is always `workspaceEngines(...)`, so the clearance gate sees every request;
 - the budget guard and the controller's reserve rule are the existing ones;
-- the clearance generation is read where the step is built, and a run whose jobs raised it ends `paused` for `clearance-changed` without running `finish`;
+- the clearance generation is read where the step is built, and a run whose jobs raised it ends `paused` for `clearance-changed` without running `finish`; it is compared again after `finish`, so a `finish` that raised it never ends the run `finished`;
+- a credit, spend-limit or auth error in `finish` pauses the run like one in a job, and resume runs `finish` again;
 - `finish` runs inside the controller, so its paid calls stay under Stop (abort), Pause (it completes), the budget (a call that does not fit pauses the run; resume runs `finish` again) and the live snapshots;
 - a budget set on the controller handed to `attach` is saved to `tsuzuki.json`, under the run's lock, before the controller takes it;
 - a fake-engine folder refuses a real engine before a run row is written.
@@ -211,8 +212,9 @@ export type RunRequest =
 	| { command: "translate"; range: ChapterRange | null; limit: number | null;
 	    retryFlagged: boolean; retryRefused: boolean;
 	    onlyFlagged?: boolean; // only flagged chapters, none untranslated (the UI's Redo); the CLI never sets it
+	    confirmed?: string;    // the plan revision the dialog showed; the UI always sends it
 	    run: RunOverrides }
-	| { command: "eval"; judge: boolean; run: RunOverrides };
+	| { command: "eval"; judge: boolean; confirmed?: string; run: RunOverrides };
 
 export type RunHooks = Pick<DriveOptions<Job>, "endOnPause" | "attach" | "onJob" | "warn">;
 export type RunReport = { outcome: StepOutcome; lines: string[] };
@@ -227,7 +229,7 @@ export type PreparedRun = {
 export function prepareRun(workspace: Workspace, engines: EngineProvider, request: RunRequest): PreparedRun;
 ```
 
-`lines` are the sentences a command prints after its outcome today (report path, glossary size, "the glossary was rebuilt because ...", pairs left out). The CLI prints them; the UI shows them in the run's end card. The caller holds the novel's lock around `prepareRun` and `run`.
+`lines` are the sentences a command prints after its outcome today (report path, glossary size, "the glossary was rebuilt because ...", pairs left out). The CLI prints them; the UI shows them in the run's end card. The caller holds the novel's lock around `prepareRun` and `run`. When the request carries `confirmed`, `prepareRun` plans the run again under that lock and throws `PlanChanged` unless the plan's `revision` (the sha256 of the plan and the generation) is the confirmed one, so a run never starts on numbers or a prompt the owner did not see.
 
 ## 5. The run manager
 
@@ -294,7 +296,7 @@ Pauses the controller raises itself (budget reached, credit exhausted, spend lim
 
 ### The lock, the CLI and crashes
 
-- **The CLI holds the lock.** Starting anything in the UI fails with the sentence above. The novel's pages stay readable (reads take no lock; SQLite is in WAL mode). `lockStatus` shows a banner, "A terminal command (translate, started 09:10) is using this novel", and the page refreshes its data every 5 seconds while it is there. A command that starts or ends after the page opened shows too: while the tab is visible, the novel's layout asks for the lock alone (`getLock`, no database read) every 3 seconds and reloads the page's data when it changed. Live progress of a CLI run is not streamed.
+- **The CLI holds the lock.** Starting anything in the UI fails with the sentence above. The novel's pages stay readable (reads take no lock; SQLite is in WAL mode). `lockStatus` shows a banner, "A terminal command (translate, started 09:10) is using this novel". While the tab is visible, and when it becomes visible, the novel's layout asks every 3 seconds for the lock and the novel's revision (`getRevision`: `novelRevision` is built from `stat` of the database, its WAL, `tsuzuki.json`, the learned files and the lock, and opens no database) and reloads the page's data when either changed. So a command that starts, saves chapters or ends shows, including one that takes and releases the lock between two polls. Live progress of a CLI run is not streamed.
 - **The UI holds the lock.** A CLI command fails with "Another tsuzuki command (translate from the web UI, started 09:10) is using this novel." A run paused in the UI still holds it, as a run paused on a terminal does.
 - **The browser closes.** Nothing changes. Runs belong to the server. Reopening the page shows the run where it is.
 - **Ctrl-C on `tsuzuki ui`.** Once: every run drains (pause), workspaces close, the server exits. Twice: every run is stopped (abort), then exit. The same meaning as on the CLI. The manager registers these handlers itself, so they work in dev and production.
@@ -303,7 +305,7 @@ Pauses the controller raises itself (budget reached, credit exhausted, spend lim
 
 ### Tasks
 
-Import, align, saving settings, saving the export choice and a glossary edit are short locked operations with no controller. `task` takes the lock, emits `hello`-visible activity `{ kind: "task" }`, runs `fn`, closes the workspace and emits `end`. `align --verify` gets the task's `AbortSignal`, so Stop works for it; its budget guard is the existing one. A bare export (no choice change) takes no lock, as on the CLI. Builds of one novel run one at a time in the server process, and Build is refused while the server runs translate on that novel, which rebuilds the EPUB itself; the Export page disables Build with the same sentence (`buildBlockText`).
+Import, align, saving settings, saving the export choice and a glossary edit are short locked operations with no controller. `task` takes the lock, emits `hello`-visible activity `{ kind: "task" }`, runs `fn`, closes the workspace and emits `end`. `align --verify` gets the task's `AbortSignal`, so Stop works for it; its budget guard is the existing one. A bare export (no choice change) takes no lock, as on the CLI. Builds are not serialized: each writes its manifest and then renames its file, and a file that does not hash to its manifest is invalid (ADR 0002), so builds that overlap, with each other or with a translate run in any process, can at worst leave a file the Export page asks to build again.
 
 ## 6. Live updates
 
@@ -326,7 +328,7 @@ export type RunEnd = { command: string; runId: number | null; at: number } & (
 export type NovelEvent =
 	| { type: "hello"; serverId: string; activity: Activity | null; last: RunEnd | null }
 	| { type: "snapshot"; activity: Activity }
-	| { type: "job"; runId: number; label: string; rawIndex: number | null; result: JobOutcome }
+	| { type: "job"; runId: number; label: string; rawIndex: number | null; result: JobOutcome } // carries costIsEstimate
 	| { type: "notice"; level: "info" | "warn"; text: string }
 	| { type: "end"; end: RunEnd };
 ```
@@ -357,9 +359,9 @@ The server can spend money and read novels, so it treats every request as hostil
 5. **No CORS headers**, ever, so another origin cannot read a response even if it could send a request.
 6. **No path comes from the browser.**
    - A novel is named by its folder name inside the library. `novelDir(id)` accepts one path segment matching `^[\p{L}\p{N}][\p{L}\p{N} ._-]*$`, joins it to the library root, and checks the result is a direct child holding a `tsuzuki.json`.
-   - Links are followed only into the novel. A novel folder that is a symbolic link is neither listed nor opened, and `novelDir` refuses a novel with a link at any entry Tsuzuki keeps (`tsuzuki.json`, `tsuzuki.db` and its `-wal`/`-shm`, `tsuzuki.lock`, `imports/`, `imports/raw/`, `imports/human/`, `learned/`, `out/`, `out/chapters/`, `eval/`). Before the server reads a file in a novel (the glossary, an eval report or its stamp, the EPUB) or writes an upload, `staysInside` resolves it with `realpath` (for a path not written yet, the nearest existing folder above it) and refuses it unless it stays inside the novel folder.
+   - Links are followed only into the novel. A novel folder that is a symbolic link is neither listed nor opened, and `novelDir` refuses a novel with a link at any entry Tsuzuki keeps (`tsuzuki.json`, `tsuzuki.db` and its `-wal`/`-shm`, `tsuzuki.lock`, `imports/`, `imports/raw/`, `imports/human/`, `learned/`, `out/`, `out/chapters/`, `eval/`). Every file Tsuzuki keeps in a novel is read through `readInside` (`src/core/fs.ts`): it resolves the path with `realpath`, refuses it unless it stays inside the novel folder, and reads the resolved path. The shared loaders use it (`loadLearned` for all five learned files, the published eval report, the EPUB bytes, the glossary edit), so the pages and the paid prompts get the same check. Before an upload is written, `staysInside` (same file) checks the nearest existing folder above it.
    - Import is an upload (section 8). File names are reduced to their base name; only `.epub`, `.txt`, `.md`, `.html`, `.htm` are kept; the server writes only under `<novel>/imports/<side>/`.
-   - The EPUB download streams `workspace.paths.epub`, a path the server derives from the config, and only while its build stamp is current (409 with a sentence otherwise; section 9, "Export"). An eval report is named by its run id, an integer.
+   - The EPUB download serves the bytes `epubState` read and hashed for `workspace.paths.epub`, a path the server derives from the config, and only while the file is valid (409 with a sentence otherwise; section 9, "Export"). An eval report is named by its run id, an integer.
    - No endpoint lists or reads a folder outside the library.
 7. **Novel text is rendered as text.** Raw chapters, fan translations and model output are untrusted. They go through React as text nodes or through a markdown renderer that drops raw HTML. `dangerouslySetInnerHTML` is not used anywhere.
 8. **Exact dependency versions** and a committed lockfile (section 2).
@@ -383,7 +385,7 @@ A browser cannot give a server an absolute path, and letting the page type one w
 2. `POST /api/novels/$novel/import` (multipart, a server route; fields `raw` and `human`, and `minChars`). Inside `manager.task(novel, "import", ...)`:
    - write each side's files to `<novel>/imports/<side>.tmp/`, then swap it in for `<novel>/imports/<side>/`;
    - call `importSides` (the CLI's import) with `<novel>/imports/<side>/book.epub` or the folder;
-   - return per side: chapter count, titles of the first and last chapter, and the skipped items with reasons.
+   - return per side: chapter count, the titles of the first and last chapter where they are released (`releasedChapter`; null otherwise, and the page then prints the count alone), and the skipped items with reasons.
 3. Limits: 500 MB per request (`maxRequestBodySize`), 20,000 files, duplicate base names rejected with a sentence naming them.
 
 The novel folder then holds its own sources, which also makes a later reimport of the same files a no-op by hash, as today. The CLI's `import --raw <path>` is unchanged and still reads any path. Reimport consequences (alignment cleared, generation raised) are the store's and are shown by the pipeline page afterwards.
@@ -489,7 +491,7 @@ Each step is `done`, `next` (exactly one), `waiting` (an earlier step is missing
 | Prepass | Every raw chapter from the prepass start has notes that are current or blocking | "N chapters need notes" |
 | Eval | An eval report exists. Optional: it never blocks Translate, but is `next` before the first translate run. | |
 | Translate | No pending chapter after the fan translation | Counts by state |
-| Export | The EPUB exists, its build stamp is current, and it is newer than the last saved chapter | |
+| Export | The EPUB is valid and up to date (`epubState`): its bytes match its manifest, every item in it is still released, and a build now would hold the same items | |
 
 Buttons for paid steps open a confirmation with what is known beforehand:
 
@@ -507,7 +509,7 @@ Translate                                                                      �
                                                         [ Cancel ]  [ Start translating ]
 ```
 
-The numbers come from `planTranslate` (the CLI's `--dry-run`), which takes no lock and makes no call. The start button opens only once the plan for the fields as they are now has arrived; while it loads, or when planning fails, it stays disabled. For an eval with the judge ticked, the plan also counts the judge calls (`planJudge`: one per held-out group that would be sent and has no saved verdict) and shows their estimate on its own line, so the dialog never says "nothing is sent" while the judge would be paid. With no budget set the dialog says "No budget: this run can spend without a cap." Learn and prepass have no advance estimate (building their job lists writes to the store), so their dialogs show the model, the budget and the spend so far. The learn dialog also asks for the holdout, "Chapters kept back to test quality": it starts at the novel's setting lowered to leave at least one aligned pair to learn from, and refuses a number that would leave none.
+The numbers come from `planTranslate` (the CLI's `--dry-run`), which takes no lock and makes no call. The start button opens only once the plan for the fields as they are now has arrived; while it loads, or when planning fails, it stays disabled. The plan is fetched again when the novel's revision changes, and Start sends the plan's `revision`; if the plan changed between the dialog and the lock, the run does not start and the dialog shows the new numbers. After a clearance change the plan also says how many translated chapters are kept as they are (restamped, free) and how many are translated again. For an eval with the judge ticked, the plan also counts the judge calls (`planJudge`: one per held-out group that would be sent and has no saved verdict; it says apart "no group can be scored yet" and "all already scored") and shows their estimate on its own line, so the dialog never says "nothing is sent" while the judge would be paid. With no budget set the dialog says "No budget: this run can spend without a cap." Learn and prepass have no advance estimate (building their job lists writes to the store), so their dialogs show the model, the budget and the spend so far. The learn dialog also asks for the holdout, "Chapters kept back to test quality": it starts at the novel's setting lowered to leave at least one aligned pair to learn from, and refuses a number that would leave none.
 
 ### Import
 
@@ -559,7 +561,7 @@ Chapters   [ All 1,180 ] [ Done 302 ] [ Flagged 3 ] [ Refused 0 ] [ Blocked 2 ] 
   With the 3 flagged selected:  [ Redo flagged chapters… ]
 ```
 
-"Redo flagged chapters" starts `translate` with `onlyFlagged` over the flagged chapters' span, so untranslated chapters between them are not sent; `--retry-flagged` on the CLI keeps its meaning. One loader returns every row (a few thousand small objects); filtering is in the browser and the filter is a search param, so it survives reload and can be linked. A chapter is shown as `blocked` as soon as its content check says so, before translate has recorded anything, so the owner sees it early.
+"Redo flagged chapters" starts `translate` with `onlyFlagged` over the flagged chapters' span, so untranslated chapters between them are not sent; `--retry-flagged` on the CLI keeps its meaning. One loader returns every row (a few thousand small objects); filtering is in the browser and the filter is a search param, so it survives reload and can be linked. A chapter is shown as `blocked` as soon as its content check says so, before translate has recorded anything, so the owner sees it early. A translated chapter whose row is stale (built before the clearance last changed) shows as "to translate again" and counts as pending.
 
 ### Reader
 
@@ -575,7 +577,7 @@ Chapters   [ All 1,180 ] [ Done 302 ] [ Flagged 3 ] [ Refused 0 ] [ Blocked 2 ] 
 └────────────────────────────┴─────────────────────────────┴────────────────────────────────┘
 ```
 
-Columns scroll together. The raw column carries `lang` (zh, ko or ja) so the right glyphs are used. For a chapter inside an aligned pair the third column shows the pair's fan-translated chapters, unless another raw chapter of the pair is blocked: those chapters render the blocked one too, so the column is replaced by a sentence saying why; for a held-out chapter a switch shows the eval translation instead of none. Columns with nothing to show collapse.
+Columns scroll together. The raw column carries `lang` (zh, ko or ja) so the right glyphs are used. All text comes through the release reads (ADR 0002). The machine column shows `releasedTranslation`; a stale row shows a sentence instead of its text. For a chapter inside an aligned pair the third column shows the pair's fan-translated chapters when each is released (`releasedChapter`), which needs clean notes on every raw chapter of the pair; otherwise the column is replaced by a sentence saying why (a chapter of the pair is blocked, or not checked yet). For a held-out chapter a switch shows the eval translation instead of none, and the pager and the tabs keep `purpose` and `run`. Columns with nothing to show collapse.
 
 ### Glossary
 
@@ -589,7 +591,7 @@ Glossary   [ Glossary 1,204 ] [ Style guide ] [ Voices 12 ] [ Examples 3 ]
   青云宗   Azure Cloud  org         provisional   prepass   12        –
 ```
 
-"Add a term…" and an Edit button on each row open a form for one entry (package P16): rendering, status, also-accepted renderings, other source forms, kind, gender, note and "allow short". Saving writes `learned/glossary.json` as a `glossary` task under the novel's lock, so it is refused during a run, and always sets `origin: "manual"`, which is the only kind of hand edit that survives a rebuild (ADR 0001). Only a `manual` entry can be deleted. It writes the glossary file only and never touches the bundle's stamp, so it cannot make a stale bundle look current. While the bundle is stale, `learnedView` returns only the `manual` entries and withholds the style guide, voices and examples, since they may quote a chapter blocked since; the banner says so. Manual entries stay editable then, but saving a learned entry is refused under the lock, because it would carry the stale entry's fields through the next learn. A term can be added only once learn has run. The note stays with the owner; prompts carry the term, its rendering, kind and gender.
+"Add a term…" and an Edit button on each row open a form for one entry (package P16): rendering, status, also-accepted renderings, other source forms, kind, gender, note and "allow short". Saving writes `learned/glossary.json` as a `glossary` task under the novel's lock, so it is refused during a run, and always sets `origin: "manual"`, which is the only kind of hand edit that survives a rebuild (ADR 0001). Only a `manual` entry can be deleted. It writes the glossary file only and never touches the bundle's stamp, so it cannot make a stale bundle look current. While the bundle is stale, `releasedLearned` (which `learnedView` and the edit both use) returns only the `manual` entries and withholds the style guide, voices and examples, since they may quote a chapter blocked since; the banner says so. Manual entries stay editable then, but saving a learned entry is refused under the lock, because it would carry the stale entry's fields through the next learn, and an edit that clashes with a hidden entry is refused with a sentence that names nothing from it. A term can be added only once learn has run. The note stays with the owner; prompts carry the term, its rendering, kind and gender.
 
 ### Eval
 
@@ -603,7 +605,7 @@ Eval     Run #9 · claude-sonnet-5-5 · medium · 8 chapters · $0.29        [ R
   Read side by side:  [ 404 ] [ 405 ] [ 406 ] …
 ```
 
-The report is the markdown file the eval already writes, rendered. The side-by-side links open the reader with that run's saved eval translation (`?purpose=eval&run=<id>`, read from the report's stamp after the block check). The eval writes `eval/<runId>/` side-by-side files only for groups whose raw chapters are all clean, and replaces that folder whole when a report is rewritten. A report whose stamp (`eval/report-<runId>.json`) is missing, older than the clearance generation, or a link out of the novel shows only its title, cost and chapter table, no side-by-side links, and a banner with the reason: its findings and judge quotes may hold text of a chapter blocked since.
+The report is the eval's published record, `eval/report-<runId>.json` (markdown, cost numbers with the estimate flag, chapters), read through `releasedEvalRun`; the page renders the markdown and shows the numbers as data. The side-by-side links open the reader with that run's saved eval translation (`?purpose=eval&run=<id>`, after the block check). A report whose record is missing, older than the clearance generation, or a link out of the novel shows only its cost numbers and chapter statuses, no side-by-side links, and a banner with the reason: its findings and judge quotes may hold text of a chapter blocked since.
 
 ### Export
 
@@ -617,7 +619,7 @@ Export
   ~/novels/lotm/out/lord-of-the-mysteries.epub   [ Copy path ]   [ Download ]
 ```
 
-The counts are the ones the last build recorded in its stamp (`epubBuild`), including the "not translated yet" placeholders between translated chapters, not counts read from the database. A file built before the clearance generation last rose, or with no stamp, may hold a chapter blocked since: the page says to build it again and hides Download, and the download route refuses it. A blocked chapter is always a placeholder titled "Chapter N", whatever its translate row says.
+The counts are the ones the last build recorded in its manifest, including the "not translated yet" placeholders between translated chapters, not counts read from the database. A file that is not valid (`epubState`: no manifest, bytes from another build, or an item that is no longer released, such as a chapter blocked since or a stale translation) gets a line saying to build it again and no Download, and the download route refuses it. A blocked chapter is always a placeholder titled "Chapter N", whatever its translate row says, and a fan-translated chapter is included only when it is released.
 
 ### Settings
 
@@ -660,7 +662,7 @@ No text of a blocked chapter is rendered in the reader, raw or otherwise. There 
 
 The button is there only when such a provider is set up; it starts `translate` with `retryRefused` for that chapter.
 
-**The clearance pause.** The state is read from the store (`learned` not current, with the reason), not from the event, so the card is there after a reload or a server restart too. On the pipeline page and in the run's end card:
+**The clearance pause.** The state is read from the store, not from the event, so the card is there after a reload or a server restart too. It is open while something is still set aside: the bundle is stale, clean notes are older than the counter, a translated chapter's row is stale, or no translate run has started since the counter was last raised (`clearanceRaisedAfterRun`). It does not depend on how the last run ended. On the pipeline page and in the run's end card:
 
 ```
 ┌ Translation is paused ────────────────────────────────────────────────────────────────┐

@@ -12,7 +12,7 @@ What the architect checks when the build is finished. Each item is something the
 
 4. "New novel" with a title, folder name, language and provider creates the folder with a `tsuzuki.json` that `tsuzuki status -C <folder>` accepts, and lands on the import page.
 5. A folder name with a slash, `..` or a leading dot is refused with a sentence, and nothing is created.
-6. Dropping an EPUB, or choosing a folder of `.txt`, `.md` or `.html` files, for the raw side and the fan-translation side imports both. The page shows the chapter count and the first and last title for each side, and lists skipped items with the reason.
+6. Dropping an EPUB, or choosing a folder of `.txt`, `.md` or `.html` files, for the raw side and the fan-translation side imports both. The page shows the chapter count for each side, the first and last title where they are cleared to show (always for a raw side with no blocked chapter at either end; for the fan side once it is paired and checked), and lists skipped items with the reason.
 7. The owner's original files are unchanged after an import (same hash).
 8. Importing changed files for a side that was already used shows, on the pipeline page, that the pairing must be redone and what was learned is out of date.
 
@@ -43,7 +43,7 @@ What the architect checks when the build is finished. Each item is something the
 ## Chapters and reading
 
 24. The chapter table lists every raw chapter with its state, and the filters Done, Flagged, Refused, Blocked and Pending each show exactly the chapters `tsuzuki status` lists for that state, with one deliberate difference: a chapter whose content check flagged it is Blocked in the table as soon as the check says so, while `tsuzuki status` counts it as pending until translate reaches it and records the block. The table is the truthful one, because that chapter will never be sent. The chosen filter survives a reload.
-25. The reader shows the raw text, the machine translation and, where the fan translation covers the chapter, the fan translation, side by side and scrolling together.
+25. The reader shows the raw text, the machine translation and, where the fan translation covers the chapter and the pair has passed its content check, the fan translation, side by side and scrolling together.
 26. A flagged chapter shows its text and each problem the checks found, in words. "Redo" sends only flagged chapters again.
 27. A refused chapter says which provider declined it and that this is the provider's policy. It offers one more attempt only on a set-up provider that has not refused it. **(scripted)**
 
@@ -51,7 +51,7 @@ What the architect checks when the build is finished. Each item is something the
 
 28. A chapter the content check flagged for sexual content involving minors, or whose check was refused, is shown as blocked in the table, with an explanation in plain language in the reader. No text of that chapter is shown, and no button anywhere sends it. **(scripted)**
 29. No path through the UI sends a blocked chapter to any model: not Redo, not "send to another provider", not a new run with any option. The engine's call log in the test shows zero requests carrying that chapter after the flag. **(scripted)**
-30. When a provider refuses a chapter for minors in the middle of a run, the run ends paused, and the UI shows the clearance card: which chapter, that it will not be translated, that what was learned is set aside, and three steps to continue. The steps enable in order, and after them translation continues without that chapter. The card is still there after a page reload and after a server restart. **(scripted)**
+30. When a provider refuses a chapter for minors in the middle of a run, the run ends paused, and the UI shows the clearance card: which chapter, that it will not be translated, that what was learned is set aside, and three steps to continue. The steps enable in order, and after them translation continues without that chapter. The card is still there after a page reload and after a server restart, and until translation has continued, however the runs in between ended. Chapters translated before the refusal show no text and are not in the EPUB until then; afterwards the ones whose prompt did not change are back without a second paid call. **(scripted)**
 31. The same card, with the matching first sentence, appears when the alignment changed, the holdout changed or raw chapters were reimported with changed text.
 32. In a novel folder that was used with the fake engine, starting a step with a real provider is refused with the sentence that says to start a new folder.
 
@@ -59,12 +59,12 @@ What the architect checks when the build is finished. Each item is something the
 
 33. The glossary page lists every entry with its rendering, kind, status and origin, can be searched, and shows the style guide, voices and example passages. An entry can be changed or added there; it is then marked as set by the owner, is still there after a reload and after learn runs again, and the next translate run uses it. An edit is refused while a run is going.
 34. After an eval run its report is readable in the UI with the measured cost per chapter and the projected cost of the rest of the book, and each held-out chapter opens side by side with the fan translation.
-35. Export builds the EPUB, shows where it is and how many chapters and placeholders it has, and Download saves a file that opens in an e-reader app. "Fan-translated chapters first" is remembered.
+35. Export builds the EPUB, shows where it is and how many chapters and placeholders it has, and Download saves a file that opens in an e-reader app, and is refused for a file that holds anything not cleared to show now or that is not the file its last build recorded. "Fan-translated chapters first" is remembered.
 36. Settings shows each provider as ready or unavailable with the reason; lets the owner change the translate, cheap and backup models (only models with a price), the budget and chapters at once; and refuses to save while a run is going, with a sentence.
 
 ## Working with the CLI
 
-37. While a CLI command runs on a novel, the UI shows that a terminal command is using it, stays readable, and refuses to start anything with the CLI's own "Another tsuzuki command ..." sentence. The chapter table catches up within a few seconds as the CLI saves chapters.
+37. While a CLI command runs on a novel, the UI shows that a terminal command is using it, stays readable, and refuses to start anything with the CLI's own "Another tsuzuki command ..." sentence. The chapter table catches up within a few seconds as the CLI saves chapters, and so does any page after a command that started and ended between two looks.
 38. While the UI runs or holds a paused run on a novel, a CLI command on that novel is refused with a sentence naming the web UI. A different novel is unaffected.
 39. A novel worked on in the UI can be continued with the CLI and the other way round: `tsuzuki status` and the UI agree on every count after either, apart from the early Blocked state item 24 describes.
 40. Every CLI command behaves as before: the existing unit and end-to-end tests pass with no changed assertion.

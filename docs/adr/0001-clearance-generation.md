@@ -47,7 +47,7 @@ What does not raise it, on purpose:
 |---|---|---|
 | Learned bundle (glossary, style guide, examples, voices, length ratio) | `meta.learned_generation` | it equals the counter (`currentLearned`) |
 | Notes summary and terms | `chapter_notes.generation` (new column) | the notes are clean and the column equals the counter |
-| Translation text and findings | `translations.generation` (new column) | it equals the counter |
+| Translation text and findings | `translations.generation` (new column) | it equals the counter. Read for display, export and scoring only through `releasedTranslation` ([ADR 0002](0002-release-and-publish.md)) |
 | A provider request | `EngineRequest.generation` | the gate, before each attempt |
 
 Each step builder (`learnStep`, `prepassStep`, `translateStep`, `align` with `--verify`, the eval report) reads the counter once, first, and uses that one number for every comparison and every stamp in the run. It never re-reads. If the counter moves, the gate stops the run.
@@ -158,7 +158,7 @@ Every existing stamp is NULL, so every existing artifact is stale. Flags are kep
 
 - Any clearance change stops `translate`, `eval` and `prepass` until `learn` and `prepass` have run again. Clean to flagged after a clean check is rare (a provider's minors refusal on a prepass-clean chapter, or a reimport), and the rebuild replays cached replies.
 - Fixing an alignment by hand now invalidates what was learned through the wrong pairing. Before, it did not.
-- Eval rows saved before a change are translated again by the next `eval`, since the judge may not see them.
+- Translate and eval rows saved before a change are stale. The next run restamps those whose prompt is unchanged and translates the rest again (ADR 0002).
 - A `--retry-flagged` run after a change goes without the "last attempt" note for rows saved before it.
 - Hand edits to glossary entries that are not `manual` are lost when learn rebuilds a stale bundle.
 
@@ -176,5 +176,9 @@ Round 5 (A24 to A30) found refusals naming minors handled in each caller, each w
 - **Blocks belong to the text.** Notes that are not clean record the text's sha256 in `blocked_texts` when they land, and every other raw chapter with that text is flagged in the same transaction. Clean notes for a blocked text are saved flagged.
 - **align --set.** A changed alignment is saved, and the counter raised, before `--verify` builds anything to send.
 - **Schema 4** adds `refused_prompts` and backfills `blocked_texts` from existing flags, raising the counter only when a clean copy was flagged.
+
+## Addendum: release and publish
+
+The stamp rule was enforced for requests only. [ADR 0002](0002-release-and-publish.md) enforces it for text that is shown, exported or scored (`releasedTranslation`, `releasedChapter`), adds `translations.prompt_hash` so a stale translation is restamped when its prompt is unchanged, and replaces the EPUB's generation stamp with a manifest of what the file holds. `saveLearned` writes the bundle's stamp as `"<generation> <nonce>"`, and `loadLearned` reads it before and after the files, so a save that overlaps a read makes the bundle read as stale.
 
 Declined (A28): a translate refusal flags only the target chapter, not its context (examples, the previous tail, summaries). A request-level refusal cannot be pinned on one context source, and flagging all of them would block chapters that passed their own check. This is an owner decision, recorded in ARCHITECTURE section 10.
