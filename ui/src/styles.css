@@ -1,1 +1,103 @@
 @import "tailwindcss";
+
+/*
+ * Tsuzuki's look: cool paper and indigo ink, a reading face for anything the
+ * owner reads and the system face for controls. Colours are CSS variables so
+ * one set of utility classes (bg-paper, text-ink, border-rule, ...) works in
+ * light and dark; dark follows the system setting.
+ */
+:root {
+	color-scheme: light dark;
+	--paper: #eef1f3;
+	--surface: #fbfcfc;
+	--sunk: #e4e8eb;
+	--ink: #1d2433;
+	--ink-soft: #4a5263;
+	--muted: #6b7385;
+	--rule: #d3d9de;
+	--indigo: #34518a;
+	--indigo-soft: #dfe6f3;
+	--on-indigo: #ffffff;
+	--moss: #3f6b4e;
+	--moss-soft: #dcebe0;
+	--ochre: #85570c;
+	--ochre-soft: #f3e6cc;
+	--plum: #7b3f69;
+	--plum-soft: #efdfea;
+	--brick: #9b3b2f;
+	--brick-soft: #f4dfdb;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--paper: #12161d;
+		--surface: #1a1f28;
+		--sunk: #232a35;
+		--ink: #e3e6ea;
+		--ink-soft: #b9bfca;
+		--muted: #8d95a5;
+		--rule: #2e3644;
+		--indigo: #93aee0;
+		--indigo-soft: #24314a;
+		--on-indigo: #12161d;
+		--moss: #8cc2a0;
+		--moss-soft: #1f3328;
+		--ochre: #e0b36a;
+		--ochre-soft: #3a2e17;
+		--plum: #d49ac4;
+		--plum-soft: #3a2433;
+		--brick: #e59a8c;
+		--brick-soft: #3d2420;
+	}
+}
+
+@theme inline {
+	--color-paper: var(--paper);
+	--color-surface: var(--surface);
+	--color-sunk: var(--sunk);
+	--color-ink: var(--ink);
+	--color-ink-soft: var(--ink-soft);
+	--color-muted: var(--muted);
+	--color-rule: var(--rule);
+	--color-indigo: var(--indigo);
+	--color-indigo-soft: var(--indigo-soft);
+	--color-on-indigo: var(--on-indigo);
+	--color-moss: var(--moss);
+	--color-moss-soft: var(--moss-soft);
+	--color-ochre: var(--ochre);
+	--color-ochre-soft: var(--ochre-soft);
+	--color-plum: var(--plum);
+	--color-plum-soft: var(--plum-soft);
+	--color-brick: var(--brick);
+	--color-brick-soft: var(--brick-soft);
+	--font-serif: "Iowan Old Style", "Charter", "Palatino", "Book Antiqua", Georgia, serif;
+	--font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+}
+
+/* Source text picks fonts made for its script. */
+:lang(zh) {
+	font-family: "Songti SC", "PingFang SC", "Noto Serif CJK SC", serif;
+}
+:lang(ja) {
+	font-family: "Hiragino Mincho ProN", "Hiragino Sans", "Noto Serif CJK JP", serif;
+}
+:lang(ko) {
+	font-family: "AppleMyungjo", "Apple SD Gothic Neo", "Noto Serif CJK KR", serif;
+}
+
+/* Old-style figures in the reading face, lining tabular figures in numbers that move. */
+.font-serif {
+	font-variant-numeric: oldstyle-nums;
+}
+.tabular {
+	font-variant-numeric: lining-nums tabular-nums;
+}
+
+:focus-visible {
+	outline: 2px solid var(--indigo);
+	outline-offset: 2px;
+}
+
+dialog::backdrop {
+	background: rgb(18 22 29 / 0.45);
+}

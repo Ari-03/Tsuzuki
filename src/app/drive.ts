@@ -204,14 +204,24 @@ export async function driveStep<J extends Job>(
 			maxAttempts: MAX_ATTEMPTS,
 		});
 
-		// EPUB rebuilds run one at a time, in order.
+		// EPUB rebuilds run one at a time, in order, and at most one waits: a waiting
+		// rebuild reads every chapter saved by the time it starts, so a second one
+		// queued behind it would add nothing. Without this, chapters that save faster
+		// than a book builds (cached replies) queue a rebuild per 25 chapters.
 		let rebuilds = Promise.resolve();
+		let waiting = false;
 		const rebuild = () => {
 			const fn = options.rebuildEpub;
-			if (!fn) return;
-			rebuilds = rebuilds.then(fn).catch((error: unknown) => {
-				options.warn(`Could not rebuild the EPUB: ${messageOf(error)}`);
-			});
+			if (!fn || waiting) return;
+			waiting = true;
+			rebuilds = rebuilds
+				.then(() => {
+					waiting = false;
+					return fn();
+				})
+				.catch((error: unknown) => {
+					options.warn(`Could not rebuild the EPUB: ${messageOf(error)}`);
+				});
 		};
 
 		// What `attach` subscribes to: the controller's snapshots until the run ends on a pause.

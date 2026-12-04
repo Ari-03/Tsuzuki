@@ -1,0 +1,201 @@
+// Hand edits to learned/glossary.json (P16; DESIGN section 9, "Glossary").
+// Each call reads the file, changes one entry, checks the whole glossary and
+// writes it back atomically. A saved entry is always `manual`, the one origin
+// learn keeps when it rebuilds a stale bundle (ADR 0001). Neither function
+// touches the bundle's stamp (meta.learned_generation) or calls saveLearned,
+// so an edit can never make a stale bundle look current. The callers run them
+// inside `RunManager.task(novel, "glossary", ...)`, which holds the lock.
+
+import { existsSync, readFileSync } from "node:fs";
+import { z } from "zod";
+import { writeFileAtomic } from "../../../src/core/fs.ts";
+import type { Workspace } from "../../../src/core/store.ts";
+import type { Glossary, GlossaryEntry } from "../../../src/core/types.ts";
+import {
+	aliasOfText,
+	alreadyThereText,
+	GLOSSARY_REFUSALS,
+	goneText,
+	ownEntryText,
+	unreadableText,
+} from "../shared/words-glossary-edit.ts";
+
+/** What the edit dialog sends: the fields the owner can change, and whether this is a new term. */
+export type GlossaryEdit = Pick<
+	GlossaryEntry,
+	| "source"
+	| "rendering"
+	| "type"
+	| "gender"
+	| "status"
+	| "aliases"
+	| "acceptedRenderings"
+	| "note"
+	| "allowShort"
+> & { adding: boolean };
+
+const termType = z.enum(["character", "place", "organization", "skill", "item", "title", "other"]);
+
+const gender = z.enum(["male", "female", "other", "unknown"]);
+
+const form = z.string().min(1);
+
+const entrySchema = z.object({
+	source: form,
+	rendering: form,
+	type: termType,
+	gender,
+	aliases: z.array(form),
+	status: z.enum(["locked", "provisional"]),
+	origin: z.enum(["human", "prepass", "manual"]),
+	acceptedRenderings: z.array(form),
+	reading: z.string().nullable(),
+	allowShort: z.boolean(),
+	chapterCount: z.number().int().nonnegative(),
+	firstSeen: z.number().int().nonnegative(),
+	note: z.string().nullable(),
+}) satisfies z.ZodType<GlossaryEntry>;
+
+// The whole file. Unknown fields (an old `basis`) are dropped, as the next learn would drop them.
+const glossarySchema = z
+	.object({
+		version: z.literal(1),
+		sourceLang: z.enum(["zh", "ko", "ja"]),
+		entries: z.array(entrySchema),
+	})
+	.superRefine(({ entries }, context) => {
+		const seen = new Set<string>();
+		for (const { source } of entries) {
+			if (seen.has(source))
+				context.addIssue({ code: "custom", message: `${source} is listed twice.` });
+			seen.add(source);
+		}
+	}) satisfies z.ZodType<Glossary>;
+
+// Code-unit order, as mergeTerms sorts, so the file never depends on the machine's locale.
+const bySource = (a: GlossaryEntry, b: GlossaryEntry) =>
+	a.source < b.source ? -1 : a.source > b.source ? 1 : 0;
+
+// A source form as the glossary stores it: NFC, no outer spaces (normalizeTerm for zh and ko;
+// a Japanese form with ruby still matches, because matching strips ruby from every form).
+const tidy = (text: string) => text.normalize("NFC").trim();
+
+// Trimmed, without empties, duplicates or `except`, in the order given.
+const tidyList = (items: string[], except: string) =>
+	[...new Set(items.map(tidy))].filter((item) => item !== "" && item !== except);
+
+const issueText = (error: z.ZodError) => error.issues[0]?.message ?? "";
+
+// The glossary on disk, checked. Refuses before learn and when the file does not pass the check.
+function readGlossary(workspace: Workspace): Glossary {
+	const path = workspace.paths.glossary;
+	if (!existsSync(path)) throw new Error(GLOSSARY_REFUSALS.notLearned);
+	let json: unknown;
+	try {
+		json = JSON.parse(readFileSync(path, "utf8"));
+	} catch (error) {
+		throw new Error(unreadableText(error instanceof Error ? error.message : String(error)));
+	}
+	const parsed = glossarySchema.safeParse(json);
+	if (!parsed.success) throw new Error(unreadableText(issueText(parsed.error)));
+	return parsed.data;
+}
+
+// The changed glossary, sorted and checked as a whole.
+function checked(glossary: Glossary): Glossary {
+	const parsed = glossarySchema.safeParse({
+		...glossary,
+		entries: glossary.entries.toSorted(bySource),
+	});
+	if (!parsed.success) throw new Error(issueText(parsed.error));
+	return parsed.data;
+}
+
+// Replaces the file in one rename, so a reader sees the old glossary or the new one.
+async function writeGlossary(workspace: Workspace, glossary: Glossary): Promise<void> {
+	await writeFileAtomic(workspace.paths.glossary, `${JSON.stringify(glossary, null, 2)}\n`);
+}
+
+// The glossary with `edit` applied, and the saved entry. Throws the refusals; writes nothing.
+function edited(workspace: Workspace, edit: GlossaryEdit) {
+	const glossary = readGlossary(workspace);
+	const source = tidy(edit.source);
+	const rendering = edit.rendering.trim();
+	if (source === "") throw new Error(GLOSSARY_REFUSALS.noSource);
+	if (rendering === "") throw new Error(GLOSSARY_REFUSALS.noRendering);
+
+	const current = glossary.entries.find((entry) => entry.source === source);
+	const others = glossary.entries.filter((entry) => entry !== current);
+	if (edit.adding && current) throw new Error(alreadyThereText(source));
+	if (!edit.adding && !current) throw new Error(goneText(source));
+	const owner = others.find((entry) => entry.aliases.includes(source));
+	if (edit.adding && owner) throw new Error(aliasOfText(source, owner.source));
+	const aliases = tidyList(edit.aliases, source);
+	const taken = aliases.find((alias) => others.some((entry) => entry.source === alias));
+	if (taken !== undefined) throw new Error(ownEntryText(taken));
+
+	const note = edit.note?.trim() ?? "";
+	const entry: GlossaryEntry = {
+		reading: null,
+		chapterCount: 0,
+		firstSeen: 0,
+		...current,
+		source,
+		rendering,
+		type: edit.type,
+		gender: edit.gender,
+		status: edit.status,
+		aliases,
+		acceptedRenderings: tidyList(edit.acceptedRenderings, rendering),
+		note: note === "" ? null : note,
+		allowShort: edit.allowShort,
+		origin: "manual",
+	};
+	return { glossary: checked({ ...glossary, entries: [...others, entry] }), entry };
+}
+
+// The glossary without the entry for `source`. Throws the refusals; writes nothing.
+function without(workspace: Workspace, source: string): Glossary {
+	const glossary = readGlossary(workspace);
+	const current = glossary.entries.find((entry) => entry.source === tidy(source));
+	if (!current) throw new Error(goneText(tidy(source)));
+	if (current.origin !== "manual") throw new Error(GLOSSARY_REFUSALS.onlyManual);
+	return checked({ ...glossary, entries: glossary.entries.filter((entry) => entry !== current) });
+}
+
+/** One glossary change, as `checkGlossaryChange` takes it. */
+export type GlossaryChange = { save: GlossaryEdit } | { delete: string };
+
+/**
+ * Runs the checks of a save or delete without writing. The server functions
+ * call it before taking the lock, so an ordinary refusal comes back as a
+ * sentence and does not show as a failed task; the locked call checks again.
+ */
+export function checkGlossaryChange(workspace: Workspace, change: GlossaryChange): void {
+	if ("save" in change) edited(workspace, change.save);
+	else without(workspace, change.delete);
+}
+
+/**
+ * Adds an entry, or changes the one with the same source, and saves it as
+ * `manual`. A changed entry keeps what learn counted (chapters seen in, first
+ * seen, reading); a new one starts at zero. Refuses an added source that is
+ * already there or is another entry's other form, an other form that has an
+ * entry of its own, and an edit of an entry that is gone. Returns the saved entry.
+ */
+export async function saveGlossaryEntry(
+	workspace: Workspace,
+	edit: GlossaryEdit,
+): Promise<GlossaryEntry> {
+	const { glossary, entry } = edited(workspace, edit);
+	await writeGlossary(workspace, glossary);
+	return entry;
+}
+
+/**
+ * Removes the entry for `source`. Only a `manual` entry can go: a learned one
+ * would come back with the next learn, so the owner changes it instead.
+ */
+export async function deleteGlossaryEntry(workspace: Workspace, source: string): Promise<void> {
+	await writeGlossary(workspace, without(workspace, source));
+}

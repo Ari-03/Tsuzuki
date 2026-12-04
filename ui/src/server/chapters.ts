@@ -32,6 +32,7 @@ export type BlockedReason = Extract<Translation, { status: "blocked" }>["reason"
 /** One line of the chapter table. */
 export type ChapterRow = {
 	index: number;
+	/** Empty for a blocked chapter: none of its text reaches the browser, not even the title. */
 	title: string;
 	chars: number;
 	state: ChapterState;
@@ -147,7 +148,7 @@ export function chapterRows(workspace: Workspace): ChapterRow[] {
 			state === "flagged" ? store.currentTranslation(chapter.index, "translate") : null;
 		return {
 			index: chapter.index,
-			title: chapter.title,
+			title: state === "blocked" ? "" : chapter.title,
 			chars: chapter.charCount,
 			state,
 			needsNotes: sendable && (notes === null || notes.generation !== generation),

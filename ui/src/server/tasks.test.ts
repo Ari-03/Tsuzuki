@@ -1,0 +1,336 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { createNovel, lockStatus } from "../../../src/app/index.ts";
+import type { Workspace } from "../../../src/core/store.ts";
+import type { EngineProvider } from "../../../src/engines/engine.ts";
+import { createFakeEngine } from "../../../src/engines/fake.ts";
+import { openWorkspace } from "../../../src/store/index.ts";
+import {
+	fakeEngines,
+	HUMAN,
+	makeFixtures,
+	prepareNovel,
+	RAW,
+	reply,
+	tsuzuki,
+} from "../../../tests/e2e/helpers.ts";
+import type { NovelEvent } from "../shared/events.ts";
+import { decodeImportReply } from "../shared/imports.ts";
+import { novelDir } from "./library.ts";
+import { createRunManager, type RunManager } from "./runs.ts";
+import { createTasks, type Settings } from "./tasks.ts";
+import { alignmentView } from "./views.ts";
+
+const NOVEL = "novel"; // the folder makeFixtures puts the novel in, inside its temp root
+
+let managers: RunManager[] = [];
+let cleanups: (() => void)[] = [];
+afterEach(async () => {
+	await Promise.all(managers.map((runs) => runs.shutdown("abort")));
+	for (const cleanup of cleanups.reverse()) cleanup();
+	managers = [];
+	cleanups = [];
+});
+
+/** A manager and the tasks over library `root`, with every event recorded. */
+function over(root: string, engines: EngineProvider = fakeEngines("zh").engines) {
+	const runs = createRunManager({
+		novelDir: (id) => novelDir(id, root),
+		engines: () => engines,
+	});
+	managers.push(runs);
+	const events: NovelEvent[] = [];
+	runs.subscribe(NOVEL, (event) => events.push(event));
+	const tasks = createTasks({ runs, novelDir: (id) => novelDir(id, root), engines: () => engines });
+	return { runs, tasks, events };
+}
+
+/** The zh fixture folders and a fresh novel folder next to them, nothing imported yet. */
+async function emptyNovel() {
+	const fixtures = await makeFixtures("zh");
+	cleanups.push(fixtures.cleanup);
+	createNovel(fixtures.novel, { title: null, author: null, lang: "zh", provider: "claude" });
+	return fixtures;
+}
+
+/** A zh novel taken through prepass. */
+async function preparedNovel() {
+	const fixtures = await prepareNovel("zh", fakeEngines("zh").engines);
+	cleanups.push(fixtures.cleanup);
+	return fixtures;
+}
+
+/** Every file of a fixture folder, as the browser sends a folder pick ("raw/1.txt"). */
+const folderFiles = (root: string, side: string) =>
+	readdirSync(join(root, side)).map(
+		(name) => new File([readFileSync(join(root, side, name))], `${side}/${name}`),
+	);
+
+function read<T>(dir: string, view: (workspace: Workspace) => T): T {
+	const workspace = openWorkspace(dir);
+	try {
+		return view(workspace);
+	} finally {
+		workspace.close();
+	}
+}
+
+const ends = (events: NovelEvent[]) =>
+	events.flatMap((event) => (event.type === "end" ? [event.end] : []));
+
+const settingsOf = (dir: string): Settings =>
+	read(dir, ({ config }) => ({
+		translate: config.translate,
+		cheap: config.cheap,
+		fallback: config.fallback,
+		budgetUsd: config.budgetUsd,
+		concurrency: config.concurrency,
+	}));
+
+describe("import by upload", () => {
+	test("an upload of the fixture folders imports every chapter and lists what was left out", async () => {
+		const { root, novel } = await emptyNovel();
+		const { tasks, events } = over(root);
+		const raw = [...folderFiles(root, "raw"), new File(["%PDF"], "raw/notes.pdf")];
+		const sides = await tasks.importUploads(NOVEL, {
+			raw,
+			human: folderFiles(root, "human"),
+			minChars: null,
+		});
+		expect(sides.map((s) => [s.side, s.chapters])).toEqual([
+			["raw", RAW],
+			["human", HUMAN],
+		]);
+		expect(sides[0]?.first).toBe("第1章");
+		expect(sides[0]?.last).toBe(`第${RAW}章`);
+		expect(sides[0]?.skipped.map((s) => s.sourceRef)).toEqual(["notes.pdf"]);
+		expect(sides[0]).not.toHaveProperty("path");
+		expect(read(novel, ({ store }) => store.chapterCount("raw"))).toBe(RAW);
+		expect(readdirSync(join(novel, "imports")).sort()).toEqual(["human", "raw"]);
+		expect(ends(events).map((end) => [end.command, end.outcome])).toEqual([["import", "done"]]);
+		expect(lockStatus(novel)).toBeNull();
+		// What the route answers reads back on the browser side.
+		expect(decodeImportReply(JSON.parse(JSON.stringify({ ok: true, sides })))).toEqual({
+			ok: true,
+			sides,
+		});
+	});
+
+	test("a bad upload is refused before the lock is taken", async () => {
+		const { root } = await emptyNovel();
+		const { tasks, events } = over(root);
+		const none = { raw: [], human: [], minChars: null };
+		await expect(tasks.importUploads(NOVEL, none)).rejects.toThrow(/Choose files/);
+		const twice = { ...none, raw: [new File(["a"], "a/1.txt"), new File(["b"], "b/1.txt")] };
+		await expect(tasks.importUploads(NOVEL, twice)).rejects.toThrow(/same name/);
+		expect(ends(events)).toEqual([]);
+	});
+
+	test("files with no chapters are refused in plain words and the novel is unchanged", async () => {
+		const { root, novel } = await emptyNovel();
+		const { tasks } = over(root);
+		const empty = { raw: [new File(["   "], "1.txt")], human: [], minChars: null };
+		const error = await tasks.importUploads(NOVEL, empty).catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(Error);
+		expect(String(error)).toContain("No chapters were found in the files for the raw novel");
+		expect(String(error)).not.toContain("--min-chars");
+		expect(read(novel, ({ store }) => store.chapterCount("raw"))).toBe(0);
+	});
+});
+
+describe("settings", () => {
+	test("saves models, budget and chapters at once to tsuzuki.json", async () => {
+		const { root, novel } = await emptyNovel();
+		const { tasks } = over(root);
+		const next = { ...settingsOf(novel), budgetUsd: 12.5, concurrency: 2, fallback: null };
+		const result: Settings = await tasks.saveSettings(NOVEL, next);
+		expect(result).toEqual(next);
+		const saved = JSON.parse(readFileSync(join(novel, "tsuzuki.json"), "utf8"));
+		expect(saved.budgetUsd).toBe(12.5);
+		expect(saved.concurrency).toBe(2);
+		expect(saved.fallback).toBeNull();
+		expect(saved.holdout).toBe(8); // the parts the page does not edit are kept
+	});
+
+	test("an unpriced model is refused with the config's sentence and the file is left alone", async () => {
+		const { root, novel } = await emptyNovel();
+		const { tasks } = over(root);
+		const before = readFileSync(join(novel, "tsuzuki.json"), "utf8");
+		const current = settingsOf(novel);
+		const next = { ...current, translate: { ...current.translate, model: "made-up-model" } };
+		await expect(tasks.saveSettings(NOVEL, next)).rejects.toThrow(
+			'Invalid tsuzuki.json: translate.model "made-up-model" is not a model in the price table',
+		);
+		expect(readFileSync(join(novel, "tsuzuki.json"), "utf8")).toBe(before);
+		expect(lockStatus(novel)).toBeNull();
+	});
+
+	test("saving during a run is refused", async () => {
+		const { root, novel } = await preparedNovel();
+		const slow = createFakeEngine({ delayMs: 200, respond: (r) => reply("zh", r) });
+		const { runs, tasks } = over(root, () => ({ kind: "ready", engine: slow }));
+		await runs.start(NOVEL, {
+			command: "translate",
+			range: null,
+			limit: null,
+			retryFlagged: false,
+			retryRefused: false,
+			run: { concurrency: 1 },
+		});
+		const next = { ...settingsOf(novel), budgetUsd: 1 };
+		await expect(tasks.saveSettings(NOVEL, next)).rejects.toThrow(
+			"A translate run is already going for this novel.",
+		);
+	});
+});
+
+describe("export", () => {
+	let root = "";
+	let novel = "";
+	let cleanup = () => {};
+	beforeAll(async () => {
+		({ root, novel, cleanup } = await prepareNovel("zh", fakeEngines("zh").engines));
+		const translated = await tsuzuki(["translate", "-C", novel], fakeEngines("zh").engines);
+		if (translated.code !== 0) throw new Error(`translate: ${translated.stderr}`);
+		rmSync(
+			read(novel, ({ paths }) => paths.epub),
+			{ force: true },
+		);
+	});
+	afterAll(() => cleanup());
+
+	test("builds the EPUB and remembers a changed choice", async () => {
+		const { tasks, events } = over(root);
+		const epub = read(novel, ({ paths }) => paths.epub);
+		const machineOnly = await tasks.buildEpub(NOVEL, false);
+		// The remembered choice did not change, so no lock was taken and no task shown.
+		expect(events.filter((e) => e.type !== "hello")).toEqual([]);
+		expect(readFileSync(epub).subarray(0, 2).toString()).toBe("PK");
+		const withHuman = await tasks.buildEpub(NOVEL, true);
+		expect(withHuman.chapters).toBe(machineOnly.chapters + HUMAN);
+		expect(read(novel, ({ config }) => config.export.withHuman)).toBe(true);
+		expect(ends(events).map((end) => [end.command, end.outcome])).toEqual([["export", "done"]]);
+	});
+
+	test("with nothing translated there is no book to build", async () => {
+		const { root: other } = await emptyNovel();
+		const { tasks } = over(other);
+		await expect(tasks.buildEpub(NOVEL, false)).rejects.toThrow("Nothing is translated yet");
+	});
+});
+
+describe("alignment", () => {
+	test("a fix set by hand is saved and shows in the alignment view", async () => {
+		const { root, novel } = await preparedNovel();
+		const { tasks } = over(root);
+		const fix = { raw: { from: 1, to: 2 }, human: { from: 1, to: 2 } };
+		const saved = await tasks.saveAlignment(NOVEL, {
+			overrides: [fix],
+			reset: false,
+			verify: false,
+		});
+		expect(saved.verify).toBeNull();
+		const group = read(novel, alignmentView).groups.find((g) => g.raw?.from === 1);
+		expect(group).toMatchObject({ ...fix, method: "manual" });
+		expect(saved.alignment.groups.find((g) => g.raw?.from === 1)?.method).toBe("manual");
+	});
+
+	test("before both sides are imported it says so in plain words", async () => {
+		const { root } = await emptyNovel();
+		const { tasks } = over(root);
+		const input = { overrides: [], reset: false, verify: false };
+		await expect(tasks.saveAlignment(NOVEL, input)).rejects.toThrow(
+			"Import both the raw novel and the fan translation first.",
+		);
+	});
+
+	test("Stop while checking weak pairs is a stop, not a failure", async () => {
+		const { root, novel } = await preparedNovel();
+		const slow = createFakeEngine({ delayMs: 2000, respond: (r) => reply("zh", r) });
+		const { runs, tasks, events } = over(root, () => ({ kind: "ready", engine: slow }));
+		const saving = tasks.saveAlignment(NOVEL, { overrides: [], reset: false, verify: true });
+		const deadline = Date.now() + 5000;
+		while (slow.inFlight() === 0 && Date.now() < deadline) await Bun.sleep(5);
+		expect(runs.activity(NOVEL)).toMatchObject({ kind: "task", command: "align" });
+		runs.control(NOVEL, { action: "stop" });
+		const saved = await saving;
+		expect(saved.verify).toEqual({ stoppedBy: "stop" });
+		expect(saved.alignment.pairs).toBeGreaterThan(0);
+		expect(ends(events).map((end) => [end.command, end.outcome])).toEqual([["align", "done"]]);
+		// The run row is closed (src/app records an aborted check as "error"), so it never shows as unfinished.
+		const lastRun = read(novel, ({ store }) => store.listRuns().at(-1));
+		expect(lastRun?.command).toBe("align");
+		expect(lastRun?.outcome).not.toBeNull();
+		expect(lockStatus(novel)).toBeNull();
+	});
+});
+
+// The two server routes, through the production build (skipped without one, like serve.test.ts).
+const built = existsSync(join(import.meta.dir, "../../dist/server/server.js"));
+describe.skipIf(!built)("upload and download routes", () => {
+	let base = "";
+	let stop = async () => {};
+	let root = "";
+	let novel = "";
+
+	beforeAll(async () => {
+		const { serve } = await import("../../server.ts");
+		const fixtures = await makeFixtures("zh");
+		({ root, novel } = fixtures);
+		createNovel(novel, { title: null, author: null, lang: "zh", provider: "claude" });
+		const server = await serve({ port: 0, novels: root, engines: () => fakeEngines("zh").engines });
+		base = server.url;
+		stop = async () => {
+			await globalThis.tsuzukiRunManager?.shutdown("abort");
+			await server.stop();
+			globalThis.tsuzukiRunManager = undefined;
+			globalThis.tsuzukiUiRuntime = undefined; // later test files rebuild it from the environment
+			fixtures.cleanup();
+		};
+	});
+	afterAll(() => stop());
+
+	const upload = (form: FormData, origin: string | null = base) =>
+		fetch(`${base}/api/novels/${NOVEL}/import`, {
+			method: "POST",
+			body: form,
+			headers: origin === null ? {} : { origin },
+		});
+
+	test("an upload imports both sides and answers what the browser can read", async () => {
+		const form = new FormData();
+		for (const file of folderFiles(root, "raw")) form.append("raw", file);
+		for (const file of folderFiles(root, "human")) form.append("human", file);
+		form.append("minChars", "200");
+		const response = await upload(form);
+		expect(response.status).toBe(200);
+		const body = decodeImportReply(await response.json());
+		expect(body.ok && body.sides.map((s) => s.chapters)).toEqual([RAW, HUMAN]);
+	});
+
+	test("a refused upload answers 400 with a sentence; a POST without Origin is refused", async () => {
+		const form = new FormData();
+		form.append("raw", new File(["x"], "cover.pdf"));
+		const response = await upload(form);
+		expect(response.status).toBe(400);
+		const body = decodeImportReply(await response.json());
+		expect(body.ok ? "" : body.error).toContain("None of the files for the raw novel");
+		expect((await upload(form, null)).status).toBe(403);
+		expect((await upload(form, "http://evil.example")).status).toBe(403);
+	});
+
+	test("the EPUB download is 404 before the first build and a ZIP after it", async () => {
+		const url = `${base}/api/novels/${NOVEL}/epub`;
+		expect((await fetch(url)).status).toBe(404);
+		expect((await fetch(`${base}/api/novels/nope/epub`)).status).toBe(404);
+		const epub = read(novel, ({ paths }) => paths.epub);
+		mkdirSync(dirname(epub), { recursive: true });
+		writeFileSync(epub, "PK\u0003\u0004 not really a book");
+		const response = await fetch(url);
+		expect(response.status).toBe(200);
+		expect(response.headers.get("content-type")).toBe("application/epub+zip");
+		expect(response.headers.get("content-disposition")).toStartWith("attachment;");
+		expect((await response.text()).startsWith("PK")).toBe(true);
+	});
+});

@@ -4,7 +4,7 @@
 
 ## 1. Shape of the system
 
-Tsuzuki is a CLI. Each novel lives in its own folder (a workspace). Every command reads and writes that folder and nothing else.
+Tsuzuki is a CLI, with a local web UI on top of the same code. Each novel lives in its own folder (a workspace). Every command reads and writes that folder and nothing else.
 
 ```
 EPUB or folder ──import──▶ chapters (raw, human)
@@ -37,6 +37,7 @@ Every model call goes through one `Engine` interface. Every multi-chapter comman
 | `src/run/` | Run controller and budget guard | core |
 | `src/app/` | What a command does without a terminal, shared by the CLI and the web UI: `driveStep` (one step through the run controller, with the clearance gate, budget guard and the clearance check around `finish`), `prepareRun` and `planTranslate` (learn, prepass, translate, eval), `createNovel`, `importSides`, `alignNovel`, `exportBook` and `exportNovel`, `statusReport`, and the engine helpers (`workspaceEngines`, `requireEngine`, `engineReport`) | core, store, engines, ingest, knowledge, translate, run |
 | `src/cli/` | Argument parsing, commands, status line, key controls | everything |
+| `ui/` | The local web UI (`tsuzuki ui`, `docs/ui/DESIGN.md`): pages, the run manager, the event stream and the request guard. It reaches the pipeline only through `src/app` and the novel lock | app, core, store, engines |
 
 Contract files are written by the architect and no builder edits them: `src/core/types.ts`, `src/core/pricing.ts`, `src/core/store.ts`, `src/core/run.ts`, `src/core/fs.ts`, `src/engines/engine.ts`, `src/engines/fake.ts`. If a builder needs a contract changed, they say so instead of working around it.
 
@@ -55,10 +56,13 @@ Run as `bun run tsuzuki <command>` or `tsuzuki <command>`. Arguments are parsed 
 | `eval` | Translates the holdout without showing the human version, then scores it | `--engine`, `--model`, `--effort`, `--judge`, `--budget`, `--concurrency` |
 | `export` | Rewrites `out/chapters/*.md` and rebuilds the EPUB from the database | `--with-human` / `--no-with-human` (prepend the human chapters or not; saved to `tsuzuki.json`), `--epub <path>` |
 | `status` | Chapter counts by state, spend by purpose and model, flagged chapters, which engines are usable | `--json` |
+| `ui` | Builds the web UI, serves it on `127.0.0.1` and opens the browser: the steps above as pages, for every novel in a library folder (`docs/ui/DESIGN.md`). With `-C`, or run inside a novel folder, it opens that novel | `--novels <dir>` (the library folder; default: the folder holding `-C`, else the current folder, or the one above it when the current folder is a novel), `--port <n>` (default 4777), `--no-open` |
 
 `--engine`, `--model`, `--effort`, `--concurrency` override the config for one run. `--budget` is written back to `tsuzuki.json`, because the budget is a property of the novel (section 8). So is `learn --holdout`, once learn has recorded the split, so a bare `tsuzuki learn` (which a clearance pause asks for) keeps the same split instead of going back to the default and raising the generation. `export --with-human` and `--no-with-human` save the choice as `export.withHuman`, so a bare `export` and translate's own EPUB rebuilds keep it; a file without the block reads as `false`. Saving takes the novel's lock, so these two flags fail while another command runs; a bare `export` does not lock. `init --provider claude` writes the defaults (section 6, "Effort and thinking defaults"); `init --provider openai` writes `gpt-6.2-sol` for `translate`, `gpt-6-luna` for `cheap` and the Claude translate default as fallback, mirroring the Claude defaults; a fallback whose provider is not set up is skipped. When a command needs an engine that is unavailable, the error names that engine's credentials and the `translate` or `cheap` block that asked for it. `translate --dry-run` prints the job count, the estimated cost (and, with `--retry-refused`, which refused chapters are sent again) and the full prompt for the first chapter, and makes no calls; it validates `--budget` but does not save it.
 
 learn, prepass, translate and eval all show the status line and accept the key controls. Resuming is running the same command again: finished chapters are skipped.
+
+`tsuzuki ui` reaches the same steps through `src/app/` (`prepareRun`, `driveStep`, the novel operations and `exportNovel`), so the clearance gate, the budget guard, the fake-folder guard and the minors blocks are the ones the commands use. A UI run holds the novel's `tsuzuki.lock` as `<command> from the web UI`, also while it is paused, so commands and the UI take turns per novel.
 
 `translate` rebuilds the EPUB every 25 saved chapters and whenever the run pauses, stops or finishes, with the human chapters first when `export.withHuman` is set.
 
@@ -519,10 +523,10 @@ If the library breaks on a future bun, the fallback is `@zip.js/zip.js` (already
 - **Anthropic server-side `fallbacks`** for refusals. v1 does its one retry across providers, in code, so the ledger shows exactly which model answered at which price.
 - **New-term discovery during translation.** The glossary is fixed after the prepass. Unknown terms show up as `leftover-cjk` or in the eval, not as glossary updates.
 - **Automatic retranslation loops.** `--retry-flagged` is manual and runs once per invocation.
-- **Glossary editing commands.** Edit `learned/glossary.json` by hand.
+- **Glossary editing commands.** Edit `learned/glossary.json` by hand, or on the web UI's Glossary page, which saves each change as a `manual` entry.
 - **Relearning with the holdout included** after the eval is done (today: `learn --holdout 0` and rerun the prepass).
 - **Long-range story memory** beyond the last few chapter summaries.
 - **Images, covers and illustrations** from the source EPUB.
 - **Exact token counts before sending** (`count_tokens`). Estimates use character counts.
 - **Credit left this cycle** in the status line.
-- From the brief: scraping, a Google Translate cross-check, a web UI, fine-tuning, publishing.
+- From the brief: scraping, a Google Translate cross-check, fine-tuning, publishing. The web UI is built: `tsuzuki ui`, designed in `docs/ui/DESIGN.md`.

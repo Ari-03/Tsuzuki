@@ -15,11 +15,17 @@ import { isNovelId, novelIds } from "../server/library.ts";
 import { runtime } from "../server/runtime.ts";
 import { novelSummary } from "../server/views.ts";
 
-/** Every novel in the library as a card, broken ones with their error. */
+/** What every page needs to know about the server: whether it runs on the fake engine. */
+export const getServerFacts = createServerFn({ method: "GET" }).handler(() => ({
+	fake: runtime().fake,
+}));
+
+/** Every novel in the library as a card, broken ones with their error, and the server's bun version. */
 export const listNovels = createServerFn({ method: "GET" }).handler(() => {
 	const { libraryRoot } = runtime();
 	return {
 		libraryRoot,
+		bun: Bun.version,
 		novels: novelIds(libraryRoot).map((id) => novelSummary(id, libraryRoot)),
 	};
 });

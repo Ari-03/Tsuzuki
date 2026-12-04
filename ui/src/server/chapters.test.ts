@@ -174,6 +174,12 @@ describe("chapterRows", () => {
 		expect(row).toMatchObject({ state: "blocked", needsNotes: false, costUsd: null });
 	});
 
+	test("a blocked row carries no title, so none of the chapter's text reaches the browser", () => {
+		const row = chapterRows(workspace).find((r) => r.index === 9);
+		expect(row?.title).toBe("");
+		expect(workspace.store.getChapter("raw", 9)?.title).toBe("第9章");
+	});
+
 	test("carries cost, model, problems, holdout and missing notes", () => {
 		const byIndex = new Map(chapterRows(workspace).map((r) => [r.index, r]));
 		expect(byIndex.get(6)).toMatchObject({

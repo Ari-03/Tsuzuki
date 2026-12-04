@@ -2,7 +2,7 @@
 
 Tsuzuki (続き, "continuation") picks up an English translation of a Chinese, Korean or Japanese web novel where the fan translation stopped. It learns names, style and character voices from the chapters the human translator finished, then translates the remaining raw chapters with Claude or OpenAI. You get one markdown file per chapter and an EPUB that is rebuilt as chapters arrive.
 
-`docs/OVERVIEW.md` explains it in plain language. `docs/BRIEF.md` has the requirements and `docs/ARCHITECTURE.md` has the design.
+`docs/OVERVIEW.md` explains it in plain language. `docs/BRIEF.md` has the requirements and `docs/ARCHITECTURE.md` has the design. Everything can be done in the terminal or in a local web page (see "Web UI").
 
 ## Setup
 
@@ -68,6 +68,25 @@ To resume after a pause, a stop or a crash, run the same command again. Finished
 
 An EPUB item with under 200 characters of text (a cover or title page, usually) is skipped on import; `import --min-chars <n>` changes that.
 
+## Web UI
+
+`tsuzuki ui` opens a control panel in your browser for the same novel folders. It does everything the commands above do, with buttons: create a novel, upload the raw novel and the fan translation, pair the chapters, run learn, the prepass, the eval and translate, watch a run and pause, resume or stop it, read chapters side by side, change glossary terms, build and download the EPUB, and change models and the budget.
+
+```sh
+cd ~/novels        # the folder that holds your novel folders
+tsuzuki ui         # prints "Tsuzuki is running at http://127.0.0.1:4777 (Ctrl-C to quit)" and opens it
+```
+
+- **Which novels it shows.** Every folder with a `tsuzuki.json` directly inside the library folder. The library folder is `--novels <dir>` when given; else the folder that holds `-C <novel folder>`; else the current folder. Started inside a novel folder, it uses the folder above and opens that novel. `--port <n>` picks another port (default 4777); `--no-open` skips opening the browser.
+- **Keys.** The page has no key field. The server reads the same keys the commands do (`ANTHROPIC_API_KEY` or `ant auth login`, `OPENAI_API_KEY`) from the terminal it was started in. The Settings page shows each provider as ready or unavailable and what to type. After setting a key, quit with Ctrl-C and start `tsuzuki ui` again (an `ant auth login` is picked up by the next run without a restart).
+- **Trying it with no keys.** `TSUZUKI_ENGINE=fake tsuzuki ui` works as with the commands: made-up text at $0, so use a throwaway library folder. Every page shows a banner while it is on.
+- **Stopping.** Ctrl-C once lets the chapters in progress finish and saves them, then quits. Twice stops at once. Closing the browser tab stops nothing: the run belongs to the server, and reopening the page shows it where it is. If the server is killed mid-run, saved chapters stay; start the step again to continue.
+- **With the commands.** One thing at a time per novel. While a terminal command works on a novel, the page shows that and starts nothing; while the page runs or holds a paused run, commands on that novel say the web UI is using it. Everything the page does is in the novel folder, so `tsuzuki status` and the page agree, and you can switch between them at any point.
+- **Importing.** You drop files or a folder onto the page and they are copied into `<novel>/imports/raw` or `<novel>/imports/human`; your originals are only read. Only `.epub`, `.txt`, `.md`, `.html` and `.htm` files are used.
+- **Safety.** It listens on 127.0.0.1 only and refuses requests from other web pages. It has no login, so anyone who can run programs as you on this Mac can use it, as they could the commands.
+
+The page does not: pick files by path or browse folders on disk (it uploads), run the whole pipeline with one click, rebuild on its own after a clearance pause, edit the style guide, voices, examples or `tsuzuki.json` as text, edit a translated chapter, set a custom EPUB path (`export --epub`), draw charts, work from another computer, or show live progress of a run started in the terminal (it shows that the novel is busy and refreshes every few seconds). The design is in `docs/ui/DESIGN.md`.
+
 ## Status line and keys
 
 learn, prepass, translate and eval show a live status line on stderr: progress, engine and model, cache hit share, spend against the budget, cost per chapter, projected total, and flagged/refused/blocked/failed counts. A `~` before a dollar amount means part of the spend is an estimate.
@@ -91,7 +110,9 @@ The meter counts only what the providers report back with each response. Provide
 
 ## Editing the glossary
 
-`learned/glossary.json` is meant to be edited by hand. Each entry is keyed by its source-language form:
+In the web UI, the Glossary page has "Add a term…" and an Edit button on each entry. A term saved there is always marked `"origin": "manual"`, so a rebuild keeps it. Only terms you added or changed there can be deleted. Editing does not cost anything and does not mark what was learned as out of date. The page refuses an edit while a run is going in that novel.
+
+`learned/glossary.json` can also be edited by hand. Each entry is keyed by its source-language form:
 
 ```json
 {
@@ -123,8 +144,17 @@ The meter counts only what the providers report back with each response. Provide
 
 ```sh
 bun test           # unit and end-to-end tests on a fake engine; no keys, no network
-bun run check      # lint, typecheck and tests
+bun run check      # lint, the web UI build, both typechecks and the tests
 ```
+
+The web UI's browser tests drive a headless Chrome against the built UI, also on fake engines. They need the browser once (about 100 MB):
+
+```sh
+bunx playwright-core install chromium-headless-shell   # once
+bun run check:e2e  # builds the UI, then runs ui/e2e/*.e2e.ts
+```
+
+Run `check:e2e` while nothing else is building `ui/dist`: a build in the middle of the run removes files the test server is serving.
 
 The opt-in smoke test makes one tiny real call per provider, costs a fraction of a cent, and skips each provider whose credentials are missing:
 

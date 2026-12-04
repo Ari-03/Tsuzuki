@@ -1,0 +1,203 @@
+// The pipeline page in a real browser (DESIGN sections 9 and 10; P10): the
+// step marked next at each stage, the translate dialog's plan, starting
+// learn, prepass and translate from the page, and the clearance card after a
+// scripted refusal naming minors, through its three steps.
+
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { Page } from "playwright-core";
+import type { EngineProvider } from "../../src/engines/engine.ts";
+import { createFakeEngine } from "../../src/engines/fake.ts";
+import { reply } from "../../tests/e2e/helpers.ts";
+import { configureRuntime, runtime } from "../src/server/runtime.ts";
+import { type App, HARNESS_RAW, type Stage, startApp } from "./harness.ts";
+
+/** Raw chapters after the fan translation: what a harness novel has to translate. */
+const TO_TRANSLATE = HARNESS_RAW - 10;
+
+let app: App;
+beforeAll(async () => {
+	app = await startApp({ delayMs: 120 });
+});
+afterAll(async () => {
+	await app?.close();
+});
+
+/** One step's row on the pipeline page, by its name. */
+const row = (page: Page, name: string) => page.getByRole("listitem", { name, exact: true });
+
+async function open(id: string) {
+	const { page } = app;
+	await page.goto(`${app.url}/n/${id}`);
+	// Buttons work once React has taken over the server's HTML.
+	await page.locator('section[data-hydrated="true"]').waitFor();
+	return page;
+}
+
+/** Waits until the step's row shows `state` (Done, Next, ...). */
+async function stepIs(page: Page, name: string, state: string, timeout = 30_000) {
+	await row(page, name).getByText(state, { exact: true }).waitFor({ timeout });
+}
+
+/** Opens the dialog behind `button`, starts it with `start` and waits until the step is done. */
+async function runFromPage(page: Page, button: string, start: string, step: string) {
+	await page.getByRole("button", { name: button }).first().click();
+	const dialog = page.getByRole("dialog");
+	await dialog.getByRole("button", { name: start }).click();
+	await dialog.waitFor({ state: "hidden" });
+	await stepIs(page, step, "Done");
+}
+
+describe("pipeline page", () => {
+	test("on a novel at each stage, exactly one step is marked next, and it is the right one", async () => {
+		const stages: [Stage, string][] = [
+			["created", "Import"],
+			["imported", "Align"],
+			["aligned", "Learn"],
+			["learned", "Prepass"],
+			["prepassed", "Eval"],
+		];
+		for (const [stage, next] of stages) {
+			const page = await open(await app.makeNovel(stage, `stage-${stage}`));
+			const marked = page.locator('li[aria-current="step"]');
+			expect(await marked.count()).toBe(1);
+			expect(await marked.getAttribute("aria-label")).toBe(next);
+			await row(page, next).getByText("Next", { exact: true }).waitFor();
+		}
+		const finished = await open(await app.makeNovel("translated", "stage-translated"));
+		expect(await finished.locator('li[aria-current="step"]').count()).toBe(0);
+		await finished.getByText(/^Every step is done\./).waitFor();
+		// Translate waits for learn, and says so; eval never blocks it.
+		const page = await open("stage-aligned");
+		const translate = row(page, "Translate").getByRole("button", { name: "Translate…" });
+		expect(await translate.isDisabled()).toBe(true);
+		await row(page, "Translate").getByText("Available once Learn is done.").waitFor();
+		const ready = await open("stage-prepassed");
+		expect(await row(ready, "Translate").getByRole("button").isDisabled()).toBe(false);
+		expect(app.errors).toEqual([]);
+	});
+
+	test("the translate dialog shows the job count, the estimate and the no-budget warning; Cancel spends nothing", async () => {
+		const page = await open(await app.makeNovel("prepassed", "dialog"));
+		const calls = app.fake.calls.length;
+		await page.getByRole("button", { name: "Translate…" }).click();
+		const dialog = page.getByRole("dialog", { name: "Translate" });
+		await dialog
+			.getByText(new RegExp(`^${TO_TRANSLATE} chapters, estimated \\$[\\d.]+\\.`))
+			.waitFor();
+		await dialog.getByText("No budget: this run can spend without a cap.").waitFor();
+
+		// A smaller range is planned again.
+		await dialog.getByLabel("at most").fill("3");
+		await dialog.getByText(/^3 chapters, estimated/).waitFor();
+		await dialog.getByLabel("to", { exact: true }).fill("40");
+		await dialog.getByText("The book has 30 raw chapters.").waitFor();
+		expect(await dialog.getByRole("button", { name: "Start translating" }).isDisabled()).toBe(true);
+
+		await dialog.getByRole("button", { name: "Cancel" }).click();
+		await dialog.waitFor({ state: "hidden" });
+		expect(app.fake.calls.length).toBe(calls);
+		expect(app.runs.activity("dialog")).toBeNull();
+		expect(app.errors).toEqual([]);
+	});
+
+	test("learn, then prepass, then translate start from the page and each completes", async () => {
+		const page = await open(await app.makeNovel("aligned", "flow"));
+		await runFromPage(page, "Learn…", "Start learning", "Learn");
+		await runFromPage(page, "Run the prepass…", "Start the prepass", "Prepass");
+
+		await page.getByRole("button", { name: "Translate…" }).click();
+		const dialog = page.getByRole("dialog", { name: "Translate" });
+		await dialog.getByText(/chapters, estimated/).waitFor();
+		await dialog.getByRole("button", { name: "Start translating" }).click();
+		await dialog.waitFor({ state: "hidden" });
+		// While it runs, the other starts wait and say why.
+		const again = row(page, "Learn").getByRole("button", { name: "Learn again…" });
+		await row(page, "Learn")
+			.getByText("Wait until the translate run ends, or stop it above.")
+			.waitFor();
+		expect(await again.isDisabled()).toBe(true);
+
+		await stepIs(page, "Translate", "Done");
+		await row(page, "Translate")
+			.getByText(new RegExp(`^${TO_TRANSLATE} done`))
+			.waitFor();
+		await page.getByText(/^Last run: Translate run \d+, finished at/).waitFor();
+		expect(app.errors).toEqual([]);
+	});
+
+	test("a refusal naming minors shows the clearance card; its steps enable in order and translation continues without the chapter", async () => {
+		const id = await app.makeNovel("prepassed", "minors");
+		const flagged = "## Chapter to translate\n\n第15章";
+		const scripted = createFakeEngine({
+			delayMs: 120,
+			respond: (request) =>
+				request.purpose === "translate" && request.body.includes(flagged)
+					? { kind: "refusal", category: "sexual content involving minors" }
+					: reply("zh", request),
+		});
+		const engines: EngineProvider = () => ({ kind: "ready", engine: scripted });
+		const before = runtime().engines;
+		configureRuntime({ engines: () => engines });
+		try {
+			const page = await open(id);
+			await page.getByRole("button", { name: "Translate…" }).click();
+			await page
+				.getByRole("dialog")
+				.getByText(/chapters, estimated/)
+				.waitFor();
+			await page.getByRole("button", { name: "Start translating" }).click();
+
+			const card = page.getByRole("region", { name: "Clearance" });
+			await card.waitFor({ timeout: 30_000 });
+			const refusedAt = scripted.calls.length;
+			await card.getByRole("heading", { name: "Translation is paused" }).waitFor();
+			await card
+				.getByText(
+					"Raw chapter 15 was flagged for sexual content involving minors. It will not be sent or translated.",
+				)
+				.waitFor();
+			await card.getByText(/everything learned before now is set aside/).waitFor();
+			expect(await card.getByRole("button").count()).toBe(1);
+
+			// The card comes from the store, so a reload keeps it.
+			await page.reload();
+			await page.locator('section[data-hydrated="true"]').waitFor();
+			await card.waitFor();
+			const step = (name: string) => card.getByRole("button", { name });
+			expect(await step("Refresh the chapter notes").count()).toBe(0);
+			expect(await step("Continue translating").count()).toBe(0);
+
+			await step("Rebuild what was learned").click();
+			await page
+				.getByRole("dialog", { name: "Learn" })
+				.getByRole("button", { name: "Start learning" })
+				.click();
+			await step("Refresh the chapter notes").waitFor({ timeout: 30_000 });
+			expect(await step("Continue translating").count()).toBe(0);
+
+			await step("Refresh the chapter notes").click();
+			await page
+				.getByRole("dialog", { name: "Prepass" })
+				.getByRole("button", { name: "Start the prepass" })
+				.click();
+			await step("Continue translating").waitFor({ timeout: 30_000 });
+
+			await step("Continue translating").click();
+			const dialog = page.getByRole("dialog", { name: "Translate" });
+			await dialog.getByText(/chapters, estimated/).waitFor();
+			await dialog.getByRole("button", { name: "Start translating" }).click();
+
+			await card.waitFor({ state: "detached", timeout: 30_000 });
+			await stepIs(page, "Translate", "Done");
+			await row(page, "Translate")
+				.getByText(/ 1 blocked /)
+				.waitFor();
+			const after = scripted.calls.slice(refusedAt);
+			expect(after.length).toBeGreaterThan(0);
+			expect(after.some((call) => call.body.includes("第15章"))).toBe(false);
+			expect(app.errors).toEqual([]);
+		} finally {
+			configureRuntime({ engines: before });
+		}
+	});
+});

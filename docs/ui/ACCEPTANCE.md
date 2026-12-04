@@ -42,7 +42,7 @@ What the architect checks when the build is finished. Each item is something the
 
 ## Chapters and reading
 
-24. The chapter table lists every raw chapter with its state, and the filters Done, Flagged, Refused, Blocked and Pending each show exactly the chapters `tsuzuki status` lists for that state. The chosen filter survives a reload.
+24. The chapter table lists every raw chapter with its state, and the filters Done, Flagged, Refused, Blocked and Pending each show exactly the chapters `tsuzuki status` lists for that state, with one deliberate difference: a chapter whose content check flagged it is Blocked in the table as soon as the check says so, while `tsuzuki status` counts it as pending until translate reaches it and records the block. The table is the truthful one, because that chapter will never be sent. The chosen filter survives a reload.
 25. The reader shows the raw text, the machine translation and, where the fan translation covers the chapter, the fan translation, side by side and scrolling together.
 26. A flagged chapter shows its text and each problem the checks found, in words. "Redo" sends only flagged chapters again.
 27. A refused chapter says which provider declined it and that this is the provider's policy. It offers one more attempt only on a set-up provider that has not refused it. **(scripted)**
@@ -57,7 +57,7 @@ What the architect checks when the build is finished. Each item is something the
 
 ## Glossary, eval, export, settings
 
-33. The glossary page lists every entry with its rendering, kind, status and origin, can be searched, and shows the style guide, voices and example passages.
+33. The glossary page lists every entry with its rendering, kind, status and origin, can be searched, and shows the style guide, voices and example passages. An entry can be changed or added there; it is then marked as set by the owner, is still there after a reload and after learn runs again, and the next translate run uses it. An edit is refused while a run is going.
 34. After an eval run its report is readable in the UI with the measured cost per chapter and the projected cost of the rest of the book, and each held-out chapter opens side by side with the fan translation.
 35. Export builds the EPUB, shows where it is and how many chapters and placeholders it has, and Download saves a file that opens in an e-reader app. "Fan-translated chapters first" is remembered.
 36. Settings shows each provider as ready or unavailable with the reason; lets the owner change the translate, cheap and backup models (only models with a price), the budget and chapters at once; and refuses to save while a run is going, with a sentence.
@@ -66,7 +66,7 @@ What the architect checks when the build is finished. Each item is something the
 
 37. While a CLI command runs on a novel, the UI shows that a terminal command is using it, stays readable, and refuses to start anything with the CLI's own "Another tsuzuki command ..." sentence. The chapter table catches up within a few seconds as the CLI saves chapters.
 38. While the UI runs or holds a paused run on a novel, a CLI command on that novel is refused with a sentence naming the web UI. A different novel is unaffected.
-39. A novel worked on in the UI can be continued with the CLI and the other way round: `tsuzuki status` and the UI agree on every count after either.
+39. A novel worked on in the UI can be continued with the CLI and the other way round: `tsuzuki status` and the UI agree on every count after either, apart from the early Blocked state item 24 describes.
 40. Every CLI command behaves as before: the existing unit and end-to-end tests pass with no changed assertion.
 
 ## Security

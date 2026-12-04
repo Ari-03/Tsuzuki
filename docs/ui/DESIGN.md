@@ -575,7 +575,7 @@ Glossary   [ Glossary 1,204 ] [ Style guide ] [ Voices 12 ] [ Examples 3 ]
   青云宗   Azure Cloud  org         provisional   prepass   12        –
 ```
 
-Read-only in the first cut. Editing is the optional package P16: an edit form for one entry that writes `learned/glossary.json` under the novel's lock and always sets `origin: "manual"`, which is the only kind of hand edit that survives a rebuild (ADR 0001). It writes the glossary file only and never touches the bundle's stamp, so it cannot make a stale bundle look current.
+"Add a term…" and an Edit button on each row open a form for one entry (package P16): rendering, status, also-accepted renderings, other source forms, kind, gender, note and "allow short". Saving writes `learned/glossary.json` as a `glossary` task under the novel's lock, so it is refused during a run, and always sets `origin: "manual"`, which is the only kind of hand edit that survives a rebuild (ADR 0001). Only a `manual` entry can be deleted. It writes the glossary file only and never touches the bundle's stamp, so it cannot make a stale bundle look current. A term can be added only once learn has run. The note stays with the owner; prompts carry the term, its rendering, kind and gender.
 
 ### Eval
 
@@ -700,7 +700,7 @@ React components have no unit tests. They hold no logic worth one: text comes fr
 - **Live progress of a run started on the CLI.** The UI shows that the novel is busy and refreshes the tables.
 - **Picking files by path, or a server-side folder browser.** Upload only.
 - **Running the whole pipeline with one click, and automatic rebuild after a clearance pause.** Each paid step is started by the owner.
-- **Editing the style guide, voices, examples or `tsuzuki.json` as text.** They stay files; the UI shows them. Glossary editing is the optional last package.
+- **Editing the style guide, voices, examples or `tsuzuki.json` as text.** They stay files; the UI shows them. Glossary entries can be edited one at a time (section 9).
 - **Comparing two translations of a chapter**, and browsing older translation rows.
 - **Editing a translated chapter** in the browser.
 - **A custom EPUB output path** (`export --epub`), and `import --min-chars` per side.

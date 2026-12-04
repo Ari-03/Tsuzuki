@@ -1,0 +1,225 @@
+import { describe, expect, test } from "bun:test";
+import type { RunSnapshot } from "../../../src/core/run.ts";
+import type { RunEnd } from "./events.ts";
+import {
+	busyText,
+	type LastRun,
+	lastRunText,
+	needsPrepassText,
+	pageWords,
+	planText,
+	rangeProblem,
+	STEPS,
+	startLabel,
+	startProblemText,
+	waitingText,
+} from "./words-pipeline.ts";
+
+const run = (outcome: string | null, extra: Partial<LastRun> = {}): LastRun => ({
+	id: 14,
+	command: "translate",
+	startedAt: "2026-12-04T09:10:00",
+	endedAt: "2026-12-04T09:41:00",
+	outcome,
+	didNotFinish: false,
+	...extra,
+});
+
+const snapshot = (aborted: number): RunSnapshot => ({
+	state: { kind: "stopped" },
+	total: 20,
+	pending: 15,
+	done: 5,
+	flagged: 0,
+	refused: 0,
+	blocked: 0,
+	failed: 0,
+	aborted,
+	inFlight: 0,
+	spentUsd: 0.2,
+	runSpentUsd: 0.2,
+	budgetUsd: null,
+	avgCostUsd: 0.04,
+	projectedUsd: 0.8,
+	concurrency: 2,
+	startedAt: 0,
+});
+
+describe("words for the pipeline page", () => {
+	test("no sentence names a terminal command", () => {
+		const all = [
+			...Object.values(STEPS).flatMap((s) => [s.name, s.about]),
+			waitingText("learn"),
+			busyText(null, true),
+			lastRunText(run(null, { outcome: null, didNotFinish: true })).warn,
+		].join(" ");
+		expect(all).not.toMatch(/tsuzuki [a-z]/);
+	});
+
+	test("a waiting step names the step it waits for", () => {
+		expect(waitingText("align")).toBe("Available once Align is done.");
+	});
+
+	test("busy: a run, a task, another program, or free", () => {
+		expect(busyText(null, false)).toBeNull();
+		expect(busyText(null, true)).toBe(
+			"Another program is using this novel. Wait until it is done.",
+		);
+		expect(busyText({ kind: "task", command: "import", startedAt: 0 }, false)).toBe(
+			"Wait a moment: importing the files.",
+		);
+		expect(
+			busyText(
+				{
+					kind: "run",
+					runId: 1,
+					command: "prepass",
+					choice: { engine: "claude-api", model: "m", effort: "low", thinking: "off" },
+					snapshot: snapshot(0),
+					cacheShare: null,
+					hasEstimate: false,
+				},
+				true,
+			),
+		).toBe("Wait until the prepass run ends, or stop it above.");
+	});
+
+	test("start labels say when a step runs again", () => {
+		expect(startLabel("learn", false)).toBe("Learn…");
+		expect(startLabel("learn", true)).toBe("Learn again…");
+		expect(startLabel("eval", true)).toBe("Run again…");
+		expect(startLabel("translate", true)).toBe("Translate…");
+	});
+
+	test("a plan gives the chapters and the estimate, or says there is nothing to send", () => {
+		expect(planText({ jobs: 462, estimateUsd: 16.6 })).toBe(
+			"462 chapters, estimated $16.60. A rough estimate until the first chapters finish.",
+		);
+		expect(planText({ jobs: 0, estimateUsd: 0 })).toMatch(/^Nothing to send/);
+		expect(needsPrepassText(0)).toBeNull();
+		expect(needsPrepassText(1)).toBe(
+			"1 chapter has no current notes and will be skipped. Run the prepass first to include it.",
+		);
+		expect(needsPrepassText(37)).toMatch(/^37 chapters have no current notes/);
+	});
+
+	test("the chapter range is checked against the book", () => {
+		expect(rangeProblem(11, 30, 30)).toBeNull();
+		expect(rangeProblem(0, 3, 30)).toMatch(/whole chapter numbers/);
+		expect(rangeProblem(12, 11, 30)).toMatch(/must come before/);
+		expect(rangeProblem(1, 31, 30)).toBe("The book has 30 raw chapters.");
+	});
+
+	test("the last run: finished, stopped with cut-off chapters, paused, ended early, going", () => {
+		expect(lastRunText(run("finished"))).toEqual({
+			text: "Last run: Translate run 14, finished at 09:41.",
+			warn: null,
+		});
+		const end: RunEnd = {
+			command: "translate",
+			runId: 14,
+			at: 0,
+			outcome: "stopped",
+			snapshot: snapshot(2),
+			failures: [],
+			lines: [],
+		};
+		expect(lastRunText(run("stopped"), { end })).toEqual({
+			text: "Last run: Translate run 14, stopped at 09:41.",
+			warn: "2 chapters were cut off and may still be billed.",
+		});
+		expect(lastRunText(run("stopped"), { end: { ...end, runId: 13 } }).warn).toBeNull();
+		expect(lastRunText(run("paused")).text).toMatch(/paused at 09:41\. Start the step/);
+		expect(lastRunText(run("paused"), { clearance: true }).text).toMatch(
+			/The steps above continue it\.$/,
+		);
+		expect(lastRunText(run("finished"), { timeOf: () => null }).text).toBe(
+			"Last run: Translate run 14, finished.",
+		);
+		expect(lastRunText(run("error", { command: "align" })).text).toBe(
+			"Last run: Align run 14, ended early at 09:41.",
+		);
+		expect(lastRunText(run(null)).text).toBe("Translate run 14 is going now. It started at 09:10.");
+	});
+
+	test("a run that did not finish warns that calls may still be billed", () => {
+		const line = lastRunText(run(null, { didNotFinish: true, endedAt: null }));
+		expect(line.text).toBe(
+			"Last run: Translate run 14, started at 09:10, did not finish. Tsuzuki was closed while it ran.",
+		);
+		expect(line.warn).toMatch(/may still be billed/);
+	});
+
+	test("start errors lose their terminal commands", () => {
+		expect(startProblemText(new Error("No glossary yet. Run `tsuzuki learn` first."))).toBe(
+			"Nothing is learned yet. Run Learn first.",
+		);
+		expect(startProblemText(new Error("No alignment yet. Run `tsuzuki align` first."))).toBe(
+			"The chapters are not paired yet. Pair them on the Alignment page first.",
+		);
+		expect(
+			startProblemText(
+				new Error(
+					'What was learned is out of date: the alignment changed. Run "tsuzuki learn", then "tsuzuki prepass".',
+				),
+			),
+		).toBe("What was learned is out of date: the alignment changed. Run Learn, then Prepass.");
+		expect(
+			startProblemText(
+				new Error(
+					'This novel folder was used with TSUZUKI_ENGINE=fake, so its content checks are fake. Start a new folder with "tsuzuki init" before using a real engine.',
+				),
+			),
+		).toMatch(/Start a new novel to translate for real\.$/);
+		expect(
+			startProblemText(
+				new Error(
+					"Engine openai-api is unavailable (OPENAI_API_KEY is not set). Set OPENAI_API_KEY. Or point the `translate` block of tsuzuki.json at another engine (`tsuzuki init --provider claude` sets up a new novel for Claude).",
+				),
+			),
+		).toBe(
+			"openai-api is not ready (OPENAI_API_KEY is not set). In the terminal: Set OPENAI_API_KEY. Then close Tsuzuki and start it again.",
+		);
+		expect(startProblemText(new Error('Something else. Run "tsuzuki prepass" now.'))).toBe(
+			"Something else. Run Prepass now.",
+		);
+		expect(
+			startProblemText(
+				new Error(
+					"Another tsuzuki command (translate, started 09:10) is using this novel. Wait for it, or stop it first.",
+				),
+			),
+		).toMatch(/^Another tsuzuki command/);
+	});
+
+	test("run notices and closing lines in page words, without paths or commands", () => {
+		expect(
+			pageWords(
+				"Warning: 3 chapters in range have no current prepass notes and were skipped until a successful `tsuzuki prepass` checks them: 4, 5, 6",
+			),
+		).toBe(
+			"3 chapters have no current notes and were skipped. Run the prepass, then this step again, to include them.",
+		);
+		expect(pageWords("Report: /Users/x/novel/eval/report-4.md")).toBe(
+			"The report is on the Eval page.",
+		);
+		expect(pageWords("EPUB: /Users/x/novel/out/book.epub")).toBe(
+			"The EPUB was updated. The Export page has it.",
+		);
+		expect(pageWords("Glossary: 1 entries in /Users/x/novel/learned/glossary.json.")).toBe(
+			"The glossary now has 1 entry, listed on the Glossary page.",
+		);
+		expect(
+			pageWords(
+				'The glossary was rebuilt because the alignment changed. Entries with "origin": "manual" were kept; other hand edits were not.',
+			),
+		).toBe(
+			"The glossary was rebuilt because the alignment changed. Terms you set by hand were kept.",
+		);
+		expect(
+			pageWords(
+				"Both sides must be imported first. Run `tsuzuki import --raw <path> --human <path>`.",
+			),
+		).toBe("Import both the raw novel and the fan translation first.");
+	});
+});

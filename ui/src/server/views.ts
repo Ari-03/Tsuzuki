@@ -325,6 +325,28 @@ export function pipelineView(workspace: Workspace, engines: EngineProvider) {
 		steps.push({ id, state, summary: step.summary, engineProblem: step.engineProblem ?? null });
 	}
 
+	// The clearance card (DESIGN section 10) stays open from the moment what was
+	// learned is set aside until translation continues: while learn is stale,
+	// while clean notes from before the raise are the latest ones, and after a
+	// translate run that paused was followed by learn and prepass but no
+	// translate run yet. Translation rows carry no generation, so the run
+	// history marks that last stretch.
+	const oldNotes = notes.some((n) => isClean(n) && (n.generation ?? -1) < generation);
+	const lastOf = (command: string) => runs.findLast((r) => r.command === command)?.id ?? 0;
+	const lastTranslate = runs.findLast((r) => r.command === "translate");
+	const awaitingTranslate =
+		lastTranslate?.outcome === "paused" &&
+		lastTranslate.id < lastOf("learn") &&
+		lastOf("learn") < lastOf("prepass") &&
+		counts.pending > 0;
+	const clearanceReason = staleReason ?? store.clearanceReason();
+	const clearance =
+		bundle !== null &&
+		clearanceReason !== null &&
+		(staleReason !== null || oldNotes || awaitingTranslate)
+			? { reason: clearanceReason, translationBegun: lastTranslate !== undefined }
+			: null;
+
 	const last = status.lastRun;
 	const lock = lockStatus(workspace.paths.root);
 	return {
@@ -342,6 +364,11 @@ export function pipelineView(workspace: Workspace, engines: EngineProvider) {
 		},
 		/** Why what was learned is out of date (the store's clause), or null when it is current or never learned. */
 		staleReason,
+		/**
+		 * The clearance card while it is open: the store's reason, and whether a
+		 * translate run had begun (the card then says translation is paused). Null otherwise.
+		 */
+		clearance,
 		lastRun: last && { ...last, didNotFinish: last.outcome === null && !lock?.alive },
 		spend: {
 			totalUsd: status.spend.totalUsd,

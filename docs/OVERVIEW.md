@@ -4,7 +4,7 @@ Tsuzuki (*"continuation"*) picks up a Chinese, Korean, or Japanese web novel whe
 
 ## How it works, step by step
 
-After creating a folder for a novel (`tsuzuki init`), you run six short steps in the terminal:
+After creating a folder for a novel (`tsuzuki init`), you run six short steps, in the terminal or in your browser with `tsuzuki ui`:
 
 1. **Import (`tsuzuki import`)** — Loads your raw novel and the fan translation from an EPUB or a folder of text/markdown/HTML files (PDFs are skipped).
 2. **Align (`tsuzuki align`)** — Matches raw chapters to fan-translated chapters, even when the translator split or combined chapters, so Tsuzuki knows where to pick up.
@@ -51,4 +51,4 @@ Every raw chapter gets a quick content check before anything else sees it. Tsuzu
 - **No real API call has been made yet.** Everything has been tested thoroughly with simulated replies, which is why the tiny smoke test and a 5-chapter test run should come first.
 - **Costs start as estimates.** Before chapters finish, projected totals are rough guesses. Once real chapters complete, Tsuzuki replaces guesses with the actual token counts reported by Claude or OpenAI. (Set a spend limit in your provider dashboard too as an extra safety net.)
 - **You stay in control of names and style.** You can open `learned/glossary.json` or `learned/style-guide.md` in any text editor to fix a character's name or tone for all future chapters (mark edited glossary entries `"origin": "manual"` so they are always kept).
-- **It is a terminal tool.** There is no web app in this version—just short commands and an EPUB you can drop straight onto your e-reader.
+- **Terminal or browser, your choice.** Run `tsuzuki ui` in the folder that holds your novels and a control panel opens in your browser, with a button for every step, live progress and spend with Pause, Resume and Stop, side-by-side reading and glossary fixes. It runs only on your own Mac and uses the same novel folders and keys as the commands, so you can switch between the two at any time.
