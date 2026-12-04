@@ -4,11 +4,11 @@
 
 import { costUsd } from "../core/pricing.ts";
 import type { Job, Step, Worker } from "../core/run.ts";
-import type { Workspace } from "../core/store.ts";
+import type { Store, Workspace } from "../core/store.ts";
 import {
-	type ChapterNotes,
 	type ChapterRange,
 	type EngineId,
+	type Learned,
 	type ModelChoice,
 	type QcFinding,
 	type Translation,
@@ -23,6 +23,7 @@ import {
 	type EngineResult,
 } from "../engines/engine.ts";
 import { writeChapterFile } from "../ingest/index.ts";
+import { isClean, isSendable, MINORS_REFUSAL } from "../knowledge/index.ts";
 import { looksLikeRefusal, runQc, stripRuby } from "../text/index.ts";
 import { holdoutRawIndexes, rangeOf, translateStart } from "./chapters.ts";
 import { buildChapterPrompt, buildPrefix, type ChapterPromptInput } from "./prompt.ts";
@@ -77,9 +78,20 @@ export const sameChoice = (a: ModelChoice, b: ModelChoice) =>
 	a.effort === b.effort &&
 	a.thinking === b.thinking;
 
-// A refusal that says the content involves minors. Such a chapter is blocked, never retried,
-// and its notes are flagged so it is never sent again, under any choice or as context.
-const MINORS_REFUSAL = /\b(minors?|child(ren)?|underage|under-age)\b/i;
+/**
+ * `learned` without the examples whose raw chapter is not sendable (flagged,
+ * refused by the check, or unchecked), so the prefix never carries them.
+ * Covers workspaces learned before learn checked its chapters, and a chapter
+ * flagged after learn.
+ */
+export function withSendableExamples(store: Store, learned: Learned): Learned {
+	return {
+		...learned,
+		examples: learned.examples.filter((e) =>
+			isSendable(store, { from: e.rawIndex, to: e.rawIndex }),
+		),
+	};
+}
 
 /** Resolves an engine or throws `auth`, which pauses the run with the reason. */
 function readyEngine(engines: EngineProvider, id: EngineId): Engine {
@@ -106,8 +118,9 @@ export function translateStep(
 	options: TranslateStepOptions,
 ): Step<ChapterJob> & { needsPrepass: number[] } {
 	const { store, config, paths } = workspace;
-	const learned = workspace.loadLearned();
-	if (!learned) throw new Error('Nothing learned yet. Run "tsuzuki learn" first.');
+	const saved = workspace.loadLearned();
+	if (!saved) throw new Error('Nothing learned yet. Run "tsuzuki learn" first.');
+	const learned = withSendableExamples(store, saved);
 	// Without an alignment every human-covered chapter would look pending and be paid for.
 	if (store.chapterCount("human") > 0 && store.getAlignment().length === 0) {
 		throw new Error('The human chapters are not aligned. Run "tsuzuki align" first.');
@@ -173,7 +186,12 @@ export function translateStep(
 		};
 
 		// Never sent to any engine, primary or fallback (section 10).
-		if (notes.contentFlags.minorsInSexualContent) {
+		const blockedReason = notes.contentFlags.minorsInSexualContent
+			? "minors-in-sexual-content"
+			: notes.contentFlags.checkRefused
+				? "content-check-refused"
+				: null;
+		if (blockedReason) {
 			save(
 				{
 					...base,
@@ -184,7 +202,7 @@ export function translateStep(
 					costUsd: 0,
 					costIsEstimate: false,
 					status: "blocked",
-					reason: "minors-in-sexual-content",
+					reason: blockedReason,
 				},
 				[],
 			);
@@ -323,10 +341,10 @@ export function translateStep(
 
 /**
  * Context for a chapter's prompt: the previous raw chapter (for its tail) and
- * the previous chapters' notes (for summaries). Leaves out anything the
- * prepass has not checked or flagged for minors (by the prepass or by a
- * provider's refusal), so blocked text never reaches an engine through a
- * neighbour.
+ * the previous chapters' notes (for summaries). Leaves out every chapter
+ * without clean notes (unchecked, check refused, or flagged for minors by the
+ * prepass or a provider's refusal), so blocked text never reaches an engine
+ * through a neighbour.
  */
 export function contextOf(
 	workspace: Workspace,
@@ -334,18 +352,16 @@ export function contextOf(
 ): Pick<ChapterPromptInput, "previous" | "summaries"> {
 	const { store, config } = workspace;
 	const { summaries, tailChars } = config.context;
-	const sendable = (notes: ChapterNotes | null) =>
-		notes !== null && !notes.contentFlags.minorsInSexualContent;
 	return {
 		previous:
-			rawIndex > 1 && tailChars > 0 && sendable(store.getNotes(rawIndex - 1))
+			rawIndex > 1 && tailChars > 0 && isClean(store.getNotes(rawIndex - 1))
 				? store.getChapter("raw", rawIndex - 1)
 				: null,
 		summaries:
 			summaries > 0 && rawIndex > 1
 				? store
 						.listNotes({ from: Math.max(1, rawIndex - summaries), to: rawIndex - 1 })
-						.filter(sendable)
+						.filter(isClean)
 				: [],
 	};
 }

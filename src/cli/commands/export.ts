@@ -22,11 +22,12 @@ const CHAPTER_FILE = /^\d{4,}\.md$/;
 /**
  * Writes a markdown file for every current `done` or `flagged` translation
  * and builds the EPUB from all current translate rows, in raw order. Refused
- * and blocked chapters get a one-line placeholder in the EPUB so a gap is
- * never silent. Any other chapter file (left from a translation that is no
- * longer current) is deleted. `withHuman` puts the human chapters first,
- * followed by the translations after the human translation ends. Builds
- * nothing, and deletes the default EPUB, when there are no translations.
+ * and blocked chapters, and pending chapters between two exported ones, get
+ * a one-line placeholder in the EPUB so a gap is never silent. Any other
+ * chapter file (left from a translation that is no longer current) is
+ * deleted. `withHuman` puts the human chapters first, followed by the
+ * translations after the human translation ends. Builds nothing, and deletes
+ * the default EPUB, when there are no translations.
  */
 export async function exportBook(
 	workspace: Workspace,
@@ -61,14 +62,29 @@ export async function exportBook(
 					index: chapter.index,
 					title: fallbackTitle,
 					markdown: `# ${fallbackTitle}\n\n*Chapter ${chapter.index} is not translated: ${
-						translation.attempts === 0
-							? "it was blocked before sending because it was flagged for sexual content involving minors"
-							: "the model declined it as sexual content involving minors, and it was not sent again"
+						translation.reason === "content-check-refused"
+							? "the content check was refused, so it was not sent"
+							: translation.attempts === 0
+								? "it was blocked before sending because it was flagged for sexual content involving minors"
+								: "the model declined it as sexual content involving minors, and it was not sent again"
 					}.*`,
 				});
 				break;
 		}
 	}
+	// A chapter with no current row between two exported ones (not checked, or failed) is a gap too.
+	const exported = new Set(machine.map((c) => c.index));
+	const last = Math.max(0, ...exported);
+	for (let index = Math.min(...exported); index < last; index++) {
+		const chapter = exported.has(index) ? null : store.getChapter("raw", index);
+		if (!chapter) continue;
+		machine.push({
+			index,
+			title: chapter.title,
+			markdown: `# ${chapter.title}\n\n*Chapter ${index} is not translated yet.*`,
+		});
+	}
+	machine.sort((a, b) => a.index - b.index);
 	// A refused, blocked or invalidated chapter may still have the file of an earlier translation.
 	// Checked against the store file by file, so a chapter a running translate just saved keeps its file.
 	for (const name of await readdir(paths.chaptersDir).catch(() => [])) {
@@ -113,7 +129,8 @@ export const exportCommand: Command = {
 	usage: `Usage: tsuzuki export [-C <dir>] [--with-human] [--epub <path>]
 
 Rewrites out/chapters/*.md and rebuilds the EPUB from the translations in the database.
-Refused and blocked chapters appear as a one-line placeholder.
+Refused and blocked chapters, and untranslated ones between translated chapters, appear as a
+one-line placeholder.
 
   --with-human        Put the human-translated chapters first
   --epub <path>       Write the EPUB here (default: out/<title>.epub)`,
@@ -122,7 +139,7 @@ Refused and blocked chapters appear as a one-line placeholder.
 			"with-human": { type: "boolean" },
 			epub: { type: "string" },
 		});
-		return withWorkspace(values, async (workspace) => {
+		return withWorkspace(values, null, async (workspace) => {
 			const result = await exportBook(workspace, {
 				withHuman: values["with-human"] ?? false,
 				epubPath: values.epub ?? null,

@@ -4,7 +4,7 @@
 export { type AlignOptions, type AlignOverride, align, WEAK_CONFIDENCE } from "./align.ts";
 export { mergeTerms, type TermObservation } from "./glossary.ts";
 export { holdoutStart, learnStep, termsKey } from "./learn.ts";
-export { prepassStep } from "./prepass.ts";
+export { type ContentCheck, contentCheck, prepassStep } from "./prepass.ts";
 export {
 	isNotesReply,
 	isSameReply,
@@ -18,4 +18,10 @@ export {
 	TERMS_SCHEMA,
 	VOICES_SCHEMA,
 } from "./schemas.ts";
-export { BudgetReached, budgetGuard } from "./shared.ts";
+export {
+	BudgetReached,
+	budgetGuard,
+	isClean,
+	isSendable,
+	MINORS_REFUSAL,
+} from "./shared.ts";

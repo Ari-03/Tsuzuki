@@ -25,7 +25,7 @@ Shows the status line and accepts the key controls; run it again to resume.
 	async run(args, cli) {
 		const { values } = parseFlags(args, { holdout: { type: "string" } });
 		const holdoutFlag = intFlag(values.holdout, "holdout", 0);
-		return withWorkspace(values, async (workspace) => {
+		return withWorkspace(values, "learn", async (workspace) => {
 			const { config, store } = workspace;
 			if (store.getAlignment().length === 0) {
 				throw new Error("No alignment yet. Run `tsuzuki align` first.");
@@ -33,8 +33,8 @@ Shows the status line and accepts the key controls; run it again to resume.
 			requireEngine(cli, config.cheap);
 			requireEngine(cli, config.translate);
 			const holdout = holdoutFlag ?? config.holdout;
-			// Groups left out because a raw chapter is blocked; read after the run, since the
-			// step rechecks before every call.
+			// Groups left out because a raw chapter is blocked or unchecked; read after the run,
+			// since the step rechecks before every call.
 			let skippedSoFar = () => 0;
 			const outcome = await runStep(
 				(runId, engines) => {
@@ -54,7 +54,7 @@ Shows the status line and accepts the key controls; run it again to resume.
 			if (skipped > 0) {
 				print(
 					cli,
-					`${skipped} aligned pairs were left out of learning because a chapter is blocked (minors in sexual content).`,
+					`${skipped} aligned pairs were left out of learning because a chapter is blocked or could not be checked for minors in sexual content.`,
 				);
 			}
 			const code = reportOutcome(cli, "learn", outcome);

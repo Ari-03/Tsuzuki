@@ -28,7 +28,7 @@ Importing a side replaces everything imported for that side before. Your files a
 		if (values.human !== undefined) sides.push(["human", values.human]);
 		if (sides.length === 0) throw new UsageError("Give --raw <path>, --human <path> or both.");
 
-		return withWorkspace(values, async ({ store }) => {
+		return withWorkspace(values, "import", async ({ store }) => {
 			for (const [side, path] of sides) {
 				const result = await importPath(path, side, minChars === undefined ? {} : { minChars });
 				if (result.chapters.length === 0) {

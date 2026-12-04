@@ -110,12 +110,17 @@ export function rangeFlags(
 	return range;
 }
 
-/** Opens the workspace named by `-C` (default: the current folder), runs `fn`, and closes it. */
+/**
+ * Opens the workspace named by `-C` (default: the current folder), runs `fn`, and closes it.
+ * A mutating command passes its name as `exclusive` to hold the novel's lock meanwhile;
+ * read-only ones pass null.
+ */
 export async function withWorkspace<T>(
 	values: { dir?: string },
+	exclusive: string | null,
 	fn: (workspace: Workspace) => Promise<T>,
 ): Promise<T> {
-	const workspace = openWorkspace(values.dir ?? ".");
+	const workspace = openWorkspace(values.dir ?? ".", exclusive === null ? {} : { exclusive });
 	try {
 		return await fn(workspace);
 	} finally {

@@ -27,22 +27,25 @@ const describe = (g: AlignmentGroup) =>
 export const alignCommand: Command = {
 	name: "align",
 	summary: "Pair raw and human chapters",
-	usage: `Usage: tsuzuki align [-C <dir>] [--verify] [--set raw:<n>=human:<n>[-<m>]]... [--show]
+	usage: `Usage: tsuzuki align [-C <dir>] [--verify] [--set raw:<n>=human:<n>[-<m>]]... [--reset] [--show]
 
 Pairs raw and human chapters by length and chapter numbers. Free unless --verify is given.
+Groups set by hand or checked by --verify are kept when you run it again.
 
   --verify            Ask the cheap model whether weak groups and the last group match
                       (stops checking when budgetUsd in tsuzuki.json is reached)
   --set <override>    Set a group by hand, e.g. --set raw:112=human:118-119 (repeatable)
+  --reset             Drop the groups set by hand or checked, and start from the automatic pairing
   --show              Print every group`,
 	async run(args, cli) {
 		const { values } = parseFlags(args, {
 			verify: { type: "boolean" },
 			set: { type: "string", multiple: true },
+			reset: { type: "boolean" },
 			show: { type: "boolean" },
 		});
 		const overrides = (values.set ?? []).map(parseOverride);
-		return withWorkspace(values, async (workspace) => {
+		return withWorkspace(values, "align", async (workspace) => {
 			const { store } = workspace;
 			if (store.chapterCount("raw") === 0 || store.chapterCount("human") === 0) {
 				throw new Error(
@@ -54,6 +57,7 @@ Pairs raw and human chapters by length and chapter numbers. Free unless --verify
 			try {
 				result = await align(workspace, {
 					overrides,
+					reset: values.reset ?? false,
 					verify:
 						runId === null
 							? null
@@ -85,7 +89,7 @@ Pairs raw and human chapters by length and chapter numbers. Free unless --verify
 			if (skipped > 0) {
 				print(
 					cli,
-					`${skipped} groups were not checked because a chapter is blocked (minors in sexual content).`,
+					`${skipped} groups were not verified because a chapter is blocked or could not be checked for minors in sexual content.`,
 				);
 			}
 			print(cli, `Translation starts at raw chapter ${firstUntranslatedRaw}.`);

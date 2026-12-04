@@ -206,7 +206,7 @@ export function makeBook(
 			rawIndex: i,
 			summary: `Summary of chapter ${i}.`,
 			terms: [],
-			contentFlags: { sexualContent: "none", minorsInSexualContent: false },
+			contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
 			model: "claude-haiku-5-5",
 		});
 	}

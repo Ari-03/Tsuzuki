@@ -22,4 +22,5 @@ export {
 	contextOf,
 	type TranslateStepOptions,
 	translateStep,
+	withSendableExamples,
 } from "./step.ts";

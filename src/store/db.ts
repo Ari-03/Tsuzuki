@@ -135,16 +135,18 @@ type RunRow = {
 // Status-specific fields of each Translation variant, as stored in detail_json.
 type DoneDetail = { findings: QcFinding[]; prefixHash: string };
 type RefusedDetail = { refusedBy: EngineId[]; detail: string };
-type BlockedDetail = { reason: "minors-in-sexual-content" };
+type BlockedDetail = { reason: Extract<Translation, { status: "blocked" }>["reason"] };
 
 /**
  * Opens (or creates) the database at `path`, which may be ":memory:". Creates
- * the schema on first open, turns on WAL and foreign keys, and throws if the
+ * the schema on first open, turns on WAL, foreign keys and a 5 s busy timeout, and throws if the
  * file was written by a newer schema version.
  */
 export function openStore(path: string): Store {
 	const db = new Database(path, { create: true, strict: true });
 	try {
+		// Wait up to 5 s for another process's write instead of failing with "database is locked".
+		db.run("PRAGMA busy_timeout = 5000");
 		db.run("PRAGMA journal_mode = WAL");
 		db.run("PRAGMA foreign_keys = ON");
 		db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
@@ -156,12 +158,16 @@ export function openStore(path: string): Store {
 				`${path} has schema version ${found.value}; this Tsuzuki understands up to ${SCHEMA_VERSION}. Update Tsuzuki.`,
 			);
 		}
-		db.transaction(() => {
-			db.run(SCHEMA);
-			db.query<unknown, Bindings>(
-				"INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', $v)",
-			).run({ v: String(SCHEMA_VERSION) });
-		})();
+		// An up-to-date database opens without writing, so status and export never wait on a run
+		// (a read transaction that upgrades to a write fails at once, busy timeout or not).
+		if (found?.value !== String(SCHEMA_VERSION)) {
+			db.transaction(() => {
+				db.run(SCHEMA);
+				db.query<unknown, Bindings>(
+					"INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', $v)",
+				).run({ v: String(SCHEMA_VERSION) });
+			})();
+		}
 	} catch (error) {
 		db.close();
 		throw error;

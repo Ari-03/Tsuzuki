@@ -5,7 +5,17 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
 import type { SourceLang } from "../../src/core/types.ts";
-import { fakeEngines, HUMAN, prepareNovel, RAW, statusJson, tsuzuki } from "./helpers.ts";
+import { NOTES_SCHEMA } from "../../src/knowledge/index.ts";
+import {
+	BOOKS,
+	fakeEngines,
+	HUMAN,
+	prepareNovel,
+	RAW,
+	reply,
+	statusJson,
+	tsuzuki,
+} from "./helpers.ts";
 
 const LANGS: SourceLang[] = ["zh", "ko", "ja"];
 
@@ -50,4 +60,33 @@ describe.each(LANGS)("pipeline (%s)", (lang) => {
 			cleanup();
 		}
 	});
+});
+
+test("a training chapter the content check flags is sent only in its own check", async () => {
+	const flagged = 5;
+	const { engines, fake } = fakeEngines("zh", (request) =>
+		request.json === NOTES_SCHEMA && request.body.startsWith(`Chapter ${flagged}:`)
+			? {
+					kind: "ok",
+					text: JSON.stringify({
+						summary: "",
+						terms: [],
+						contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+					}),
+				}
+			: reply("zh", request),
+	);
+	const { novel, cleanup } = await prepareNovel("zh", engines);
+	try {
+		expect((await tsuzuki(["translate", "-C", novel], engines)).code).toBe(0);
+		const texts = [BOOKS.zh.raw(flagged)[0] ?? "-", BOOKS.zh.human(flagged)[0] ?? "-"];
+		const carrying = fake.calls.filter((c) =>
+			texts.some((text) => `${c.prefix}\n${c.body}`.includes(text)),
+		);
+		expect(carrying).toHaveLength(1);
+		expect(carrying[0]?.json).toBe(NOTES_SCHEMA);
+		expect(fake.calls.filter((c) => c.purpose === "translate")).toHaveLength(RAW - HUMAN);
+	} finally {
+		cleanup();
+	}
 });

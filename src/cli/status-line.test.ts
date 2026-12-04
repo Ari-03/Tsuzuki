@@ -40,7 +40,8 @@ describe("renderStatus", () => {
 	test("running: progress, state, spend, projection and counts", () => {
 		const lines = renderStatus(view(snapshot({ kind: "running" })), WIDTH);
 		expect(lines).toHaveLength(5);
-		expect(lines[0]).toContain("translate  ch 412 / 1,180");
+		// 405 done + 3 flagged are saved; the failed job does not count.
+		expect(lines[0]).toContain("translate  ch 408 / 1,180");
 		expect(lines[0]).toContain("34%");
 		expect(lines[0]).toContain("running · 4 in flight");
 		expect(lines[0]).toContain("█");
@@ -49,6 +50,16 @@ describe("renderStatus", () => {
 		expect(lines[3]).toBe("flagged 3 · refused 0 · blocked 0 · failed 1");
 		expect(lines[4]).toContain("[p] pause");
 		for (const line of lines) expect([...line].length).toBeLessThanOrEqual(WIDTH);
+	});
+
+	test("after a stop, aborted chapters do not count as through", () => {
+		const s = snapshot(
+			{ kind: "stopped" },
+			{ total: 10, pending: 3, inFlight: 0, done: 5, flagged: 0, failed: 0, aborted: 2 },
+		);
+		const [first] = renderStatus(view(s), WIDTH);
+		expect(first).toContain("ch 5 / 10");
+		expect(first).toContain("50%");
 	});
 
 	test("draining shows pausing with the in-flight count and key hints", () => {

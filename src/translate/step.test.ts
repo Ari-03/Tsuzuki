@@ -295,7 +295,7 @@ describe("refusals", () => {
 			rawIndex: 4,
 			summary: "",
 			terms: [],
-			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
 		});
 		const primary = primaryFake("ko");
@@ -310,6 +310,60 @@ describe("refusals", () => {
 		expect(fallback.calls).toHaveLength(0);
 		expect(existsSync(join(ws.paths.chaptersDir, "0004.md"))).toBe(false);
 	});
+});
+
+test("a chapter whose content check was refused is blocked with its reason and no call", async () => {
+	const ws = book("zh", { raw: 5, human: 3 });
+	ws.store.saveNotes({
+		rawIndex: 4,
+		summary: "",
+		terms: [],
+		contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: true },
+		model: "claude-haiku-5-5",
+	});
+	const primary = primaryFake("zh");
+	const fallback = fallbackFake("zh");
+	const step = translateStep(ws, providerOf(primary, fallback), 1, translateOptions(ws));
+	for (const job of step.jobs) await step.worker(job, signal);
+	expect(ws.store.currentTranslation(4, "translate")).toMatchObject({
+		status: "blocked",
+		reason: "content-check-refused",
+		attempts: 0,
+	});
+	expect(primary.calls.map((c) => chapterInBody(c.body).title)).toEqual([
+		rawChapter("zh", 5).title,
+	]);
+	expect(fallback.calls).toHaveLength(0);
+	// Its tail stays out of chapter 5's context too.
+	expect(primary.calls[0]?.body).not.toContain("End of the previous chapter");
+});
+
+test("an example whose chapter is flagged or unchecked is absent from every prefix", async () => {
+	const ws = book("zh", { raw: 6, human: 3, withoutNotes: [3] });
+	ws.store.saveNotes({
+		rawIndex: 2,
+		summary: "",
+		terms: [],
+		contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
+		model: "claude-haiku-5-5",
+	});
+	const example = (n: number) => ({
+		rawIndex: n,
+		source: rawChapter("zh", n).text.split("\n\n")[0] ?? "",
+		translation: `Example from chapter ${n}.`,
+	});
+	ws.saveLearned({ examples: [example(1), example(2), example(3)] });
+	const primary = primaryFake("zh");
+	const step = translateStep(ws, providerOf(primary), 1, translateOptions(ws));
+	for (const job of step.jobs) await step.worker(job, signal);
+	expect(primary.calls).toHaveLength(3);
+	for (const call of primary.calls) {
+		expect(call.prefix).toContain("Example from chapter 1.");
+		expect(call.prefix).not.toContain("Example from chapter 2.");
+		expect(call.prefix).not.toContain("Example from chapter 3.");
+		expect(call.prefix).not.toContain(example(2).source);
+		expect(call.prefix).not.toContain(example(3).source);
+	}
 });
 
 describe("job lists", () => {
@@ -351,7 +405,7 @@ describe("job lists", () => {
 			rawIndex: 3,
 			summary: "Summary of the blocked chapter.",
 			terms: [],
-			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
 		});
 		const primary = primaryFake("zh");

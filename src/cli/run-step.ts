@@ -1,15 +1,15 @@
 // Runs one pipeline Step through the run controller with the status line and
 // key controls attached, and records the run in the store.
 
-import type { Job, PauseReason, RunSnapshot, Step } from "../core/run.ts";
+import type { Job, PauseReason, RunSnapshot, Step, Worker } from "../core/run.ts";
 import type { Workspace } from "../core/store.ts";
 import type { ModelChoice } from "../core/types.ts";
-import type { EngineProvider } from "../engines/engine.ts";
+import { EngineError, type EngineProvider, pausesRun } from "../engines/engine.ts";
 import { BudgetReached, budgetGuard } from "../knowledge/index.ts";
 import { createRunController } from "../run/controller.ts";
 import { type CliContext, formatUsd, print, warn } from "./context.ts";
 import { attachControls } from "./controls.ts";
-import { countsText, createStatusWriter, describePause } from "./status-line.ts";
+import { countsText, createStatusWriter, describePause, savedOf } from "./status-line.ts";
 
 /** Everything `runStep` needs besides the step. */
 export type StepContext = {
@@ -24,11 +24,18 @@ export type StepContext = {
 	rebuildEpub?: () => Promise<void>;
 };
 
-/** How a run ended. Without a TTY a pause ends the process, so `paused` is an outcome. */
-export type StepOutcome =
-	| { kind: "finished"; runId: number; snapshot: RunSnapshot }
-	| { kind: "stopped"; runId: number; snapshot: RunSnapshot }
-	| { kind: "paused"; runId: number; snapshot: RunSnapshot; reason: PauseReason };
+/** A job whose last attempt failed, with that attempt's error message. */
+export type JobFailure = { label: string; message: string };
+
+/**
+ * How a run ended. Without a TTY a pause ends the process, so `paused` is an
+ * outcome. `failures` lists the jobs whose last attempt failed.
+ */
+export type StepOutcome = { runId: number; snapshot: RunSnapshot; failures: JobFailure[] } & (
+	| { kind: "finished" }
+	| { kind: "stopped" }
+	| { kind: "paused"; reason: PauseReason }
+);
 
 const REBUILD_EVERY = 25;
 const MAX_ATTEMPTS = 2;
@@ -77,10 +84,26 @@ export async function runStep<J extends Job>(
 		const engines = budgetGuard(metered, store, () => finishBudget);
 
 		const step = build(runId, engines);
+		// Each job's last error, dropped when a retry succeeds. Aborted jobs and errors that
+		// pause the run (the pause reason says why) are not failures.
+		const failures = new Map<string, JobFailure>();
+		const worker: Worker<J> = async (job, signal) => {
+			try {
+				const result = await step.worker(job, signal);
+				failures.delete(job.id);
+				return result;
+			} catch (error) {
+				if (!signal.aborted && !(error instanceof EngineError && pausesRun(error))) {
+					const message = error instanceof Error ? error.message : String(error);
+					failures.set(job.id, { label: job.label, message });
+				}
+				throw error;
+			}
+		};
 		const estimateBefore = store.spendByPurpose().some((row) => row.hasEstimate);
 		const controller = createRunController({
 			jobs: step.jobs,
-			worker: step.worker,
+			worker,
 			concurrency: context.concurrency,
 			budgetUsd: workspace.config.budgetUsd,
 			spentBeforeUsd: store.totalSpendUsd(),
@@ -124,8 +147,7 @@ export async function runStep<J extends Job>(
 		const unsubscribe = controller.subscribe((snapshot) => {
 			if (pausedFor) return;
 			writer.update(snapshot);
-			const saved = snapshot.done + snapshot.flagged + snapshot.refused + snapshot.blocked;
-			const batch = Math.floor(saved / REBUILD_EVERY);
+			const batch = Math.floor(savedOf(snapshot) / REBUILD_EVERY);
 			if (batch > lastBatch) rebuild();
 			lastBatch = batch;
 			const { state } = snapshot;
@@ -171,11 +193,12 @@ export async function runStep<J extends Job>(
 		rebuild();
 		await rebuilds;
 
+		const ended = { runId, snapshot: final, failures: [...failures.values()] };
 		outcome = pausedFor
-			? { kind: "paused", runId, snapshot: final, reason: pausedFor }
+			? { ...ended, kind: "paused", reason: pausedFor }
 			: final.state.kind === "finished"
-				? { kind: "finished", runId, snapshot: final }
-				: { kind: "stopped", runId, snapshot: final };
+				? { ...ended, kind: "finished" }
+				: { ...ended, kind: "stopped" };
 		return outcome;
 	} finally {
 		store.endRun(runId, outcome?.kind ?? "error");
@@ -183,8 +206,9 @@ export async function runStep<J extends Job>(
 }
 
 /**
- * Prints how a run ended in one or two plain sentences and returns the exit
- * code: 0 for every outcome, since a pause or stop is the owner's to resolve.
+ * Prints how a run ended in one or two plain sentences, then one line per
+ * failed job with its label and last error, and returns the exit code: 0 for
+ * every outcome, since a pause or stop is the owner's to resolve.
  */
 export function reportOutcome(cli: CliContext, command: string, outcome: StepOutcome): number {
 	const s = outcome.snapshot;
@@ -210,6 +234,9 @@ export function reportOutcome(cli: CliContext, command: string, outcome: StepOut
 				`${command} stopped: ${done}; ${spend}. Saved work is kept; run \`tsuzuki ${command}\` again to resume.`,
 			);
 			break;
+	}
+	if (s.failed > 0) {
+		for (const { label, message } of outcome.failures) print(cli, `  failed: ${label}: ${message}`);
 	}
 	return 0;
 }

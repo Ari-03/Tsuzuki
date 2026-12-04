@@ -9,6 +9,7 @@ import {
 	contextOf,
 	type TranslateStepOptions,
 	translateStep,
+	withSendableExamples,
 } from "../../translate/index.ts";
 import {
 	type CliContext,
@@ -80,9 +81,10 @@ function dryRun(cli: CliContext, workspace: Workspace, options: TranslateStepOpt
 		`Estimated cost: ${formatUsd(total)} (a rough estimate; measured costs replace it once chapters finish).`,
 	);
 	const first = step.jobs[0];
-	const learned = workspace.loadLearned();
+	const saved = workspace.loadLearned();
 	const chapter = first ? store.getChapter("raw", first.rawIndex) : null;
-	if (!first || !learned || !chapter) return 0;
+	if (!first || !saved || !chapter) return 0;
+	const learned = withSendableExamples(store, saved);
 
 	// The same inputs the worker uses for its prompt.
 	const { prefix, prefixHash } = buildPrefix(learned, config);
@@ -143,7 +145,7 @@ ${RUN_FLAGS_HELP}
 			"retry-flagged": { type: "boolean" },
 			"dry-run": { type: "boolean" },
 		});
-		return withWorkspace(values, async (workspace) => {
+		return withWorkspace(values, values["dry-run"] ? null : "translate", async (workspace) => {
 			if (!workspace.loadLearned()) {
 				throw new Error("No glossary yet. Run `tsuzuki learn` first.");
 			}

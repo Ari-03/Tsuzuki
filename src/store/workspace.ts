@@ -1,6 +1,14 @@
 // The novel folder: tsuzuki.json, the database and the hand-editable files in learned/.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	linkSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Workspace, WorkspacePaths } from "../core/store.ts";
 import {
@@ -88,16 +96,91 @@ export function initWorkspace(dir: string, book: Book): Workspace {
 	return createWorkspace(paths.root, config);
 }
 
-/** Opens an existing novel folder. Throws when tsuzuki.json is missing or invalid. */
-export function openWorkspace(dir: string): Workspace {
-	const config = workspacePaths(dir).config;
-	if (!existsSync(config)) {
-		throw new Error(`No tsuzuki.json in ${resolve(dir)}. Run "tsuzuki init" first.`);
+/** What `<novel>/tsuzuki.lock` holds while a mutating command runs. */
+type LockFile = { pid: number; command: string; startedAt: string };
+
+/** True when `pid` is a running process (EPERM means it runs as another user). */
+function isAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error instanceof Error && "code" in error && error.code === "EPERM";
 	}
-	return createWorkspace(resolve(dir), readConfig(config));
 }
 
-function createWorkspace(root: string, initial: NovelConfig): Workspace {
+function readLock(path: string): LockFile | null {
+	try {
+		const lock: Partial<LockFile> = JSON.parse(readFileSync(path, "utf8"));
+		return typeof lock.pid === "number"
+			? { pid: lock.pid, command: "", startedAt: "", ...lock }
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Creates the lock for `command`, or throws a plain sentence when a live
+ * process holds it. A lock left by a dead process is replaced. The content is
+ * written to a temp file and hard-linked into place, so the lock is created
+ * exclusively (like `wx`) and never seen half-written.
+ */
+function acquireLock(path: string, command: string): void {
+	const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+	const mine: LockFile = { pid: process.pid, command, startedAt: new Date().toISOString() };
+	writeFileSync(temp, `${JSON.stringify(mine)}\n`);
+	try {
+		for (let attempt = 0; ; attempt++) {
+			try {
+				linkSync(temp, path);
+				return;
+			} catch (error) {
+				if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+			}
+			const held = readLock(path);
+			if (attempt > 0 || (held && isAlive(held.pid))) {
+				const started = held ? new Date(held.startedAt).toTimeString().slice(0, 5) : "?";
+				throw new Error(
+					`Another tsuzuki command (${held?.command || "unknown"}, started ${started}) is using this novel. Wait for it, or stop it first.`,
+				);
+			}
+			rmSync(path, { force: true });
+		}
+	} finally {
+		rmSync(temp, { force: true });
+	}
+}
+
+/** Removes the lock if this process still holds it. */
+function releaseLock(path: string): void {
+	if (readLock(path)?.pid === process.pid) rmSync(path, { force: true });
+}
+
+/**
+ * Opens an existing novel folder. Throws when tsuzuki.json is missing or invalid.
+ * With `exclusive` (the command's name), takes `<novel>/tsuzuki.lock` until
+ * `close()`, so only one mutating command runs per novel; read-only commands omit it.
+ */
+export function openWorkspace(dir: string, options: { exclusive?: string } = {}): Workspace {
+	const root = resolve(dir);
+	const config = workspacePaths(root).config;
+	if (!existsSync(config)) {
+		throw new Error(`No tsuzuki.json in ${root}. Run "tsuzuki init" first.`);
+	}
+	if (options.exclusive === undefined) return createWorkspace(root, readConfig(config));
+	const lock = join(root, "tsuzuki.lock");
+	acquireLock(lock, options.exclusive);
+	try {
+		return createWorkspace(root, readConfig(config), () => releaseLock(lock));
+	} catch (error) {
+		releaseLock(lock);
+		throw error;
+	}
+}
+
+/** `onClose` runs after the database is closed, even when closing it throws. */
+function createWorkspace(root: string, initial: NovelConfig, onClose = () => {}): Workspace {
 	let config = initial;
 	const store = openStore(workspacePaths(root).database);
 	const paths = () => workspacePaths(root, config.book.title);
@@ -146,6 +229,12 @@ function createWorkspace(root: string, initial: NovelConfig): Workspace {
 			}
 		},
 
-		close: () => store.close(),
+		close() {
+			try {
+				store.close();
+			} finally {
+				onClose();
+			}
+		},
 	};
 }

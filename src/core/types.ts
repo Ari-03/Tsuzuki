@@ -136,10 +136,15 @@ export type Learned = {
 	lengthRatio: number;
 };
 
-/** Content the prepass flags. `minorsInSexualContent` blocks a chapter outright. */
+/**
+ * Content flags from a chapter's content check (the prepass notes call).
+ * `minorsInSexualContent` and `checkRefused` each block a chapter outright.
+ */
 export type ContentFlags = {
 	sexualContent: "none" | "mild" | "explicit";
 	minorsInSexualContent: boolean;
+	/** The content check itself was refused, so the chapter is unchecked and never sent. */
+	checkRefused: boolean;
 };
 
 /** Prepass output for one raw chapter, written from the raw text only. */
@@ -232,7 +237,7 @@ export type Translation = TranslationBase &
 	(
 		| { status: "done" | "flagged"; text: string; findings: QcFinding[]; prefixHash: string }
 		| { status: "refused"; refusedBy: EngineId[]; detail: string }
-		| { status: "blocked"; reason: "minors-in-sexual-content" }
+		| { status: "blocked"; reason: "minors-in-sexual-content" | "content-check-refused" }
 	);
 
 export type TranslationStatus = Translation["status"];

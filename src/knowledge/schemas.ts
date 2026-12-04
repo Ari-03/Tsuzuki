@@ -136,7 +136,10 @@ export function isVoicesReply(
 	return isRecord(value) && Array.isArray(value.voices) && value.voices.every(isVoice);
 }
 
-function isContentFlags(value: unknown): value is ContentFlags {
+// The flags a model reports; `checkRefused` is set by code, never by the model.
+type ReplyFlags = Omit<ContentFlags, "checkRefused">;
+
+function isContentFlags(value: unknown): value is ReplyFlags {
 	return (
 		isRecord(value) &&
 		oneOf(SEXUAL_CONTENT, value.sexualContent) &&
@@ -147,7 +150,7 @@ function isContentFlags(value: unknown): value is ContentFlags {
 /** Guard for NOTES_SCHEMA. */
 export function isNotesReply(
 	value: unknown,
-): value is { summary: string; terms: Term[]; contentFlags: ContentFlags } {
+): value is { summary: string; terms: Term[]; contentFlags: ReplyFlags } {
 	return (
 		isRecord(value) &&
 		isString(value.summary) &&

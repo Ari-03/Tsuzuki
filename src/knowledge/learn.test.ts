@@ -7,6 +7,7 @@ import type { FakeReply } from "../engines/fake.ts";
 import {
 	holdoutStart,
 	learnStep,
+	NOTES_SCHEMA,
 	STYLE_SCHEMA,
 	TERMS_SCHEMA,
 	termsKey,
@@ -32,9 +33,27 @@ function book(lang: SourceLang): Workspace {
 
 type StyleExamples = { rawIndex: number; source: string; translation: string }[];
 
-// Scripted replies: the language's terms, a style guide with the given examples, and a voice per character asked for.
-function responder(lang: SourceLang, examples: StyleExamples) {
+// The raw chapter a content-check request is for, read from its body ("Chapter 3: …").
+const notesChapter = (request: EngineRequest) => Number(/^Chapter (\d+):/.exec(request.body)?.[1]);
+
+// Scripted replies: clean notes (minors flagged for the chapters in `flagged`), the language's
+// terms, a style guide with the given examples, and a voice per character asked for.
+function responder(lang: SourceLang, examples: StyleExamples, flagged: number[] = []) {
 	return (request: EngineRequest): FakeReply => {
+		if (request.json === NOTES_SCHEMA) {
+			const minors = flagged.includes(notesChapter(request));
+			return {
+				kind: "ok",
+				text: JSON.stringify({
+					summary: "Notes.",
+					terms: [],
+					contentFlags: {
+						sexualContent: minors ? "explicit" : "none",
+						minorsInSexualContent: minors,
+					},
+				}),
+			};
+		}
 		if (request.json === TERMS_SCHEMA) {
 			return { kind: "ok", text: JSON.stringify({ terms: LANGUAGES[lang].terms }) };
 		}
@@ -121,8 +140,8 @@ describe("learnStep", () => {
 			const human1 = workspace.store.getChapter("human", 1)?.text.length ?? 0;
 			expect(learned.lengthRatio).toBeCloseTo(human1 / raw1, 1);
 
-			// Calls: one per training group, the style guide and the voices.
-			expect(fake.calls).toHaveLength(CHAPTERS - HOLDOUT + 2);
+			// Calls: a content check and a terms call per training group, the style guide and the voices.
+			expect(fake.calls).toHaveLength(2 * (CHAPTERS - HOLDOUT) + 2);
 			for (const n of [9, 10]) {
 				const unique = [LANGUAGES[lang].raw(n)[0] ?? "", LANGUAGES[lang].human(n)[0] ?? ""];
 				for (const call of fake.calls) {
@@ -134,6 +153,7 @@ describe("learnStep", () => {
 			expect(spend).toEqual(
 				expect.arrayContaining([
 					["learn", workspace.config.cheap.model, CHAPTERS - HOLDOUT],
+					["prepass", workspace.config.cheap.model, CHAPTERS - HOLDOUT],
 					["learn", workspace.config.translate.model, 2],
 				]),
 			);
@@ -279,17 +299,74 @@ describe("learnStep", () => {
 		);
 	});
 
+	test("every terms and style request comes after a content check of each chapter in it", async () => {
+		const workspace = book("zh");
+		const { fake, engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
+		await runStep(
+			learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: HOLDOUT }),
+		);
+		const chaptersIn = (request: EngineRequest): number[] => {
+			if (request.json === TERMS_SCHEMA) {
+				const [, from = "0", to = from] =
+					/^Source chapters (\d+)(?:–(\d+))?:/m.exec(request.body) ?? [];
+				return Array.from({ length: Number(to) - Number(from) + 1 }, (_, i) => Number(from) + i);
+			}
+			return [...request.body.matchAll(/^## Chapter (\d+)$/gm)].map((m) => Number(m[1]));
+		};
+		const sent = fake.calls.filter((c) => c.json === TERMS_SCHEMA || c.json === STYLE_SCHEMA);
+		expect(sent.some((c) => c.json === STYLE_SCHEMA)).toBe(true);
+		for (const request of sent) {
+			const at = fake.calls.indexOf(request);
+			const checked = fake.calls
+				.slice(0, at)
+				.filter((c) => c.json === NOTES_SCHEMA)
+				.map(notesChapter);
+			const chapters = chaptersIn(request);
+			expect(chapters.length).toBeGreaterThan(0);
+			for (const n of chapters) expect(checked).toContain(n);
+		}
+	});
+
+	test("a training chapter the check flags is in no request but its own check", async () => {
+		const workspace = book("zh");
+		const { raw, human } = LANGUAGES.zh;
+		// The style reply proposes a verbatim example from the flagged chapter.
+		const examples = [
+			...verbatimExamples("zh"),
+			{ rawIndex: 3, source: raw(3)[0] ?? "", translation: human(3)[0] ?? "" },
+		];
+		const { fake, engines } = fakeProvider({ respond: responder("zh", examples, [3]) });
+		const step = learnStep(workspace, engines, workspace.store.startRun("learn"), {
+			holdout: HOLDOUT,
+		});
+		await runStep(step);
+		expect(step.skipped).toBe(1);
+		const [rawOpening = "-", humanOpening = "-"] = [raw(3)[0], human(3)[0]];
+		const carrying = fake.calls.filter(
+			(c) =>
+				`${c.prefix}\n${c.body}`.includes(rawOpening) ||
+				`${c.prefix}\n${c.body}`.includes(humanOpening),
+		);
+		expect(carrying).toHaveLength(1);
+		expect(carrying[0]?.json).toBe(NOTES_SCHEMA);
+		expect(carrying[0]?.body).not.toContain(humanOpening);
+		expect(fake.calls.filter((c) => c.json === VOICES_SCHEMA)).toHaveLength(1);
+		const learned = workspace.loadLearned();
+		expect(learned?.examples.map((e) => e.rawIndex)).not.toContain(3);
+		expect(JSON.stringify(learned?.examples)).not.toContain(rawOpening);
+	});
+
 	test("a group flagged for minors after the step is built is never sent and is counted", async () => {
 		const workspace = book("zh");
 		const { fake, engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
 		const step = learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 });
 		expect(step.jobs).toHaveLength(CHAPTERS);
-		// A concurrent translate flags raw 3 once the jobs are listed.
+		// A concurrent translate flags raw 3 once the jobs are listed, before its check ran.
 		workspace.store.saveNotes({
 			rawIndex: 3,
 			summary: "",
 			terms: [],
-			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
 		});
 		await runStep(step);
@@ -307,14 +384,15 @@ describe("learnStep", () => {
 			rawIndex: 3,
 			summary: "",
 			terms: [],
-			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
 		});
 		const { fake, engines } = fakeProvider({ respond: responder("zh", verbatimExamples("zh")) });
 		const step = learnStep(workspace, engines, workspace.store.startRun("learn"), { holdout: 0 });
-		expect(step.skipped).toBe(1);
-		expect(step.jobs).toHaveLength(CHAPTERS - 1);
+		// Its terms are missing, so it is a job; the job marks it blocked without a call.
+		expect(step.jobs).toHaveLength(CHAPTERS);
 		await runStep(step);
+		expect(step.skipped).toBe(1);
 		const [rawOpening, humanOpening] = [LANGUAGES.zh.raw(3)[0], LANGUAGES.zh.human(3)[0]];
 		for (const call of fake.calls) {
 			expect(call.body).not.toContain(rawOpening);

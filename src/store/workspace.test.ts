@@ -125,3 +125,36 @@ test("parseConfig names the bad field", () => {
 		budgetUsd: 25,
 	});
 });
+
+test("an exclusive open holds tsuzuki.lock until close; a second one is refused", () => {
+	initWorkspace(dir, book).close();
+	const lock = join(workspacePaths(dir).root, "tsuzuki.lock");
+	const first = openWorkspace(dir, { exclusive: "translate" });
+	expect(JSON.parse(readFileSync(lock, "utf8"))).toMatchObject({
+		pid: process.pid,
+		command: "translate",
+	});
+	expect(() => openWorkspace(dir, { exclusive: "learn" })).toThrow(
+		/^Another tsuzuki command \(translate, started \d\d:\d\d\) is using this novel\. Wait for it, or stop it first\.$/,
+	);
+	const reader = openWorkspace(dir);
+	reader.close();
+	expect(existsSync(lock)).toBe(true);
+	first.close();
+	expect(existsSync(lock)).toBe(false);
+	openWorkspace(dir, { exclusive: "learn" }).close();
+});
+
+test("a lock left by a dead process is taken over", () => {
+	initWorkspace(dir, book).close();
+	const lock = join(workspacePaths(dir).root, "tsuzuki.lock");
+	const dead = Bun.spawnSync(["true"]).pid;
+	writeFileSync(lock, JSON.stringify({ pid: dead, command: "translate", startedAt: "x" }));
+	const ws = openWorkspace(dir, { exclusive: "prepass" });
+	expect(JSON.parse(readFileSync(lock, "utf8"))).toMatchObject({
+		pid: process.pid,
+		command: "prepass",
+	});
+	ws.close();
+	expect(existsSync(lock)).toBe(false);
+});

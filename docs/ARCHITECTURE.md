@@ -33,7 +33,7 @@ Every model call goes through one `Engine` interface. Every multi-chapter comman
 | `src/ingest/` | EPUB/folder import, HTML to text, markdown and EPUB output | core |
 | `src/text/` | Pure text functions: glossary matching, QC, chapter alignment, chrF | core |
 | `src/knowledge/` | align (with optional model check), learn, prepass | core, store, text, engines |
-| `src/translate/` | Prompt builder, chapter worker, refusal handling, eval | core, store, text, ingest, engines |
+| `src/translate/` | Prompt builder, chapter worker, refusal handling, eval | core, store, text, ingest, engines, knowledge (the sendable check) |
 | `src/run/` | Run controller and budget guard | core |
 | `src/cli/` | Argument parsing, commands, status line, key controls | everything |
 
@@ -47,7 +47,7 @@ Run as `bun run tsuzuki <command>` or `tsuzuki <command>`. Arguments are parsed 
 |---|---|---|
 | `init <dir>` | Creates the workspace and writes `tsuzuki.json` with all defaults spelled out | `--title`, `--author`, `--lang zh\|ko\|ja` (required) |
 | `import` | Loads chapters from an EPUB or a folder. Replaces that side | `--raw <path>`, `--human <path>` (one or both), `--min-chars 200` |
-| `align` | Pairs raw and human chapters. Prints low-confidence groups | `--verify` (model check of weak groups and the last group), `--set raw:112=human:118-119` (manual, repeatable), `--show` |
+| `align` | Pairs raw and human chapters. Prints low-confidence groups | `--verify` (model check of weak groups and the last group), `--set raw:112=human:118-119` (manual, repeatable), `--reset` (drop manual and verified groups), `--show` |
 | `learn` | Builds glossary, style guide, examples and voices from aligned pairs outside the holdout | `--holdout <n>` |
 | `prepass` | Summary, terms and content flags for raw chapters | `--from`, `--to` (default: holdout start minus `context.summaries`, through the end) |
 | `translate` | Translates raw chapters after the human translation | `--from`, `--to`, `--limit <n>`, `--engine`, `--model`, `--effort`, `--budget <usd>`, `--concurrency <n>`, `--retry-flagged`, `--dry-run` |
@@ -66,7 +66,10 @@ learn, prepass, translate and eval all show the status line and accept the key c
 ```
 <novel>/
   tsuzuki.json            config (NovelConfig). Hand-editable.
-  tsuzuki.db              SQLite, WAL mode. Chapters, alignment, notes, translations, ledger, runs.
+  tsuzuki.db              SQLite, WAL mode, 5 s busy timeout. Chapters, alignment, notes, translations, ledger, runs.
+  tsuzuki.lock            { pid, command, startedAt } while import, align, learn, prepass, eval or
+                          translate (not --dry-run) runs. A second one refuses; a dead pid's lock is replaced.
+                          status, export and translate --dry-run take no lock.
   learned/
     glossary.json         Glossary. Hand-editable: change a rendering, lock an entry.
     style-guide.md        One page of markdown. Hand-editable.
@@ -153,11 +156,13 @@ There is no "running" or "failed" state in the database. A chapter is finished w
 
 Deterministic and free by default. A dynamic program walks both chapter lists in order and chooses between 1:1, 1:2, 2:1, 1:3, 3:1 and skip-one-side steps. The cost of a step is how far the group's length ratio (English chars per source char) is from the book's median ratio, plus a penalty for anything that is not 1:1. Chapter numbers parsed from titles, when both sides have them, reduce the cost of steps whose numbers agree. Confidence is derived from the step cost and its margin over the next-best step.
 
-`--verify` asks the cheap model whether weak groups (confidence below 0.6, capped at 30) and the last aligned group describe the same events, given the first and last 600 characters of each side. The last group matters most, because it decides which raw chapter translation starts at. A group with a raw chapter whose notes say `minorsInSexualContent` is never sent: it is left out before the 30 weakest are chosen, each group is checked again right before its call, a skipped group keeps its alignment unchecked, and the command prints how many groups it skipped. `--set` overrides a group by hand and marks it `manual`.
+`--verify` asks the cheap model whether weak groups (confidence below 0.6, capped at 30) and the last aligned group describe the same events, given the first and last 600 characters of each side. The last group matters most, because it decides which raw chapter translation starts at. Only sendable groups are sent (section 10): a group whose stored notes already block it is left out before the 30 weakest are chosen; right before each call, the group's raw chapters without notes get the content check (the prepass notes call, booked as `prepass`), and a group that is not sendable then is skipped. A skipped group keeps its alignment unchecked, and the command prints how many groups it skipped. `--set` overrides a group by hand and marks it `manual`.
+
+Every `align` run keeps what the owner and `--verify` decided: saved `manual` groups are applied again as overrides before the new `--set` values (which win where they overlap), and a recomputed group with the same ranges as a saved `verified` group stays `verified`, so `--verify` does not pay for it again. `--reset` drops both and starts from the automatic pairing. A reimport clears the alignment, so these never outlive a changed book.
 
 ### learn
 
-Uses aligned groups that lie wholly before the holdout. The holdout is the last `holdout` groups that have both sides; `learn` records its first raw index in `meta.holdout_raw_from` when it finishes, so the meta always names the split the saved glossary was built for. When the split changed since the last learn, human-origin glossary entries are rebuilt from the current training groups; manual and prepass entries are kept. The style and voices replies are checkpointed in `meta` under a hash of the full translate choice (engine, model, effort, thinking) and the prompt, so a resumed learn does not pay for them again and changing any part of the choice asks again. A training group with a raw chapter whose notes say `minorsInSexualContent` is never sent to a model: it gets no terms call and gives no style or voice samples, the flags are checked again right before each terms call and before the style and voices calls, and the command prints how many groups it left out. Stored terms and the length ratio still use every training group, since neither makes a call. Learn fails when every training group is blocked.
+Uses aligned groups that lie wholly before the holdout. The holdout is the last `holdout` groups that have both sides; `learn` records its first raw index in `meta.holdout_raw_from` when it finishes, so the meta always names the split the saved glossary was built for. When the split changed since the last learn, human-origin glossary entries are rebuilt from the current training groups; manual and prepass entries are kept. The style and voices replies are checkpointed in `meta` under a hash of the full translate choice (engine, model, effort, thinking) and the prompt, so a resumed learn does not pay for them again and changing any part of the choice asks again. Learn runs before the prepass, so it checks its own chapters: a training group is a job when its terms are missing or any of its raw chapters has no notes. The job first runs the content check on each unchecked raw chapter (booked as `prepass`), stopping at the first one that is not clean, then marks the group `blocked` if it is not sendable (section 10), and only then makes the terms call. A group that is not sendable gets no terms call and gives no style or voice samples; sendability is read again before the style and voices calls, and the command prints how many groups it left out. Stored terms and the length ratio still use every training group, since neither makes a call. Learn fails when no training group is sendable.
 
 1. **Terms** (cheap model, one call per aligned group, through the run controller): given the raw and human text, return `Term[]` as structured output. Results are stored in `meta` under `learn:terms:<rawFrom>`, so a rerun skips finished groups.
 2. **Glossary** (no model): merge all terms by normalized source form. The most frequent rendering wins. An entry is `locked` when it was seen in at least 2 chapters and its winning rendering has at least 80% of the votes; otherwise `provisional` with the alternatives in `note`. Existing `manual` entries are never overwritten.
@@ -169,9 +174,11 @@ Uses aligned groups that lie wholly before the holdout. The holdout is the last 
 
 Cheap model, one call per raw chapter, structured output: a summary of at most 120 words written from the raw text, the chapter's terms with suggested renderings, and `ContentFlags`. The glossary so far is sent as the cached prefix so the model reuses known renderings.
 
-When the run finishes, new terms are merged into `glossary.json` as `provisional` entries with origin `prepass` (same merge rule as learn; locked and manual entries are untouched). After this the glossary is fixed, which is what lets chapters be translated in any order and in parallel.
+When the run finishes, new terms from notes at or after `meta.holdout_raw_from` are merged into `glossary.json` as `provisional` entries with origin `prepass` (same merge rule as learn; locked and manual entries are untouched). Notes of training chapters, which learn's checks also write, are left out, so the cheap model's renderings never compete with the human ones. After this the glossary is fixed, which is what lets chapters be translated in any order and in parallel.
 
-A chapter whose flags say `minorsInSexualContent` is recorded as `blocked` by translate and is never sent to any engine (section 10).
+The notes call is the content check, and learn and `align --verify` use the same one. A refused check is saved as notes with no summary and no terms, so it is billed once and never asked again: when the refusal names minors it sets `minorsInSexualContent`, otherwise `checkRefused`. The job is marked `refused`, not failed.
+
+A chapter whose flags say `minorsInSexualContent` or `checkRefused` is recorded as `blocked` by translate (reason `minors-in-sexual-content` or `content-check-refused`) and is never sent to any engine (section 10).
 
 ### translate
 
@@ -181,7 +188,7 @@ Pending means: in range, with no current `translate` row. With `--retry-flagged`
 
 ### export
 
-Reads current `translate` rows. `done` and `flagged` chapters are included as they are. `refused` and `blocked` chapters get a one-line placeholder so a gap is never silent; a `blocked` placeholder says whether the chapter was blocked before sending (attempts 0) or declined by the provider. Any `out/chapters/NNNN.md` (at least 4 digits, the only names the chapter writer produces; other files are left alone) without a current `done` or `flagged` translation is deleted, and when no translations remain the default EPUB is deleted too. The EPUB is built fresh in a temp file and renamed over the old one.
+Reads current `translate` rows. `done` and `flagged` chapters are included as they are. `refused` and `blocked` chapters get a one-line placeholder so a gap is never silent; a `blocked` placeholder says whether the content check was refused, the chapter was blocked before sending (attempts 0), or it was declined by the provider. A raw chapter without a current row that sits between two exported chapters gets a "not translated yet" placeholder. Any `out/chapters/NNNN.md` (at least 4 digits, the only names the chapter writer produces; other files are left alone) without a current `done` or `flagged` translation is deleted, and when no translations remain the default EPUB is deleted too. The EPUB is built fresh in a temp file and renamed over the old one.
 
 ## 5. Prompt layout
 
@@ -248,7 +255,7 @@ If a provider reports a cache-write total without the per-lifetime split, the ad
 
 Field names below were checked against `@anthropic-ai/sdk` 1.17.0 typings.
 
-- Client: `new Anthropic({ maxRetries: 0 })`, wrapped by `withRetries` (`src/engines/factory.ts`), which retries only `rate-limited`, `overloaded` and `transient` up to 4 times, so credit, spend-limit and auth errors surface on the first response. The zero-argument constructor resolves `ANTHROPIC_API_KEY`, then an `ant auth login` profile.
+- Client: `new Anthropic({ maxRetries: 0 })`, wrapped by `withRetries` (`src/engines/factory.ts`), which retries only `rate-limited`, `overloaded` and `transient` up to 4 times, so credit, spend-limit and auth errors surface on the first response. The factory passes `ANTHROPIC_API_KEY` when it is set; otherwise the SDK uses an `ant auth login` profile. Unavailable when neither exists (`hasAntProfile` in `src/engines/factory.ts` mirrors the SDK's config folder lookup).
 - Call: `client.messages.stream({...}, { signal }).finalMessage()`. Streaming keeps long chapters clear of HTTP timeouts.
 - `system`: one text block holding `prefix`, with `cache_control: { type: "ephemeral", ttl: "5m" | "1h" }`. Omitted when `prefix` is empty.
 - `messages`: one user message holding `body`. No assistant prefill.
@@ -342,7 +349,7 @@ running ─no jobs left─▶ finished
 - **Budget guard:** the budget is a cap on the novel's total recorded spend, across all purposes and runs. Spend is read from the ledger as each call is recorded, so a call counts even when its job then fails. Before starting a job the controller reserves `1.5 × max(job.estimateUsd, average cost so far)` for it and for every job in flight. If `spentUsd + reserves > budgetUsd`, the job does not start. When nothing is in flight and the next job still does not fit, the run pauses with reason `budget`. The owner can raise the budget and resume. Provider spend limits remain the backstop. Paid calls outside the controller (align --verify, learn's style and voices calls, the eval judge) start only when recorded spend + 1.5 × the call's estimate fits the budget; one that does not fit ends the run `paused` with reason `budget`.
 - **Pausing errors:** `credit-exhausted`, `spend-limit` and `auth` put the job back at the front of the queue without counting an attempt and move the run to `draining`, then `paused`, with the provider's message. Nothing fails silently halfway through a book.
 - **Slow-down errors:** `rate-limited` and `overloaded` (after the factory's own retries) put the job back at the front, drop effective concurrency to 1 and wait `retryAfterMs` or 30 s before the next dispatch. Each success raises effective concurrency by 1 up to the configured value. A job requeued this way 5 times counts as failed.
-- **Other errors:** `transient`, `invalid-request` and non-engine exceptions use up one of the job's `maxAttempts` (default 2); a failed attempt retries ahead of untouched jobs. After that the job is `failed` for this run and stays pending in the database.
+- **Other errors:** `transient`, `invalid-request` and non-engine exceptions use up one of the job's `maxAttempts` (default 2); a failed attempt retries ahead of untouched jobs. After that the job is `failed` for this run and stays pending in the database; the command prints each failed job's label and last error when the run ends.
 - **Failure streak:** 5 jobs failing in a row with no success between them pauses the run with reason `failures`, so a systematic problem does not walk through the whole book.
 
 ### Cost estimates before the first result
@@ -366,7 +373,8 @@ flagged 3 · refused 0 · blocked 0 · failed 1
 - Dollar amounts get a `~` prefix when any of the spend is an estimate.
 - When paused, the fifth line is replaced by the reason, in plain words: "paused: budget reached ($60.00). Press b to raise it, r to resume, s to quit."
 - Keys (stdin in raw mode): `p` pause, `r` resume, `s` stop (asks for a second `s` when jobs are in flight), `b` reads a dollar amount and calls `setBudget`, `+`/`-` change concurrency. Ctrl-C once pauses; twice stops.
-- Without a TTY there are no keys. One plain line is printed every 10 finished jobs and on every state change. SIGINT once pauses, twice stops.
+- Progress (`ch 412 / 1,180` and the bar) counts saved jobs only; failed and aborted jobs stay pending.
+- Without a TTY there are no keys. One plain line is printed every 10 saved jobs and on every state change. SIGINT once pauses, twice stops.
 
 "Credit left this cycle" from the research mock-up is not shown: neither provider exposes it in real time, and a number computed from one novel's ledger would mislead.
 
@@ -406,7 +414,7 @@ All languages: forms are tried longest first, scanning left to right, and a matc
 
 The hard rule: Tsuzuki never tries to get around a refusal. It does not reword the prompt, split the chapter, add framing, or try further models. The one fallback retry exists because providers draw the line for ordinary adult fiction in different places, not to defeat a refusal.
 
-Sexual content involving minors is never sent for translation at all. The prepass sets `minorsInSexualContent` from the raw text, and translate saves such a chapter as `blocked` without calling any engine, primary or fallback. Neither its raw tail nor its summary goes into a neighbouring chapter's context, and nor does an unchecked chapter's tail. When a provider refuses a chapter for minors, translate also sets `minorsInSexualContent` on that chapter's notes. From then on it is blocked for every purpose and model choice without a call, and its tail and summary stay out of neighbours' context, until a raw reimport changes the text and deletes the notes. `align --verify` and `learn` likewise never send a group that contains such a chapter (section 4). There is no flag or config option to override this.
+Sexual content involving minors is never sent for translation at all. The rule: **a raw chapter without clean notes is sent to nothing except the content check itself.** Clean notes exist, are not flagged `minorsInSexualContent`, and are not `checkRefused`; `isSendable` (`src/knowledge/shared.ts`) is true only when every raw chapter in a range has them. The prepass (or learn's and `align --verify`'s own check) sets `minorsInSexualContent` from the raw text, and translate saves such a chapter, or one whose check was refused, as `blocked` without calling any engine, primary or fallback. Neither its raw tail nor its summary goes into a neighbouring chapter's context, and nor does an unchecked chapter's tail. When translate and `translate --dry-run` build the prefix, they drop every example passage whose chapter is not sendable, which also covers workspaces learned before learn checked its chapters. When a provider refuses a chapter for minors, translate also sets `minorsInSexualContent` on that chapter's notes. From then on it is blocked for every purpose and model choice without a call, and its tail and summary stay out of neighbours' context, until a raw reimport changes the text and deletes the notes. `align --verify` and `learn` likewise never send a group that is not sendable (section 4). There is no flag or config option to override this.
 
 ## 11. Eval
 

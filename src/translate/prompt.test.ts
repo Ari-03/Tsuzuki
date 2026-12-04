@@ -18,7 +18,7 @@ const notes = (rawIndex: number): ChapterNotes => ({
 	rawIndex,
 	summary: `Summary of chapter ${rawIndex}.`,
 	terms: [],
-	contentFlags: { sexualContent: "none", minorsInSexualContent: false },
+	contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
 	model: "claude-haiku-5-5",
 });
 

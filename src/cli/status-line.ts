@@ -40,9 +40,9 @@ function fit(line: string, columns: number): string {
 		: `${chars.slice(0, columns - 1).join("")}…`;
 }
 
-/** Jobs that are through: saved, failed or aborted. */
-export function processedOf(snapshot: RunSnapshot): number {
-	return snapshot.total - snapshot.pending - snapshot.inFlight;
+/** Jobs whose result is saved. Failed and aborted jobs stay pending, so they do not count. */
+export function savedOf(snapshot: RunSnapshot): number {
+	return snapshot.done + snapshot.flagged + snapshot.refused + snapshot.blocked;
 }
 
 const unitOf = (command: string) =>
@@ -112,10 +112,10 @@ export function renderStatus(view: StatusView, columns: number): string[] {
 	const s = view.snapshot;
 	const money = (usd: number) => `${view.hasEstimate ? "~" : ""}${formatUsd(usd)}`;
 	const unit = unitOf(view.command);
-	const processed = processedOf(s);
-	const share = s.total > 0 ? processed / s.total : 1;
+	const saved = savedOf(s);
+	const share = s.total > 0 ? saved / s.total : 1;
 
-	const head = `${view.command}  ${unit.short} ${count(processed)} / ${count(s.total)}`;
+	const head = `${view.command}  ${unit.short} ${count(saved)} / ${count(s.total)}`;
 	const tail = `${Math.floor(share * 100)}%   ${stateText(s)}`;
 	const barWidth = Math.max(0, Math.min(BAR_MAX, columns - width(head) - width(tail) - 4));
 	const filled = Math.round(share * barWidth);
@@ -152,7 +152,7 @@ export function plainStatus(view: StatusView): string {
 	const s = view.snapshot;
 	const money = (usd: number) => `${view.hasEstimate ? "~" : ""}${formatUsd(usd)}`;
 	const state = s.state.kind === "paused" ? describePause(s.state.reason, false) : stateText(s);
-	return `${view.command}: ${processedOf(s)}/${s.total} · ${state} · spent ${money(s.spentUsd)} · ${countsText(s)}`;
+	return `${view.command}: ${savedOf(s)}/${s.total} · ${state} · spent ${money(s.spentUsd)} · ${countsText(s)}`;
 }
 
 /** Draws snapshots. `update` on every snapshot; `close` draws the last one and stops timers. */
@@ -169,7 +169,7 @@ const PLAIN_EVERY = 10;
 /**
  * On a TTY, redraws the block in place by moving the cursor up over the
  * previous one, at most every 250 ms (state changes draw at once). Without
- * a TTY, prints one plain line per 10 finished jobs and per state change.
+ * a TTY, prints one plain line per 10 saved jobs and per state change.
  */
 export function createStatusWriter(options: {
 	write: (text: string) => void;
@@ -204,7 +204,7 @@ export function createStatusWriter(options: {
 		const changed = snapshot.state.kind !== lastState;
 		lastState = snapshot.state.kind;
 		if (!options.isTty) {
-			const bucket = Math.floor(processedOf(snapshot) / PLAIN_EVERY);
+			const bucket = Math.floor(savedOf(snapshot) / PLAIN_EVERY);
 			if (changed || bucket > lastBucket) options.write(`${plainStatus(options.view(snapshot))}\n`);
 			lastBucket = bucket;
 			return;

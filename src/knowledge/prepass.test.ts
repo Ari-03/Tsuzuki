@@ -42,13 +42,15 @@ beforeEach(() => {
 });
 afterEach(() => cleanup());
 
+const signal = new AbortController().signal;
+
 describe("prepassStep", () => {
 	test("notes every chapter in range, skips noted ones and adds new terms as provisional", async () => {
 		workspace.store.saveNotes({
 			rawIndex: 6,
 			summary: "already done",
 			terms: [],
-			contentFlags: { sexualContent: "none", minorsInSexualContent: false },
+			contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
 			model: "claude-haiku-5-5",
 		});
 		const { fake, engines } = fakeProvider({ respond: () => ({ kind: "ok", text: notesReply }) });
@@ -81,14 +83,62 @@ describe("prepassStep", () => {
 		const [spend] = workspace.store.spendByPurpose();
 		expect(spend).toMatchObject({ purpose: "prepass", calls: 10 });
 
+		// Only notes from the holdout start (9) on are merged: training chapters keep the human renderings.
 		const entries = workspace.loadLearned()?.glossary.entries ?? [];
 		expect(entries.find((e) => e.source === "王明")).toEqual(wangMing);
 		expect(entries.find((e) => e.source === "师父")).toMatchObject({
 			rendering: "Master",
 			status: "provisional",
 			origin: "prepass",
-			chapterCount: 10,
-			firstSeen: 4,
+			chapterCount: 6,
+			firstSeen: 9,
+		});
+	});
+
+	test("a refused check blocks the chapter, is billed once and is not asked again", async () => {
+		const { fake, engines } = fakeProvider({
+			respond: (request): FakeReply =>
+				request.body.startsWith("Chapter 12:")
+					? { kind: "refusal" }
+					: { kind: "ok", text: notesReply },
+		});
+		const step = prepassStep(workspace, engines, workspace.store.startRun("prepass"), {
+			from: 11,
+			to: 13,
+		});
+		const marks = [];
+		for (const job of step.jobs) marks.push((await step.worker(job, signal)).mark);
+		expect(marks).toEqual(["done", "refused", "done"]);
+		expect(workspace.store.getNotes(12)).toMatchObject({
+			summary: "",
+			terms: [],
+			contentFlags: { minorsInSexualContent: false, checkRefused: true },
+		});
+		expect(workspace.store.spendByPurpose()).toEqual([
+			expect.objectContaining({ purpose: "prepass", calls: 3 }),
+		]);
+		const again = prepassStep(workspace, engines, workspace.store.startRun("prepass"), {
+			from: 11,
+			to: 13,
+		});
+		expect(again.jobs).toEqual([]);
+		expect(fake.calls).toHaveLength(3);
+	});
+
+	test("a refusal that names minors sets the minors flag", async () => {
+		const { engines } = fakeProvider({
+			respond: (): FakeReply => ({ kind: "refusal", category: "sexual content involving minors" }),
+		});
+		const step = prepassStep(workspace, engines, workspace.store.startRun("prepass"), {
+			from: 12,
+			to: 12,
+		});
+		const [job] = step.jobs;
+		if (!job) throw new Error("no jobs");
+		expect((await step.worker(job, signal)).mark).toBe("refused");
+		expect(workspace.store.getNotes(12)?.contentFlags).toMatchObject({
+			minorsInSexualContent: true,
+			checkRefused: false,
 		});
 	});
 

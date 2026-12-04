@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Workspace } from "../core/store.ts";
 import type { Chapter, Side } from "../core/types.ts";
-import { EngineError } from "../engines/engine.ts";
-import { align, budgetGuard, SAME_SCHEMA } from "./index.ts";
+import { EngineError, type EngineRequest } from "../engines/engine.ts";
+import type { FakeReply } from "../engines/fake.ts";
+import { align, BudgetReached, budgetGuard, NOTES_SCHEMA, SAME_SCHEMA } from "./index.ts";
 import { fakeProvider, tempWorkspace } from "./test-books.ts";
 
 // Text of exactly `length` characters, cut from a repeated sentence and split into paragraphs.
@@ -51,6 +52,26 @@ const pairs = (
 		g.human && `${g.human.from}-${g.human.to}`,
 	]);
 
+// The raw chapter a content-check request is for, read from its body ("Chapter 3: …").
+const notesChapter = (request: EngineRequest) => Number(/^Chapter (\d+):/.exec(request.body)?.[1]);
+
+// Content checks get clean notes (minors flagged for `flagged`); verify requests get `same`.
+const answering =
+	(same: (request: EngineRequest) => boolean = () => true, flagged: number[] = []) =>
+	(request: EngineRequest): FakeReply => {
+		if (request.json !== NOTES_SCHEMA) {
+			return { kind: "ok", text: JSON.stringify({ same: same(request) }) };
+		}
+		const minors = flagged.includes(notesChapter(request));
+		const contentFlags = {
+			sexualContent: minors ? "explicit" : "none",
+			minorsInSexualContent: minors,
+		};
+		return { kind: "ok", text: JSON.stringify({ summary: "", terms: [], contentFlags }) };
+	};
+
+const verifyCalls = (calls: EngineRequest[]) => calls.filter((c) => c.json === SAME_SCHEMA);
+
 let workspace: Workspace;
 let cleanup: () => void;
 beforeEach(() => {
@@ -83,13 +104,13 @@ describe("align", () => {
 	test("verify marks weak groups and the last group verified and books align spend", async () => {
 		const runId = workspace.store.startRun("align");
 		const { fake, engines } = fakeProvider({
-			respond: () => ({ kind: "ok", text: JSON.stringify({ same: true }) }),
+			respond: answering(),
 		});
 		const signal = new AbortController().signal;
 		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
 
-		expect(fake.calls).toHaveLength(3);
-		for (const call of fake.calls) {
+		expect(verifyCalls(fake.calls)).toHaveLength(3);
+		for (const call of verifyCalls(fake.calls)) {
 			expect(call.purpose).toBe("align");
 			expect(call.json).toBe(SAME_SCHEMA);
 			expect(call.model).toBe(workspace.config.cheap.model);
@@ -105,14 +126,19 @@ describe("align", () => {
 		]);
 		for (const g of verified) expect(g.confidence).toBeGreaterThanOrEqual(0.9);
 		expect(workspace.store.getAlignment().filter((g) => g.method === "verified")).toHaveLength(3);
-		const [spend] = workspace.store.spendByPurpose();
-		expect(spend).toMatchObject({ purpose: "align", calls: 3 });
+		// Raw 3, 5, 6 and 7 were checked first, booked as prepass.
+		expect(workspace.store.spendByPurpose()).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ purpose: "align", calls: 3 }),
+				expect.objectContaining({ purpose: "prepass", calls: 4 }),
+			]),
+		);
 	});
 
 	test("verify through a budget guard stops before a call the budget cannot cover", async () => {
 		const runId = workspace.store.startRun("align");
 		const { fake, engines } = fakeProvider({
-			respond: () => ({ kind: "ok", text: JSON.stringify({ same: true }) }),
+			respond: answering(),
 		});
 		const guarded = budgetGuard(engines, workspace.store, () => 0);
 		const signal = new AbortController().signal;
@@ -130,23 +156,25 @@ describe("align", () => {
 			rawIndex: 5,
 			summary: "",
 			terms: [],
-			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+			contentFlags: { sexualContent: "explicit", minorsInSexualContent: true, checkRefused: false },
 			model: "claude-haiku-5-5",
 		});
 		const runId = workspace.store.startRun("align");
 		const { fake, engines } = fakeProvider({
-			respond: () => ({ kind: "ok", text: JSON.stringify({ same: true }) }),
+			respond: answering(),
 		});
 		const signal = new AbortController().signal;
 		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
 		expect(result.skipped).toBe(1);
-		expect(fake.calls).toHaveLength(2);
+		expect(verifyCalls(fake.calls)).toHaveLength(2);
 		for (const call of fake.calls) expect(call.body).not.toContain("chapters 5–6");
+		expect(fake.calls.filter((c) => c.json === NOTES_SCHEMA).map(notesChapter)).toEqual([3, 7]);
 		expect(result.groups.find((g) => g.raw?.from === 5)?.method).toBe("auto");
 	});
 
 	test("verify skips a group flagged for minors during an earlier call", async () => {
 		const runId = workspace.store.startRun("align");
+		const base = answering();
 		const { fake, engines } = fakeProvider({
 			respond: (request) => {
 				// The last group (raw 7) is checked last; a concurrent job flags it during the first call.
@@ -156,28 +184,65 @@ describe("align", () => {
 						rawIndex: 7,
 						summary: "",
 						terms: [],
-						contentFlags: { sexualContent: "explicit", minorsInSexualContent: true },
+						contentFlags: {
+							sexualContent: "explicit",
+							minorsInSexualContent: true,
+							checkRefused: false,
+						},
 						model: "claude-haiku-5-5",
 					});
 				}
-				return { kind: "ok", text: JSON.stringify({ same: true }) };
+				return base(request);
 			},
 		});
 		const signal = new AbortController().signal;
 		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
 		expect(result.skipped).toBe(1);
-		expect(fake.calls).toHaveLength(2);
+		expect(verifyCalls(fake.calls)).toHaveLength(2);
 		for (const call of fake.calls) expect(call.body).not.toMatch(/Source chapters 7\b/);
 		expect(result.groups.find((g) => g.raw?.from === 7)?.method).toBe("auto");
+	});
+
+	test("verify sends a group only after a content check of each of its raw chapters", async () => {
+		const runId = workspace.store.startRun("align");
+		const { fake, engines } = fakeProvider({ respond: answering() });
+		const signal = new AbortController().signal;
+		await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
+		const sent = verifyCalls(fake.calls);
+		expect(sent).toHaveLength(3);
+		for (const request of sent) {
+			const [, from = "0", to = from] = /Source chapters (\d+)(?:–(\d+))?/.exec(request.body) ?? [];
+			const checked = fake.calls
+				.slice(0, fake.calls.indexOf(request))
+				.filter((c) => c.json === NOTES_SCHEMA)
+				.map(notesChapter);
+			for (let n = Number(from); n <= Number(to); n++) expect(checked).toContain(n);
+		}
+	});
+
+	test("verify sends a raw chapter the check flags nowhere but its own check", async () => {
+		const marker = "【第五章标记】";
+		const raw = workspace.store.listChapters("raw").map((info) => {
+			const c = workspace.store.getChapter("raw", info.index);
+			if (!c) throw new Error("missing chapter");
+			return c.index === 5 ? { ...c, text: `${marker}${c.text}` } : c;
+		});
+		workspace.store.replaceChapters("raw", raw);
+		const runId = workspace.store.startRun("align");
+		const { fake, engines } = fakeProvider({ respond: answering(() => true, [5]) });
+		const signal = new AbortController().signal;
+		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
+		const carrying = fake.calls.filter((c) => c.body.includes(marker));
+		expect(carrying).toHaveLength(1);
+		expect(carrying[0]?.json).toBe(NOTES_SCHEMA);
+		expect(result.skipped).toBe(1);
+		expect(result.groups.find((g) => g.raw?.from === 5)?.method).toBe("auto");
 	});
 
 	test("a no keeps the group weak and unverified", async () => {
 		const runId = workspace.store.startRun("align");
 		const { engines } = fakeProvider({
-			respond: (request) => ({
-				kind: "ok",
-				text: JSON.stringify({ same: !request.body.includes("chapters 5–6") }),
-			}),
+			respond: answering((request) => !request.body.includes("chapters 5–6")),
 		});
 		const signal = new AbortController().signal;
 		const result = await align(workspace, { verify: { engines, runId, signal }, overrides: [] });
@@ -204,6 +269,92 @@ describe("align", () => {
 				overrides: [{ raw: { from: 7, to: 9 }, human: { from: 7, to: 7 } }],
 			}),
 		).rejects.toThrow(/outside/);
+	});
+
+	test("a manual group survives a later plain align, and two --set runs keep both", async () => {
+		const first = { raw: { from: 3, to: 4 }, human: { from: 3, to: 5 } };
+		const second = { raw: { from: 7, to: 7 }, human: { from: 7, to: 7 } };
+		await align(workspace, { verify: null, overrides: [first] });
+		await align(workspace, { verify: null, overrides: [second] });
+		const { groups } = await align(workspace, { verify: null, overrides: [] });
+		const manual = groups.filter((g) => g.method === "manual");
+		expect(pairs(manual)).toEqual([
+			["3-4", "3-5"],
+			["7-7", "7-7"],
+		]);
+		expect(pairs(workspace.store.getAlignment().filter((g) => g.method === "manual"))).toEqual(
+			pairs(manual),
+		);
+	});
+
+	test("a new --set wins over a saved manual group it overlaps", async () => {
+		await align(workspace, {
+			verify: null,
+			overrides: [{ raw: { from: 3, to: 4 }, human: { from: 3, to: 5 } }],
+		});
+		const { groups } = await align(workspace, {
+			verify: null,
+			overrides: [{ raw: { from: 3, to: 3 }, human: { from: 3, to: 4 } }],
+		});
+		expect(pairs(groups.filter((g) => g.method === "manual"))).toEqual([["3-3", "3-4"]]);
+	});
+
+	test("verify after a budget stop calls only for the groups not yet verified", async () => {
+		const runId = workspace.store.startRun("align");
+		const signal = new AbortController().signal;
+		const first = fakeProvider({ respond: answering() });
+		// The budget runs out once one group is verified.
+		const limited = () =>
+			({
+				kind: "ready",
+				engine: {
+					id: "claude-api",
+					complete: (request: EngineRequest, s: AbortSignal) =>
+						verifyCalls(first.fake.calls).length > 0
+							? Promise.reject(new BudgetReached(1, 1))
+							: first.fake.complete(request, s),
+				},
+			}) as const;
+		const stopped = await align(workspace, {
+			verify: { engines: limited, runId, signal },
+			overrides: [],
+		});
+		expect(stopped.unverified).toBe(2);
+		const verifiedFirst = stopped.groups.filter((g) => g.method === "verified");
+		expect(verifiedFirst).toHaveLength(1);
+		const checkedFirst = workspace.store.listNotes().map((n) => n.rawIndex);
+
+		const second = fakeProvider({ respond: answering() });
+		const resumed = await align(workspace, {
+			verify: { engines: second.engines, runId, signal },
+			overrides: [],
+		});
+		const sent = verifyCalls(second.fake.calls);
+		expect(sent).toHaveLength(2);
+		const label = `Source chapters ${verifiedFirst[0]?.raw?.from}`;
+		for (const call of sent) expect(call.body).not.toMatch(new RegExp(`${label}\\b`));
+		for (const n of second.fake.calls.filter((c) => c.json === NOTES_SCHEMA).map(notesChapter)) {
+			expect(checkedFirst).not.toContain(n);
+		}
+		expect(pairs(resumed.groups.filter((g) => g.method === "verified"))).toEqual([
+			["3-3", "3-4"],
+			["5-6", "6-6"],
+			["7-7", "7-7"],
+		]);
+	});
+
+	test("reset drops saved manual and verified groups and restores the automatic alignment", async () => {
+		const automatic = pairs((await align(workspace, { verify: null, overrides: [] })).groups);
+		const runId = workspace.store.startRun("align");
+		const { engines } = fakeProvider({ respond: answering() });
+		const signal = new AbortController().signal;
+		await align(workspace, {
+			verify: { engines, runId, signal },
+			overrides: [{ raw: { from: 1, to: 2 }, human: { from: 1, to: 2 } }],
+		});
+		const { groups } = await align(workspace, { verify: null, overrides: [], reset: true });
+		expect(pairs(groups)).toEqual(automatic);
+		expect(groups.every((g) => g.method === "auto")).toBe(true);
 	});
 
 	test("verify with an unavailable engine throws with the reason; engine errors propagate", async () => {

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -156,7 +156,11 @@ test("reimport invalidates what was derived from changed or removed chapters onl
 	store.setMeta("learn:terms:1", "[]");
 	store.setMeta("holdout_raw_from", "3");
 	const notes = { summary: "s", terms: [], model: "claude-haiku-5-5" };
-	const flags = { sexualContent: "none", minorsInSexualContent: false } as const;
+	const flags = {
+		sexualContent: "none",
+		minorsInSexualContent: false,
+		checkRefused: false,
+	} as const;
 	for (const rawIndex of [1, 2, 3]) {
 		store.saveNotes({ ...notes, rawIndex, contentFlags: flags });
 		store.saveTranslation({ ...done(), rawIndex }, [ledger({ rawIndex })]);
@@ -215,7 +219,7 @@ test("notes round-trip and list by range", () => {
 					aliases: ["철수씨"],
 				},
 			],
-			contentFlags: { sexualContent: "none", minorsInSexualContent: false },
+			contentFlags: { sexualContent: "none", minorsInSexualContent: false, checkRefused: false },
 			model: "claude-haiku-5-5",
 		});
 	}
@@ -327,4 +331,54 @@ test("a database file uses WAL, reopens with its data, and a newer schema is ref
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+/** Starts a process that holds `path`'s write lock for 500 ms; resolves once it has it.
+ * The exit promise is wrapped so awaiting the result does not wait for the exit. */
+async function holdWriteLock(path: string) {
+	const holder = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			`const { Database } = require("bun:sqlite");
+			const db = new Database(${JSON.stringify(path)});
+			db.run("PRAGMA journal_mode = WAL");
+			db.run("BEGIN IMMEDIATE");
+			console.log("locked");
+			setTimeout(() => { db.run("COMMIT"); db.close(); }, 500);`,
+		],
+		{ stdout: "pipe" },
+	);
+	const first = await holder.stdout.getReader().read();
+	expect(new TextDecoder().decode(first.value)).toContain("locked");
+	return { exited: holder.exited };
+}
+
+describe("while another process writes", () => {
+	let dir: string;
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "tsuzuki-busy-"));
+	});
+	afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+	test("creating the schema waits for the lock instead of failing with database is locked", async () => {
+		const path = join(dir, "tsuzuki.db");
+		const { exited } = await holdWriteLock(path);
+		const opened = openStore(path);
+		expect(opened.getMeta("schema_version")).toBe("1");
+		opened.close();
+		await exited;
+	});
+
+	test("an up-to-date database opens and reads at once", async () => {
+		const path = join(dir, "tsuzuki.db");
+		openStore(path).close();
+		const { exited } = await holdWriteLock(path);
+		const started = Date.now();
+		const opened = openStore(path);
+		expect(opened.getMeta("schema_version")).toBe("1");
+		opened.close();
+		expect(Date.now() - started).toBeLessThan(400);
+		await exited;
+	});
 });

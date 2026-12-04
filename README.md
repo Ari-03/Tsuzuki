@@ -17,6 +17,8 @@ Set up at least one provider. Neither is required, and you do not need both:
 
 The defaults translate with Claude and retry a refused chapter once on OpenAI. If OpenAI is not set up, refusals are simply not retried. To run on OpenAI only, change the `engine` and `model` fields in `tsuzuki.json`. `tsuzuki status` shows which engines are usable.
 
+To try every command with no keys, set `TSUZUKI_ENGINE=fake`: a fake engine answers every call with made-up text at $0, so use a throwaway novel folder.
+
 Run the CLI as `bun run tsuzuki <command>`, or as `tsuzuki <command>` after `bun link`. Every command takes `-C <novel folder>` (default: the current folder) and `--help`.
 
 ## A new novel, start to finish
@@ -25,8 +27,8 @@ Run the CLI as `bun run tsuzuki <command>`, or as `tsuzuki <command>` after `bun
 tsuzuki init my-novel --lang zh --title "My Novel"          # creates my-novel/tsuzuki.json
 cd my-novel
 tsuzuki import --raw ~/novel/raw.epub --human ~/novel/fan-tl/  # an EPUB or a folder of .txt/.md/.html
-tsuzuki align                    # pairs raw and human chapters; --show lists them, --set fixes one
-tsuzuki learn                    # glossary, style guide, examples, voices (last 8 pairs held out)
+tsuzuki align                    # pairs raw and human chapters; --show lists them, --set fixes one (kept until --reset)
+tsuzuki learn                    # content check, then glossary, style guide, examples, voices (last 8 pairs held out)
 tsuzuki prepass                  # summary, terms and content flags for each raw chapter
 tsuzuki eval                     # translates the held-out chapters blind; writes eval/report-<run>.md
 tsuzuki translate --dry-run      # job count, estimated cost and the first prompt; no calls
@@ -34,6 +36,8 @@ tsuzuki translate --budget 60    # translates everything after the human transla
 tsuzuki export --with-human      # rewrites out/chapters/*.md and the EPUB
 tsuzuki status                   # counts, spend, flagged chapters, engines
 ```
+
+Every raw chapter gets a content check (the prepass notes call) before anything else sees it; `learn` and `align --verify` check the chapters they need themselves. A chapter flagged for sexual content involving minors, or whose check the model refused, is never sent anywhere and shows up as a one-line placeholder in the EPUB.
 
 Read the eval report before translating the whole book. It shows the measured cost per chapter, the projected cost of the rest, QC findings, and how close the output is to the human translation. Run `eval` again with `--model` or `--effort` to compare settings.
 

@@ -1,7 +1,36 @@
 import { describe, expect, test } from "bun:test";
-import { ZERO_USAGE } from "../core/types.ts";
-import { type Engine, EngineError } from "./engine.ts";
-import { createEngine, withRetries } from "./factory.ts";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type EngineId, ZERO_USAGE } from "../core/types.ts";
+import {
+	isNotesReply,
+	isStyleReply,
+	isTermsReply,
+	NOTES_SCHEMA,
+	STYLE_SCHEMA,
+	TERMS_SCHEMA,
+} from "../knowledge/index.ts";
+import { type Engine, EngineError, type JsonSchema } from "./engine.ts";
+import {
+	createEngine,
+	FAKE_ENGINE_WARNING,
+	FAKE_TEXT,
+	hasAntProfile,
+	withRetries,
+} from "./factory.ts";
+
+// A temp folder for one test, removed afterwards.
+function withTempDir(run: (dir: string) => void | Promise<void>) {
+	return async () => {
+		const dir = mkdtempSync(join(tmpdir(), "tsuzuki-factory-"));
+		try {
+			await run(dir);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	};
+}
 
 describe("createEngine", () => {
 	test("openai-api is unavailable without OPENAI_API_KEY", () => {
@@ -27,11 +56,116 @@ describe("createEngine", () => {
 		});
 	});
 
-	test("claude-api builds without touching the network", () => {
-		const availability = createEngine("claude-api", {});
-		if (availability.kind === "ready") expect(availability.engine.id).toBe("claude-api");
-		else expect(availability.reason).not.toBe("");
+	test(
+		"claude-api is unavailable with no key and an empty config folder",
+		withTempDir((dir) => {
+			expect(createEngine("claude-api", { ANTHROPIC_CONFIG_DIR: dir })).toEqual({
+				kind: "unavailable",
+				id: "claude-api",
+				reason: "no ANTHROPIC_API_KEY and no ant auth login profile",
+			});
+		}),
+	);
+
+	test(
+		"claude-api is ready with ANTHROPIC_API_KEY or an ant auth login profile",
+		withTempDir((dir) => {
+			const withKey = createEngine("claude-api", {
+				ANTHROPIC_CONFIG_DIR: dir,
+				ANTHROPIC_API_KEY: "sk-ant-test",
+			});
+			expect(withKey.kind).toBe("ready");
+			if (withKey.kind === "ready") expect(withKey.engine.id).toBe("claude-api");
+
+			expect(hasAntProfile({ ANTHROPIC_CONFIG_DIR: dir })).toBe(false);
+			mkdirSync(join(dir, "configs"));
+			writeFileSync(join(dir, "configs", "default.json"), "{}");
+			expect(hasAntProfile({ ANTHROPIC_CONFIG_DIR: dir })).toBe(true);
+			expect(createEngine("claude-api", { ANTHROPIC_CONFIG_DIR: dir }).kind).toBe("ready");
+		}),
+	);
+});
+
+describe("TSUZUKI_ENGINE=fake", () => {
+	const request = (json: JsonSchema | null) =>
+		({
+			purpose: "prepass",
+			model: "claude-haiku-5-5",
+			effort: "low",
+			thinking: "off",
+			prefix: "",
+			body: "王明推开了门。",
+			json,
+			maxOutputTokens: 100,
+			cacheTtl: "short",
+		}) as const;
+
+	// The only in-process fake-mode test, because the warning is once per process.
+	test("serves a $0 fake for every id, answers each schema, and warns once", async () => {
+		const warnings: string[] = [];
+		const warn = (text: string) => {
+			warnings.push(text);
+		};
+		const signal = new AbortController().signal;
+		const ids: EngineId[] = ["claude-api", "openai-api", "claude-plan"];
+		for (const id of ids) {
+			const availability = createEngine(id, { TSUZUKI_ENGINE: "fake" }, warn);
+			if (availability.kind !== "ready") throw new Error(availability.reason);
+			expect(availability.engine.id).toBe(id);
+			const text = await availability.engine.complete(request(null), signal);
+			expect(text).toMatchObject({ kind: "ok", text: FAKE_TEXT, costUsd: 0 });
+		}
+		const availability = createEngine("claude-api", { TSUZUKI_ENGINE: "fake" }, warn);
+		if (availability.kind !== "ready") throw new Error(availability.reason);
+		const guards = [
+			[NOTES_SCHEMA, isNotesReply],
+			[TERMS_SCHEMA, isTermsReply],
+			[STYLE_SCHEMA, isStyleReply],
+		] as const;
+		for (const [schema, guard] of guards) {
+			const result = await availability.engine.complete(request(schema), signal);
+			expect(result.costUsd).toBe(0);
+			if (result.kind !== "ok") throw new Error(result.kind);
+			expect(guard(JSON.parse(result.text))).toBe(true);
+		}
+		expect(warnings).toEqual([FAKE_ENGINE_WARNING]);
 	});
+
+	test(
+		"the real CLI runs every model step with no keys and warns once per command",
+		withTempDir(async (dir) => {
+			mkdirSync(join(dir, "raw"));
+			mkdirSync(join(dir, "human"));
+			for (let n = 1; n <= 4; n++) {
+				writeFileSync(join(dir, "raw", `${n}.txt`), `第${n}章\n\n王明独自走进青云宗的大门。`);
+				if (n <= 3) {
+					writeFileSync(join(dir, "human", `${n}.txt`), `Chapter ${n}\n\nWang Ming walked in.`);
+				}
+			}
+			const novel = join(dir, "novel");
+			const main = join(import.meta.dir, "..", "cli", "main.ts");
+			const env = { PATH: process.env.PATH, HOME: dir, TSUZUKI_ENGINE: "fake" };
+			const steps = [
+				["init", novel, "--lang", "zh", "--title", "Fake"],
+				["import", "-C", novel, "--raw", join(dir, "raw"), "--human", join(dir, "human")],
+				["align", "-C", novel],
+				["learn", "-C", novel, "--holdout", "1"],
+				["prepass", "-C", novel],
+				["translate", "-C", novel],
+				["status", "-C", novel],
+			];
+			for (const args of steps) {
+				const run = Bun.spawnSync([process.execPath, main, ...args], { env });
+				const stderr = run.stderr.toString();
+				expect({ args, code: run.exitCode, stderr }).toMatchObject({ code: 0 });
+				const usesEngines = !["init", "import", "align"].includes(args[0] ?? "");
+				expect(stderr.split(FAKE_ENGINE_WARNING).length - 1).toBe(usesEngines ? 1 : 0);
+			}
+			const chapter = readFileSync(join(novel, "out", "chapters", "0004.md"), "utf8");
+			expect(chapter).toContain(FAKE_TEXT);
+		}),
+		30_000,
+	);
 });
 
 describe("retries", () => {

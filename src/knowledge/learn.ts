@@ -18,6 +18,7 @@ import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import type { Engine, EngineProvider, JsonSchema } from "../engines/engine.ts";
 import { paragraphs } from "../text/index.ts";
 import { mergeTerms } from "./glossary.ts";
+import { contentCheck } from "./prepass.ts";
 import {
 	type ExampleReply,
 	isStyleReply,
@@ -33,8 +34,8 @@ import {
 	emptyGlossary,
 	engineFor,
 	estimateUsd,
-	hasBlockedRaw,
 	isPaired,
+	isSendable,
 	LANGUAGE,
 	type Paired,
 	rangeLabel,
@@ -67,18 +68,21 @@ export function termsKey(rawFrom: number): string {
 
 /**
  * Builds the learn step. Jobs are the paired groups wholly before the
- * holdout whose terms are not stored yet, so a rerun resumes. `finish`
+ * holdout whose terms are not stored yet or that have a raw chapter without
+ * notes, so a rerun resumes. A job first runs the content check on its
+ * unchecked raw chapters, then makes the terms call only when the group is
+ * sendable (section 10); otherwise it marks the group `blocked`. `finish`
  * merges all stored terms into the glossary, makes one style-guide call and
  * one voices call on the translate model, saves `learned/`, and then records
  * `meta.holdout_raw_from` (with no holdout, the raw chapter after the last
  * pair), so the meta always names the split the saved glossary was built
  * for. When that split changed, human-origin entries are rebuilt from the
  * current training groups instead of merged into, keeping manual and
- * prepass entries. A training group with a raw chapter flagged for sexual
- * content with minors is never sent to an engine: it gets no job and no
- * style or voice samples, checked again right before each call, and
- * `skipped` counts such groups so far. Throws when an engine is unavailable
- * or there is nothing to learn from.
+ * prepass entries. Only sendable groups give style or voice samples,
+ * checked again right before those calls, and `skipped` counts the groups
+ * left out so far (blocked, or never checked because their check failed).
+ * Throws when an engine is unavailable or there is nothing to learn from;
+ * `finish` throws when no training group is sendable.
  */
 export function learnStep(
 	workspace: Workspace,
@@ -99,19 +103,25 @@ export function learnStep(
 	}
 	const training = start === null ? paired : paired.filter((g) => g.raw.to < start);
 	const holdoutFrom = String(start ?? Math.max(...paired.map((g) => g.raw.to)) + 1);
-	// Only unblocked groups reach a model; stored terms and the length ratio still use all of
+	// Only sendable groups reach a model; stored terms and the length ratio still use all of
 	// `training`. Rechecked right before every call, since a concurrent translate or prepass
 	// may flag a chapter meanwhile; `blocked` collects every group left out.
 	const blocked = new Set<Paired>();
 	const sendableNow = () => {
 		const sendable = training.filter((g) => {
-			const isBlocked = hasBlockedRaw(store, g.raw);
-			if (isBlocked) blocked.add(g);
-			return !isBlocked;
+			const ok = isSendable(store, g.raw);
+			if (!ok) blocked.add(g);
+			return ok;
 		});
 		if (sendable.length === 0) throw new Error("Every aligned pair to learn from is blocked");
 		return sendable;
 	};
+	const check = contentCheck(workspace, cheap, runId);
+	const unchecked = (g: Paired) =>
+		Array.from({ length: g.raw.to - g.raw.from + 1 }, (_, i) => g.raw.from + i).filter(
+			(index) => store.getNotes(index) === null,
+		);
+	const hasTerms = (g: Paired) => store.getMeta(termsKey(g.raw.from)) !== null;
 
 	const lang = config.book.sourceLang;
 	const prefix = termsInstructions(LANGUAGE[lang]);
@@ -127,20 +137,35 @@ export function learnStep(
 	const lengthRatio = workspace.loadLearned()?.lengthRatio ?? DEFAULT_LENGTH_RATIO;
 
 	const pending = new Map(
-		sendableNow()
-			.filter((g) => store.getMeta(termsKey(g.raw.from)) === null)
+		training
+			.filter((g) => !hasTerms(g) || unchecked(g).length > 0)
 			.map((g) => [`learn:${g.raw.from}`, g]),
 	);
-	const jobs: Job[] = [...pending].map(([id, g]) => ({
-		id,
-		label: `raw ${rangeLabel(g.raw)} = human ${rangeLabel(g.human)}`,
-		estimateUsd: estimateUsd(config.cheap.model, {
-			prefixChars: prefix.length,
-			sourceChars: sumChars("raw", g),
-			englishChars: sumChars("human", g),
-			lengthRatio,
-		}),
-	}));
+	const jobs: Job[] = [...pending].map(([id, g]) => {
+		const checks = unchecked(g).reduce(
+			(sum, index) =>
+				sum +
+				estimateUsd(config.cheap.model, {
+					prefixChars: check.prefixChars,
+					sourceChars: chars.raw.get(index) ?? 0,
+					lengthRatio,
+				}),
+			0,
+		);
+		const terms = hasTerms(g)
+			? 0
+			: estimateUsd(config.cheap.model, {
+					prefixChars: prefix.length,
+					sourceChars: sumChars("raw", g),
+					englishChars: sumChars("human", g),
+					lengthRatio,
+				});
+		return {
+			id,
+			label: `raw ${rangeLabel(g.raw)} = human ${rangeLabel(g.human)}`,
+			estimateUsd: checks + terms,
+		};
+	});
 
 	return {
 		jobs,
@@ -151,10 +176,13 @@ export function learnStep(
 		worker: async (job, signal) => {
 			const group = pending.get(job.id);
 			if (!group) throw new Error(`Unknown learn job ${job.id}`);
-			if (hasBlockedRaw(store, group.raw)) {
+			const checkUsd = await check.checkRange(group.raw, signal);
+			// Read after the checks: a chapter may be flagged, refused, or flagged meanwhile by a concurrent translate.
+			if (!isSendable(store, group.raw)) {
 				blocked.add(group);
-				return { costUsd: 0, mark: "blocked" };
+				return { costUsd: checkUsd, mark: "blocked" };
 			}
+			if (hasTerms(group)) return { costUsd: checkUsd, mark: "done" };
 			const result = await cheap.complete(
 				requestFor(config.cheap, {
 					purpose: "learn",
@@ -174,7 +202,7 @@ export function learnStep(
 			store.addLedger([ledgerEntry(result, { runId, purpose: "learn", rawIndex: group.raw.from })]);
 			const { terms } = parseJsonReply(result, isTermsReply);
 			store.setMeta(termsKey(group.raw.from), JSON.stringify(terms));
-			return { costUsd: result.costUsd, mark: "done" };
+			return { costUsd: checkUsd + result.costUsd, mark: "done" };
 		},
 		finish: async (signal) => {
 			const observations = training.flatMap((g) =>

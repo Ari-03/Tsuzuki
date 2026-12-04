@@ -5,6 +5,7 @@ import { costUsd, type ModelId } from "../core/pricing.ts";
 import type { Store } from "../core/store.ts";
 import {
 	type AlignmentGroup,
+	type ChapterNotes,
 	type ChapterRange,
 	type Glossary,
 	type ModelChoice,
@@ -125,15 +126,28 @@ export function rangeText(store: Store, side: Side, range: ChapterRange): string
 }
 
 /**
- * True when a raw chapter in `range` has prepass notes flagging sexual content
- * with minors. Such a chapter is never sent to an engine (section 10), so
- * align and learn skip every group that contains one.
+ * A refusal reason that names minors. Such a refusal is final and flags the
+ * chapter's notes, so it is never sent again, under any choice or as context.
  */
-export function hasBlockedRaw(store: Store, range: ChapterRange): boolean {
+export const MINORS_REFUSAL = /\b(minors?|child(ren)?|underage|under-age)\b/i;
+
+/** True when a chapter's content check ran, was answered, and found no sexual content with minors. */
+export function isClean(notes: ChapterNotes | null): boolean {
+	return (
+		notes !== null && !notes.contentFlags.minorsInSexualContent && !notes.contentFlags.checkRefused
+	);
+}
+
+/**
+ * True only when every raw chapter in `range` has clean notes (section 10).
+ * Missing notes mean not sendable: a raw chapter without clean notes is sent
+ * to nothing except the content check itself.
+ */
+export function isSendable(store: Store, range: ChapterRange): boolean {
 	for (let index = range.from; index <= range.to; index++) {
-		if (store.getNotes(index)?.contentFlags.minorsInSexualContent) return true;
+		if (!isClean(store.getNotes(index))) return false;
 	}
-	return false;
+	return true;
 }
 
 /** A glossary with no entries, used before learn has written one. */

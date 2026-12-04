@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
 import { COMMANDS } from "../../src/cli/main.ts";
 import { EngineError } from "../../src/engines/engine.ts";
+import { createFakeEngine } from "../../src/engines/fake.ts";
+import { NOTES_SCHEMA } from "../../src/knowledge/index.ts";
 import { fakeEngines, makeFixtures, prepareNovel, reply, statusJson, tsuzuki } from "./helpers.ts";
 
 const cleanups: (() => void)[] = [];
@@ -92,6 +94,37 @@ describe("translate runs", () => {
 		const bad = await tsuzuki(["translate", "-C", novel, "--model", "gpt-6.2-sol"], engines);
 		expect(bad.code).toBe(2);
 		expect(bad.stderr).toContain("cannot run on engine claude-api");
+	});
+});
+
+describe("one command per novel", () => {
+	test("a second translate during a run exits 1 without calls; status and export still work", async () => {
+		const novel = await novelWithLearned();
+		const slow = createFakeEngine({ respond: (request) => reply("zh", request), delayMs: 300 });
+		const first = tsuzuki(["translate", "-C", novel, "--concurrency", "1"], () => ({
+			kind: "ready",
+			engine: slow,
+		}));
+		// Wait until the run holds the lock and has saved its first chapter, so export has one.
+		const lock = join(novel, "tsuzuki.lock");
+		const chapters = join(novel, "out", "chapters");
+		while (!existsSync(lock) || readdirSync(chapters).length === 0) await Bun.sleep(5);
+
+		const other = fakeEngines("zh");
+		const second = await tsuzuki(["translate", "-C", novel], other.engines);
+		expect(second.code).toBe(1);
+		expect(second.stderr).toMatch(
+			/^Another tsuzuki command \(translate, started \d\d:\d\d\) is using this novel\. Wait for it, or stop it first\.\n$/,
+		);
+		expect(other.fake.calls).toHaveLength(0);
+		expect((await tsuzuki(["status", "-C", novel])).code).toBe(0);
+		expect((await tsuzuki(["export", "-C", novel])).code).toBe(0);
+		expect((await tsuzuki(["translate", "-C", novel, "--dry-run"], other.engines)).code).toBe(0);
+		expect(existsSync(lock)).toBe(true);
+
+		expect((await first).code).toBe(0);
+		expect(slow.calls).toHaveLength(3);
+		expect(existsSync(lock)).toBe(false);
 	});
 });
 
@@ -195,6 +228,73 @@ describe("export", () => {
 		} finally {
 			epub.discardAndClose();
 		}
+	});
+});
+
+// The text of every spine item of the novel's EPUB, in order.
+async function epubTexts(novel: string): Promise<string[]> {
+	const epubFile = readdirSync(join(novel, "out")).find((f) => f.endsWith(".epub")) ?? "";
+	const epub = await Epub.from(join(novel, "out", epubFile), { readonly: true });
+	try {
+		const spine = await epub.getSpineItems();
+		return await Promise.all(spine.map((item) => epub.readItemContents(item.id, "utf-8")));
+	} finally {
+		epub.discardAndClose();
+	}
+}
+
+describe("content check", () => {
+	test("a refused check is billed once, never asked again, blocks the chapter and has a placeholder", async () => {
+		const refusing = fakeEngines("zh", (request) =>
+			request.json === NOTES_SCHEMA && request.body.startsWith("Chapter 12:")
+				? { kind: "refusal" }
+				: reply("zh", request),
+		);
+		const { novel, cleanup } = await prepareNovel("zh", refusing.engines);
+		cleanups.push(cleanup);
+		const checks = (calls: typeof refusing.fake.calls) =>
+			calls.filter((c) => c.json === NOTES_SCHEMA && c.body.startsWith("Chapter 12:"));
+		expect(checks(refusing.fake.calls)).toHaveLength(1);
+
+		const again = fakeEngines("zh");
+		const prepass = await tsuzuki(["prepass", "-C", novel], again.engines);
+		expect(prepass.code).toBe(0);
+		expect(again.fake.calls).toHaveLength(0);
+
+		const translate = await tsuzuki(["translate", "-C", novel], again.engines);
+		expect(translate.stdout).toContain("translate finished: 2 done");
+		expect(translate.stdout).toContain("blocked 1");
+		expect(again.fake.calls.some((c) => c.body.includes("第12章"))).toBe(false);
+
+		const report = await tsuzuki(["status", "-C", novel, "--json"]);
+		const rows: { purpose: string; calls: number }[] = JSON.parse(report.stdout).spend.rows;
+		const notesCalls = refusing.fake.calls.filter((c) => c.json === NOTES_SCHEMA).length;
+		expect(rows.find((r) => r.purpose === "prepass")?.calls).toBe(notesCalls);
+
+		expect((await tsuzuki(["export", "-C", novel])).code).toBe(0);
+		const texts = await epubTexts(novel);
+		expect(texts).toHaveLength(3);
+		expect(texts[1]).toContain(
+			"Chapter 12 is not translated: the content check was refused, so it was not sent.",
+		);
+	});
+
+	test("a failed check prints the job and its error; export marks the gap", async () => {
+		const failing = fakeEngines("zh", (request) =>
+			request.json === NOTES_SCHEMA && request.body.startsWith("Chapter 12:")
+				? { kind: "ok", text: "not json" }
+				: reply("zh", request),
+		);
+		const { novel, cleanup } = await prepareNovel("zh", failing.engines);
+		cleanups.push(cleanup);
+		const prepass = await tsuzuki(["prepass", "-C", novel], failing.engines);
+		expect(prepass.stdout).toContain("failed 1");
+		expect(prepass.stdout).toContain("failed: 12 第12章: reply is not valid JSON");
+
+		expect((await tsuzuki(["translate", "-C", novel], failing.engines)).code).toBe(0);
+		const texts = await epubTexts(novel);
+		expect(texts).toHaveLength(3);
+		expect(texts[1]).toContain("Chapter 12 is not translated yet.");
 	});
 });
 

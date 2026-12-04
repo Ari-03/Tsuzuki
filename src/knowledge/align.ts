@@ -6,12 +6,14 @@ import type { AlignmentGroup, ChapterRange } from "../core/types.ts";
 import { ledgerEntry, parseJsonReply, requestFor } from "../engines/call.ts";
 import type { EngineProvider, EngineResult } from "../engines/engine.ts";
 import { alignChapters } from "../text/index.ts";
+import { contentCheck } from "./prepass.ts";
 import { isSameReply, SAME_SCHEMA } from "./schemas.ts";
 import {
 	BudgetReached,
 	engineFor,
-	hasBlockedRaw,
+	isClean,
 	isPaired,
+	isSendable,
 	LANGUAGE,
 	rangeLabel,
 	rangeText,
@@ -26,24 +28,31 @@ const EXCERPT_CHARS = 600;
 /** A hand-set group from `align --set raw:112=human:118-119`. */
 export type AlignOverride = { raw: ChapterRange; human: ChapterRange };
 
-/** What `align` needs beyond the workspace. `verify: null` makes no model calls. */
+/**
+ * What `align` needs beyond the workspace. `verify: null` makes no model calls.
+ * `reset` drops the saved manual and verified groups instead of keeping them.
+ */
 export type AlignOptions = {
 	verify: { engines: EngineProvider; runId: number; signal: AbortSignal } | null;
 	overrides: AlignOverride[];
+	reset?: boolean;
 };
 
 /**
- * Aligns the imported chapters and saves the result. Overrides replace every
- * group they overlap and are marked `manual`. With `verify`, the cheap model
+ * Aligns the imported chapters and saves the result. Saved `manual` groups
+ * are applied again first, then the new overrides (which win where they
+ * overlap); each replaces every group it overlaps and is marked `manual`. A
+ * recomputed group with the same ranges as a saved `verified` one stays
+ * verified, so `--verify` does not pay for it again. With `verify`, the cheap model
  * checks the weakest groups (at most 30) and the last paired group: a yes
  * marks a group `verified` with confidence at least 0.9; a no leaves it, and
  * it stays in `weak`. `firstUntranslatedRaw` is the raw chapter after the last
  * group that has a human side, where translation starts. A check the
  * budget cannot cover (BudgetReached from a `budgetGuard` provider) ends
  * verifying: the rest stay unchecked, counted in `unverified`, and the
- * alignment is still saved. A group with a raw chapter flagged for sexual
- * content with minors is never sent, checked again right before each call;
- * such groups are counted in `skipped` and stay as they are.
+ * alignment is still saved. Before its call, a group's raw chapters without
+ * notes get the content check; a group that is not sendable then (section
+ * 10) is never sent, is counted in `skipped` and stays as it is.
  */
 export async function align(
 	workspace: Workspace,
@@ -58,23 +67,38 @@ export async function align(
 	const { store, config } = workspace;
 	const engine = options.verify ? engineFor(options.verify.engines, config.cheap) : null;
 	const counts = { raw: store.chapterCount("raw"), human: store.chapterCount("human") };
+	// A reimport clears the saved alignment, so saved groups always fit the current chapters.
+	const saved = options.reset ? [] : store.getAlignment();
 	let groups = alignChapters(store.listChapters("raw"), store.listChapters("human"));
+	for (const group of saved) {
+		if (group.method === "manual" && isPaired(group)) groups = applyOverride(groups, group);
+	}
 	for (const override of options.overrides) {
 		checkRange(override.raw, counts.raw, "raw");
 		checkRange(override.human, counts.human, "human");
 		groups = applyOverride(groups, override);
 	}
+	const verifiedBefore = saved.filter((g) => g.method === "verified");
+	groups = groups.map((g) =>
+		g.method === "auto"
+			? (verifiedBefore.find((v) => sameRange(v.raw, g.raw) && sameRange(v.human, g.human)) ?? g)
+			: g,
+	);
 
 	const rejected = new Set<AlignmentGroup>();
 	let unverified = 0;
 	let skipped = 0;
 	if (options.verify && engine) {
 		const { runId, signal } = options.verify;
+		const check = contentCheck(workspace, engine, runId);
+		// Known not sendable from notes already stored; unchecked groups stay candidates.
+		const knownBlocked = (range: ChapterRange) =>
+			store.listNotes(range).some((notes) => !isClean(notes));
 		const paired = groups.filter(isPaired).filter((g) => g.method === "auto");
 		const low = paired.filter((g) => g.confidence < WEAK_CONFIDENCE);
 		const last = groups.filter(isPaired).at(-1);
 		const candidates = new Set(last?.method === "auto" ? [...low, last] : low);
-		const blocked = [...candidates].filter((g) => hasBlockedRaw(store, g.raw));
+		const blocked = [...candidates].filter((g) => knownBlocked(g.raw));
 		skipped = blocked.length;
 		const weakest = low
 			.filter((g) => !blocked.includes(g))
@@ -84,13 +108,15 @@ export async function align(
 			...new Set(last?.method === "auto" && !blocked.includes(last) ? [...weakest, last] : weakest),
 		];
 		for (const [i, group] of toCheck.entries()) {
-			// Rechecked per call: a concurrent translate or prepass may flag a chapter meanwhile.
-			if (hasBlockedRaw(store, group.raw)) {
-				skipped += 1;
-				continue;
-			}
-			const result = await engine
-				.complete(
+			let result: EngineResult;
+			try {
+				await check.checkRange(group.raw, signal);
+				// Read after the checks: a chapter may be flagged, refused, or flagged by a concurrent job.
+				if (!isSendable(store, group.raw)) {
+					skipped += 1;
+					continue;
+				}
+				result = await engine.complete(
 					requestFor(config.cheap, {
 						purpose: "align",
 						prefix: verifyInstructions(LANGUAGE[config.book.sourceLang]),
@@ -109,12 +135,9 @@ export async function align(
 						cacheTtl: config.cacheTtl,
 					}),
 					signal,
-				)
-				.catch((error: unknown) => {
-					if (error instanceof BudgetReached) return null;
-					throw error;
-				});
-			if (result === null) {
+				);
+			} catch (error) {
+				if (!(error instanceof BudgetReached)) throw error;
 				unverified = toCheck.length - i;
 				break;
 			}
@@ -159,6 +182,9 @@ function checkRange(range: ChapterRange, count: number, side: string): void {
 		);
 	}
 }
+
+const sameRange = (a: ChapterRange | null, b: ChapterRange | null) =>
+	a === null || b === null ? a === b : a.from === b.from && a.to === b.to;
 
 const overlaps = (a: ChapterRange | null, b: ChapterRange) =>
 	a !== null && a.from <= b.to && b.from <= a.to;

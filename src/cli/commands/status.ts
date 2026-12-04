@@ -49,7 +49,7 @@ export const statusCommand: Command = {
   --json              Print the same report as JSON`,
 	async run(args, cli) {
 		const { values } = parseFlags(args, { json: { type: "boolean" } });
-		return withWorkspace(values, async (workspace) => {
+		return withWorkspace(values, null, async (workspace) => {
 			const { store, config } = workspace;
 			const rawCount = store.chapterCount("raw");
 			const alignment = store.getAlignment();

@@ -20,7 +20,7 @@ ${RUN_FLAGS_HELP}
   --judge             Also ask a judge model to score each chapter (costs money)`,
 	async run(args, cli) {
 		const { values } = parseFlags(args, { ...RUN_FLAGS, judge: { type: "boolean" } });
-		return withWorkspace(values, async (workspace) => {
+		return withWorkspace(values, "eval", async (workspace) => {
 			const { store, config } = workspace;
 			if (!workspace.loadLearned()) {
 				throw new Error("No glossary yet. Run `tsuzuki learn` first.");

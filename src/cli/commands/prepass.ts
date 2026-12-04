@@ -24,7 +24,7 @@ flags. New terms join learned/glossary.json as provisional entries when the run 
   --to <n>            Last raw chapter (default: the last one)`,
 	async run(args, cli) {
 		const { values } = parseFlags(args, { from: { type: "string" }, to: { type: "string" } });
-		return withWorkspace(values, async (workspace) => {
+		return withWorkspace(values, "prepass", async (workspace) => {
 			const { config, store } = workspace;
 			if (!workspace.loadLearned()) {
 				throw new Error("No glossary yet. Run `tsuzuki learn` first.");

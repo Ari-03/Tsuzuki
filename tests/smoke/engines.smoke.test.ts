@@ -9,26 +9,13 @@
 // skipped on its own when its credentials are missing.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
 import type { ModelChoice } from "../../src/core/types.ts";
 import { parseJsonReply, requestFor } from "../../src/engines/call.ts";
 import type { Engine } from "../../src/engines/engine.ts";
-import { createEngine } from "../../src/engines/factory.ts";
+import { createEngine, hasAntProfile } from "../../src/engines/factory.ts";
 
 const env = process.env;
 const smoke = env.TSUZUKI_SMOKE === "1";
-
-// Mirrors the SDK's config folder lookup on macOS and Linux.
-function hasAntProfile(): boolean {
-	if (env.ANTHROPIC_PROFILE) return true;
-	const root =
-		env.ANTHROPIC_CONFIG_DIR ??
-		(env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, "anthropic") : null) ??
-		(env.HOME ? join(env.HOME, ".config", "anthropic") : null);
-	const configs = root ? join(root, "configs") : null;
-	return configs !== null && existsSync(configs) && readdirSync(configs).length > 0;
-}
 
 const hasClaude = smoke && (Boolean(env.ANTHROPIC_API_KEY) || hasAntProfile());
 const hasOpenAi = smoke && Boolean(env.OPENAI_API_KEY);
