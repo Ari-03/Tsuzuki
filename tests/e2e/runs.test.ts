@@ -324,6 +324,17 @@ describe("export", () => {
 		expect(existsSync(own)).toBe(true);
 	});
 
+	test("an export refused because nothing is translated keeps the saved --with-human choice", async () => {
+		const novel = await novelWithLearned();
+		const saved = () =>
+			JSON.parse(readFileSync(join(novel, "tsuzuki.json"), "utf8")).export.withHuman;
+		expect(saved()).toBe(false);
+		const result = await tsuzuki(["export", "--with-human", "-C", novel]);
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("Nothing translated yet");
+		expect(saved()).toBe(false);
+	});
+
 	test("a chapter the provider blocked for minors says so in the EPUB, not that the prepass caught it", async () => {
 		const novel = await novelWithLearned();
 		const blocking = fakeEngines("zh", (request) =>

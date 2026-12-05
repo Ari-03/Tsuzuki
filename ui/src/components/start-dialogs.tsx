@@ -620,7 +620,12 @@ function PlanSummary({ plan }: { plan: Plan }) {
 	const skipped = needsPrepassText(plan.needsPrepass.length);
 	return (
 		<>
-			<p className="tabular font-medium text-ink">{planText(plan)}</p>
+			{/* With no usable engine Start stays disabled; this says why and what to set up (U78). */}
+			{plan.jobs > 0 && plan.noEngine !== null ? (
+				<Note tone="error">{plan.noEngine}</Note>
+			) : (
+				<p className="tabular font-medium text-ink">{planText(plan)}</p>
+			)}
 			{plan.jobs > 0 && plan.noEngine === null && (
 				<p className="text-ink-soft">Sent {routesText(plan.routes)}.</p>
 			)}

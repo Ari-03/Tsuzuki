@@ -18,6 +18,7 @@ import {
 	holdoutRawIndexes,
 	type LockStatus,
 	lockStatus,
+	noEngineSentence,
 	notesCurrent,
 	novelRevision,
 	prepassFrom,
@@ -183,6 +184,14 @@ function engineProblem(
 	return null;
 }
 
+// Why a translating step cannot run: null while the translate choice or its fallback can be
+// used, as the plan routes chapters to whichever is usable (U69); otherwise the plan's sentence.
+function routeProblem(engines: EngineProvider, choices: ModelChoice[]): string | null {
+	return choices.some((choice) => engines(choice.engine).kind === "ready")
+		? null
+		: noEngineSentence(engines, choices);
+}
+
 // Notes the prepass would not ask for again: current, or not clean (a block is final).
 const settled = (notes: ChapterNotes, generation: number) =>
 	notesCurrent(notes, generation) || !isClean(notes);
@@ -326,6 +335,9 @@ function pipelineOf(workspace: Workspace, engines: EngineProvider) {
 
 	const reports = evalRuns(workspace);
 	const translateRan = runs.some((r) => r.command === "translate");
+	const translateChoices = config.fallback
+		? [config.translate, config.fallback]
+		: [config.translate];
 	const evalStep: StepFacts<{ reports: number; latestRunId: number | null }> = {
 		done: reports.length > 0,
 		optional: translateRan,
@@ -333,7 +345,7 @@ function pipelineOf(workspace: Workspace, engines: EngineProvider) {
 			reports.length > 0
 				? plural(reports.length, "report")
 				: `No report yet: measures the cost per chapter on the ${plural(heldOut, "held-out chapter")}.`,
-		engineProblem: engineProblem(engines, [[config.translate, "translate"]]),
+		engineProblem: routeProblem(engines, translateChoices),
 		numbers: { reports: reports.length, latestRunId: reports[0]?.id ?? null },
 	};
 
@@ -345,7 +357,7 @@ function pipelineOf(workspace: Workspace, engines: EngineProvider) {
 			(counts.pending > 0
 				? `. Next: translate the remaining ${plural(counts.pending, "chapter")}.`
 				: ""),
-		engineProblem: engineProblem(engines, [[config.translate, "translate"]]),
+		engineProblem: routeProblem(engines, translateChoices),
 		numbers: counts,
 	};
 

@@ -38,6 +38,7 @@ export {
 	engineReport,
 	FAKE_ENGINE_META_KEY,
 	markFakeUse,
+	noEngineSentence,
 	requireEngine,
 	workspaceEngines,
 } from "./engines.ts";

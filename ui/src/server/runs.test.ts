@@ -435,17 +435,19 @@ describe("run manager", () => {
 		expect(lockStatus(dir)).toBeNull();
 	});
 
-	test("U76: Stop pressed while a run is starting is carried to its controller: nothing is sent", async () => {
+	test("U77: a Stop for an earlier run, pressed while the next one starts, is refused and changes nothing", async () => {
 		const { fake, engines } = slowEngines();
 		const { dir, runs, events } = await setup(engines);
 		const held = await heldPairCheck(dir, runs);
-		runs.control(NOVEL, { kind: "run", runId: 0 }, { action: "stop" });
+		// No page can have shown a run that has not attached, so any run id names an earlier one.
+		expect(() => runs.control(NOVEL, { kind: "run", runId: 3 }, { action: "stop" })).toThrow(
+			"That run is over.",
+		);
 		await held.release();
 		await held.starting;
 		const end = await nthEnd(events);
-		expect(end.outcome).toBe("stopped");
-		expect(fake.calls).toHaveLength(0);
-		// Only Stop is carried; the other buttons wait for the run.
+		expect(end.outcome).toBe("finished");
+		expect(fake.calls.length).toBeGreaterThan(0);
 		expect(lockStatus(dir)).toBeNull();
 	});
 

@@ -534,3 +534,25 @@ test("Fable 2 and 3: the learn dialog names each model with its calls and estima
 	expect(app.fake.calls.length).toBe(calls);
 	expect(app.errors).toEqual([]);
 });
+
+test("U78: a model whose engine has no key: the translate dialog says why Start is off and what to set up", async () => {
+	const keyless = await startApp({ delayMs: 120, unavailable: ["openai-api"] });
+	try {
+		const id = await keyless.makeNovel("prepassed", "keyless");
+		const page = keyless.page;
+		await page.goto(`${keyless.url}/n/${id}`);
+		await page.locator('section[data-hydrated="true"]').waitFor();
+		await page.getByRole("button", { name: "Translate…" }).click();
+		const dialog = page.getByRole("dialog", { name: "Translate" });
+		await dialog.getByText(/^Sends \d+ chapters, estimated/).waitFor();
+		await dialog.getByLabel("Model").selectOption("gpt-6.2-sol");
+		await dialog
+			.getByText(/^No engine can be used: openai-api is unavailable \(no key\)\./)
+			.waitFor();
+		expect(await dialog.getByText(/estimated \$0\.00/).count()).toBe(0);
+		expect(await dialog.getByRole("button", { name: "Start translating" }).isDisabled()).toBe(true);
+		expect(keyless.errors).toEqual([]);
+	} finally {
+		await keyless.close();
+	}
+});

@@ -88,8 +88,6 @@ type Slot =
 			command: PreparedRun["command"];
 			choice: PreparedRun["choice"];
 			live: LiveRun | null;
-			/** Stop was pressed before the run attached; `attach` stops its controller first (U76). */
-			stopped: boolean;
 			settled: Promise<void>;
 	  }
 	| {
@@ -232,7 +230,6 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 			command,
 			choice: prepared.choice,
 			live: null,
-			stopped: false,
 			settled: settled.promise,
 		};
 		slots.set(novel, slot);
@@ -245,11 +242,11 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 		const report = prepared.run({
 			// A pause stays in the process for the owner to resume, except while shutting down.
 			endOnPause: () => closing !== null,
-			// Called before the controller starts. A shutdown or a Stop that came while the run was
-			// still starting (align's withdrawal, U76) stops it here, so its first dispatch is refused
-			// and nothing is sent.
+			// Called before the controller starts. A shutdown that came while the run was still
+			// starting (align's withdrawal, U76) stops it here, so its first dispatch is refused and
+			// nothing is sent.
 			attach(controller, run) {
-				if (closing !== null || slot.stopped) controller.stop();
+				if (closing !== null) controller.stop();
 				const live: LiveRun = { ...run, controller, snapshot: controller.snapshot() };
 				slot.live = live;
 				const unsubscribe = controller.subscribe((snapshot) => {
@@ -306,10 +303,12 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 		const slot = slots.get(novel);
 		if (!slot) throw new Error("Nothing is running for this novel.");
 		// A stale page must not steer a newer run or task.
+		// A run that has not attached has no id and no activity, so no page can have shown it: a
+		// press that names a run before then is for an earlier one (U77).
 		const current =
 			slot.kind === "task"
 				? target.kind === "task" && target.startedAt === slot.startedAt
-				: target.kind === "run" && (slot.live === null || target.runId === slot.live.runId);
+				: target.kind === "run" && slot.live !== null && target.runId === slot.live.runId;
 		if (!current) {
 			const what = target.kind === "run" ? "run" : "task";
 			throw new Error(`That ${what} is over. The panel now shows what is going on in this novel.`);
@@ -321,14 +320,7 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 			slot.abort.abort();
 			return;
 		}
-		if (!slot.live) {
-			// Carried to the controller when it attaches, before any call (U76).
-			if (control.action === "stop") {
-				slot.stopped = true;
-				return;
-			}
-			throw new Error("The run is still starting. Try again in a moment.");
-		}
+		if (!slot.live) throw new Error("The run is still starting. Try again in a moment.");
 		const { controller } = slot.live;
 		// Saved to tsuzuki.json (driveStep's setBudget) before the press is acknowledged, so a
 		// crash keeps it; the snapshot it publishes carries the new budget to every page.

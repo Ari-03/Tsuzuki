@@ -82,8 +82,9 @@ export type ExportResult = { chapters: number; epubPath: string | null; counts: 
 
 /**
  * `rename`: test seam, how the built file is renamed into place (`fs.rename`
- * by default). `preflighted`: called once the build's checks pass, before it
- * writes anything (`exportNovel` saves the choice there).
+ * by default). `preflighted`: called once the build's checks pass and there
+ * is something to build, before it writes anything (`exportNovel` saves the
+ * choice there).
  */
 export type ExportHooks = {
 	rename?: (from: string, to: string) => Promise<void>;
@@ -320,7 +321,8 @@ export async function exportBook(
 	const epubPath = options.epubPath ?? paths.epub;
 	const contents = bookContents(workspace, options.withHuman);
 	refuseOwnerFiles(workspace, contents, epubPath);
-	hooks.preflighted?.();
+	// A book with nothing to build is a refusal too: the choice is saved only for one it builds.
+	if (contents !== null) hooks.preflighted?.();
 	for (const chapter of contents?.chapters ?? []) {
 		if (chapter.item !== null && "raw" in chapter.item) {
 			await writeChapterOutput(workspace, chapter.index);

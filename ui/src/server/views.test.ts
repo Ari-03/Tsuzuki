@@ -224,6 +224,20 @@ describe("pipelineView through the pipeline", () => {
 		expect(learn?.engineProblem).toContain("Engine claude-api is unavailable (no key).");
 		expect(view.steps.find((s) => s.id === "import")?.engineProblem).toBeNull();
 	});
+
+	test("U69: translate and eval stay open while only the fallback can be used", () => {
+		// The default config translates with claude-api and falls back to openai-api.
+		const fallbackOnly = pipeline((id) =>
+			id === "openai-api" ? engines(id) : { kind: "unavailable", id, reason: "no key" },
+		);
+		for (const id of ["translate", "eval"] as const) {
+			expect(fallbackOnly.steps.find((s) => s.id === id)?.engineProblem).toBeNull();
+		}
+		const neither = pipeline((id) => ({ kind: "unavailable", id, reason: "no key" }));
+		expect(neither.steps.find((s) => s.id === "translate")?.engineProblem).toStartWith(
+			"No engine can be used: claude-api is unavailable (no key) and openai-api is unavailable (no key).",
+		);
+	});
 });
 
 describe("novelSummary", () => {

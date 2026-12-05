@@ -82,6 +82,8 @@ export type AppOptions = {
 	 * the fake, as `tsuzuki ui` does. A test points them at a mock provider.
 	 */
 	realEngines?: boolean;
+	/** Engines the server reports as unavailable (no key), so a test can see how the panel says so. */
+	unavailable?: EngineId[];
 };
 
 // The zh test book with HARNESS_RAW raw chapters, as two fixture folders.
@@ -156,7 +158,11 @@ export async function startApp(options: AppOptions = {}): Promise<App> {
 		delayMs: options.delayMs ?? 200,
 		respond: replyZh,
 	});
-	const engines: EngineProvider = () => ({ kind: "ready", engine: fake });
+	const unavailable = options.unavailable ?? [];
+	const engines: EngineProvider = (id) =>
+		unavailable.includes(id)
+			? { kind: "unavailable", id, reason: "no key" }
+			: { kind: "ready", engine: fake };
 	const instant: EngineProvider = (() => {
 		const engine = createFakeEngine({ respond: (r) => reply("zh", r) });
 		return () => ({ kind: "ready", engine });
