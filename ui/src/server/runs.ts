@@ -88,6 +88,8 @@ type Slot =
 			command: PreparedRun["command"];
 			choice: PreparedRun["choice"];
 			live: LiveRun | null;
+			/** Stop was pressed before the run attached; `attach` stops its controller first (U76). */
+			stopped: boolean;
 			settled: Promise<void>;
 	  }
 	| {
@@ -230,6 +232,7 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 			command,
 			choice: prepared.choice,
 			live: null,
+			stopped: false,
 			settled: settled.promise,
 		};
 		slots.set(novel, slot);
@@ -242,7 +245,11 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 		const report = prepared.run({
 			// A pause stays in the process for the owner to resume, except while shutting down.
 			endOnPause: () => closing !== null,
+			// Called before the controller starts. A shutdown or a Stop that came while the run was
+			// still starting (align's withdrawal, U76) stops it here, so its first dispatch is refused
+			// and nothing is sent.
 			attach(controller, run) {
+				if (closing !== null || slot.stopped) controller.stop();
 				const live: LiveRun = { ...run, controller, snapshot: controller.snapshot() };
 				slot.live = live;
 				const unsubscribe = controller.subscribe((snapshot) => {
@@ -314,7 +321,14 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 			slot.abort.abort();
 			return;
 		}
-		if (!slot.live) throw new Error("The run is still starting. Try again in a moment.");
+		if (!slot.live) {
+			// Carried to the controller when it attaches, before any call (U76).
+			if (control.action === "stop") {
+				slot.stopped = true;
+				return;
+			}
+			throw new Error("The run is still starting. Try again in a moment.");
+		}
 		const { controller } = slot.live;
 		// Saved to tsuzuki.json (driveStep's setBudget) before the press is acknowledged, so a
 		// crash keeps it; the snapshot it publishes carries the new budget to every page.
@@ -393,6 +407,7 @@ export function createRunManager(deps: RunManagerDeps): RunManager {
 				if (closing === "abort") slot.abort.abort();
 				continue;
 			}
+			// A run still starting is stopped by `attach`, which reads `closing` (U76).
 			const controller = slot.live?.controller;
 			if (!controller) continue;
 			const state = controller.snapshot().state.kind;

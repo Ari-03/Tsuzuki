@@ -144,6 +144,18 @@ describe("words for the start dialogs", () => {
 		expect(planText({ jobs: 2, blocked: 1, estimateUsd: 0.072, routes })).toBe(
 			"Sends 2 chapters, estimated $0.072, with claude-sonnet-5-5 on claude-api, medium effort. 1 chapter is recorded as blocked at no cost: the content check blocks it, so nothing is sent.",
 		);
+		// U69: with no usable engine the line says so, never "with ." at $0.00.
+		const noEngine =
+			"No engine can be used: claude-api is unavailable (no key). Set ANTHROPIC_API_KEY.";
+		expect(
+			planText({
+				jobs: 3,
+				blocked: 0,
+				estimateUsd: 0,
+				routes: [{ route: [], chapters: 3 }],
+				noEngine,
+			}),
+		).toBe(noEngine);
 		expect(planText({ jobs: 0, blocked: 2, estimateUsd: 0, routes: [] })).toBe(
 			"Nothing is sent. 2 chapters are recorded as blocked at no cost: the content check blocks them, so nothing is sent.",
 		);

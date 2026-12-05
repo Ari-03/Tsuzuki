@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { Epub } from "@storyteller-platform/epub";
 import {
 	BOOKS,
@@ -32,7 +32,7 @@ import type { Workspace } from "../core/store.ts";
 import type { Chapter, ChapterNotes, Translation } from "../core/types.ts";
 import { ZERO_USAGE } from "../core/types.ts";
 import { chapterFileName } from "../ingest/index.ts";
-import { initWorkspace, openStore, openWorkspace } from "../store/index.ts";
+import { initWorkspace, openStore, openWorkspace, withManagedFiles } from "../store/index.ts";
 import {
 	evalStampPath,
 	publishEval,
@@ -817,6 +817,19 @@ await exportBook(workspace, { withHuman: true, epubPath: null }, { rename: async
 			expect(mine(chapterFile(12))).toBe(true);
 		});
 
+		test("a refused export keeps the saved --with-human choice", async () => {
+			const { paths } = workspace;
+			await exportBook(workspace, { withHuman: false, epubPath: null });
+			writeFileSync(paths.epub, "Mine.");
+			expect(workspace.config.export.withHuman).toBe(false);
+			await expect(exportNovel(workspace, { withHuman: true, epubPath: null })).rejects.toThrow(
+				"will not write over it",
+			);
+			expect(workspace.config.export.withHuman).toBe(false);
+			const saved = JSON.parse(readFileSync(join(paths.root, "tsuzuki.json"), "utf8"));
+			expect(saved.export.withHuman).toBe(false);
+		});
+
 		test("a file at an output path with the bytes Tsuzuki would write is taken as Tsuzuki's", async () => {
 			const { store, paths } = workspace;
 			await exportBook(workspace, { withHuman: false, epubPath: null });
@@ -875,6 +888,25 @@ await exportBook(workspace, { withHuman: true, epubPath: null }, { rename: async
 			expect(readdirSync(kept)).toEqual(copies);
 		});
 
+		test("U74: a writer refuses to publish through a folder inside the novel that is a link", async () => {
+			const { store, paths } = workspace;
+			// out/chapters links to another folder of the novel before anything was written.
+			const elsewhere = join(paths.root, "elsewhere");
+			mkdirSync(elsewhere);
+			rmSync(paths.chaptersDir, { recursive: true, force: true });
+			mkdirSync(dirname(paths.chaptersDir), { recursive: true });
+			symlinkSync(elsewhere, paths.chaptersDir);
+			const sentence =
+				'"out/chapters" in the novel folder is a link to another folder, so Tsuzuki will not write through it. Replace it with a real folder, then try again.';
+			await expect(exportBook(workspace, { withHuman: false, epubPath: null })).rejects.toThrow(
+				sentence,
+			);
+			await expect(writeChapterOutput(workspace, 12)).rejects.toThrow(sentence);
+			expect(readdirSync(elsewhere)).toEqual([]);
+			expect(existsSync(paths.epub)).toBe(false);
+			expect(store.managedFiles()).toEqual([]);
+		});
+
 		test("U64: a withdrawal waits for a build held at its rename, then withdraws what it published", async () => {
 			const { store, paths } = workspace;
 			const build = heldBuild();
@@ -887,6 +919,28 @@ await exportBook(workspace, { withHuman: true, epubPath: null }, { rename: async
 			await withdrawing;
 			expect(existsSync(paths.epub)).toBe(false);
 			expect(store.managedFiles()).toEqual([]);
+		});
+
+		test("U64: a build that waited behind a turn builds the EPUB from what is released when it publishes", async () => {
+			const { store, paths } = workspace;
+			const gate = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const holding = withManagedFiles(workspace, async () => {
+				entered.resolve();
+				await gate.promise;
+			});
+			await entered.promise;
+			// The build reads the book now, then waits for the turn the test holds.
+			const building = exportBook(workspace, { withHuman: false, epubPath: null });
+			await Bun.sleep(10);
+			store.saveNotes(notes(12, true));
+			gate.resolve();
+			await holding;
+			await building;
+			// The flag raised the generation, so nothing is released: no EPUB is put back.
+			expect(epubState(workspace).kind).toBe("none");
+			expect(existsSync(paths.epub)).toBe(false);
+			expect(store.managedFiles().filter((file) => file.kind === "epub")).toEqual([]);
 		});
 
 		test("U64: a chapter writer held behind a build checks its row when it publishes", async () => {

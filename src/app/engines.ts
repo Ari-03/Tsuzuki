@@ -13,9 +13,10 @@ export const FAKE_ENGINE_META_KEY = "fake_engine_used";
 /**
  * The fake engine's content checks always come back clean, so its notes must never
  * clear a chapter for a real model. A mutating command without TSUZUKI_ENGINE=fake
- * refuses to run on a folder `markFakeUse` marked.
+ * refuses to run on a folder `markFakeUse` marked. `prepareRun` checks it
+ * before any write (U75), and `workspaceEngines` again when a run takes its provider.
  */
-function guardFakeMarker(workspace: Workspace, env: NodeJS.ProcessEnv = process.env): void {
+export function guardFakeMarker(workspace: Workspace, env: NodeJS.ProcessEnv = process.env): void {
 	if (env.TSUZUKI_ENGINE === "fake") return;
 	if (workspace.store.getMeta(FAKE_ENGINE_META_KEY) !== null) {
 		throw new Error(
@@ -100,6 +101,22 @@ export function requireEngine(
 				`Or point the \`${block}\` block of tsuzuki.json at another engine (\`tsuzuki init --provider ${other}\` sets up a new novel for ${name}).`,
 		);
 	}
+}
+
+/**
+ * The plain sentence for a run none of whose configured engines (`choices`:
+ * the translate choice, then the fallback) can be used: each engine, why,
+ * and what to set up. Plans carry it (`TranslatePlan.noEngine`) and a start
+ * refuses with it (U69).
+ */
+export function noEngineSentence(engines: EngineProvider, choices: ModelChoice[]): string {
+	const missing = [...new Set(choices.map((choice) => choice.engine))].flatMap((id) => {
+		const availability = engines(id);
+		return availability.kind === "unavailable" ? [{ id, reason: availability.reason }] : [];
+	});
+	const reasons = missing.map(({ id, reason }) => `${id} is unavailable (${reason})`).join(" and ");
+	const setup = missing.map(({ id }) => ENGINE_SETUP[id]).join(" ");
+	return `No engine can be used: ${reasons}. ${setup}`;
 }
 
 const ENGINE_IDS = [

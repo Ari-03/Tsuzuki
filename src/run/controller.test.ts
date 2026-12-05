@@ -667,3 +667,67 @@ test("U67: a pause from a listener during dispatch holds that attempt", async ()
 	expect((await running).state.kind).toBe("stopped");
 	expect(sent).toEqual([]);
 });
+
+test("U73: a dispatched attempt keeps the reserve its chapters' measured cost sets, so the cap holds", async () => {
+	// Astra's run: chapters estimated at $0.008 cost about $0.044 each, two at a time, under $0.125389.
+	const costs = [0.044251, 0.044251, 0.039445];
+	let ledgerUsd = 0;
+	const sent: string[] = [];
+	const controller = createRunController({
+		...options({
+			jobs: jobs(3, 0.008),
+			concurrency: 2,
+			primeFirst: true,
+			budgetUsd: 0.125389,
+			worker: async (job, signal) => {
+				await controller.dispatch(signal, 0.008);
+				const costUsd = costs[sent.length] ?? 0;
+				sent.push(job.id);
+				ledgerUsd += costUsd;
+				return ok(costUsd);
+			},
+		}),
+		recordedSpendUsd: () => ledgerUsd,
+	});
+	const running = controller.start();
+	await until(controller, (s) => s.state.kind === "paused" || s.state.kind === "finished");
+	expect(controller.snapshot().state).toMatchObject({ kind: "paused", reason: { kind: "budget" } });
+	expect(sent).toEqual(["job:1", "job:2"]);
+	expect(ledgerUsd).toBeCloseTo(0.088502, 6);
+	controller.stop();
+	expect((await running).state.kind).toBe("stopped");
+	expect(ledgerUsd).toBeLessThanOrEqual(0.125389);
+});
+
+test("U73: a fallback dearer than the measured chapter cost still reserves its own estimate", async () => {
+	// Chapter 1 measured $0.01; chapter 2's fallback is priced at $0.05, so 1.5 × $0.05 holds.
+	let ledgerUsd = 0;
+	const sent: string[] = [];
+	const controller = createRunController({
+		...options({
+			jobs: jobs(2, 0.001),
+			concurrency: 1,
+			budgetUsd: 0.08,
+			worker: async (job, signal) => {
+				await controller.dispatch(signal, 0.001);
+				sent.push(`${job.id} primary`);
+				if (job.id === "job:1") {
+					ledgerUsd += 0.01;
+					return ok(0.01);
+				}
+				await controller.dispatch(signal, 0.05);
+				sent.push(`${job.id} fallback`);
+				ledgerUsd += 0.05;
+				return ok(0.05);
+			},
+		}),
+		recordedSpendUsd: () => ledgerUsd,
+	});
+	const running = controller.start();
+	await until(controller, (s) => s.state.kind === "paused" || s.state.kind === "finished");
+	expect(controller.snapshot().state).toMatchObject({ kind: "paused", reason: { kind: "budget" } });
+	expect(sent).toEqual(["job:1 primary", "job:2 primary"]);
+	controller.stop();
+	await running;
+	expect(sent).toEqual(["job:1 primary", "job:2 primary"]);
+});

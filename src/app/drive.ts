@@ -22,7 +22,7 @@ import {
 	pausesRun,
 } from "../engines/engine.ts";
 import { requestCostUsd } from "../knowledge/index.ts";
-import { createRunController, type Dispatch, type Finisher } from "../run/controller.ts";
+import { createRunController, type Dispatch, type Finisher, RunHalted } from "../run/controller.ts";
 import { workspaceEngines } from "./engines.ts";
 import { withdrawUnreleased } from "./export.ts";
 
@@ -73,6 +73,8 @@ export type DriveOptions<J extends Job> = {
 	 * `subscribe` stops delivering after the snapshot that made the run end on a
 	 * pause, and its `setBudget` saves the budget to tsuzuki.json first (it
 	 * throws a plain sentence for an amount below zero, and nothing changes).
+	 * A `stop` called inside `attach` ends the run stopped before any job
+	 * starts or anything is sent (a shutdown that came while it was starting).
 	 */
 	attach?: (controller: RunController, run: { runId: number; meter: () => RunMeter }) => () => void;
 	/** Called after each job is saved or has failed its last attempt. */
@@ -135,8 +137,9 @@ export async function driveStep<J extends Job>(
 ): Promise<StepOutcome> {
 	const { workspace, command } = options;
 	const { store } = workspace;
-	// The controller's hook and the step's pricing, set once they exist; nothing is sent before.
-	let dispatch: Dispatch = async () => {};
+	// The controller's hook and the step's pricing, set once they exist. Before the controller
+	// exists every attempt is refused, so nothing is sent before it can be paused or stopped.
+	let dispatch: Dispatch = () => Promise.reject(new RunHalted());
 	let attemptCostUsd = requestCostUsd;
 	// First, so a fake-engine folder refuses a real engine before anything is recorded.
 	const source = workspaceEngines(options.engines, workspace, (request, signal) =>

@@ -216,14 +216,17 @@ export function sendToWords(index: number, engine: string): StartWords {
 /**
  * The plan line of a start dialog: how many chapters are sent, the estimate
  * and the models they go to (`routesText`), and how many are recorded as
- * blocked at no cost.
+ * blocked at no cost. When no engine can be used, the plan's `noEngine`
+ * sentence in their place (U69).
  */
 export function planText(plan: {
 	jobs: number;
 	blocked: number;
 	estimateUsd: number;
 	routes: Parameters<typeof routesText>[0];
+	noEngine?: string | null;
 }): string {
+	if (plan.jobs > 0 && plan.noEngine) return plan.noEngine;
 	const blocked = blockedPlanText(plan.blocked);
 	if (plan.jobs === 0 && plan.blocked === 0) {
 		return "There is nothing to send: this may have changed since the page loaded. Close this and look again.";

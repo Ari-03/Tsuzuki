@@ -80,12 +80,19 @@ const routeText = (route: ModelChoice[]) =>
  * Prints what a run would do without calling any engine: the chapters it
  * sends and the models each is sent to (`plan.routes`, the engines usable
  * now), those it records as blocked without a call, the estimate, and the
- * budget it runs under.
+ * budget it runs under. When no engine can be used it says so (`noEngine`)
+ * in place of the models and the estimate, which would name nothing and
+ * price nothing (U69).
  */
 function printDryRun(cli: CliContext, plan: TranslatePlan): number {
 	const warning = needsPrepassWarning(plan.needsPrepass);
 	if (warning !== null) warn(cli, warning);
 	const [only] = plan.routes;
+	if (plan.noEngine !== null) {
+		print(cli, `Dry run: ${plan.jobs} chapters to translate.`);
+		print(cli, plan.noEngine);
+		return 0;
+	}
 	print(
 		cli,
 		plan.routes.length === 1 && only

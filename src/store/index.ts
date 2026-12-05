@@ -9,6 +9,7 @@ export {
 	novelPath,
 	ownerFileAt,
 	ownerFilesSentence,
+	refuseLinkedFolder,
 	removeManaged,
 	withManagedFiles,
 	writeManaged,

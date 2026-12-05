@@ -37,9 +37,9 @@ const REAL_CLOCK: RunClock = {
 
 /**
  * Each job, in flight or next, reserves this multiple of its expected cost;
- * once it dispatches an attempt, this multiple of that attempt's estimate
- * instead. A job expected to cost nothing (saved without a call) reserves
- * nothing.
+ * once it dispatches an attempt, this multiple of the larger of that
+ * attempt's estimate and the cost per chapter measured so far (U73). A job
+ * expected to cost nothing (saved without a call) reserves nothing.
  */
 const RESERVE_FACTOR = 1.5;
 /** Cooldown after a slow-down error that carried no retry-after. */
@@ -65,12 +65,13 @@ export type Finisher = (signal: AbortSignal) => Promise<PauseReason | null>;
  * Awaited before each provider attempt of a job or of the finisher, retries
  * and fallbacks included (the clearance gate's `beforeAttempt`). `signal` is
  * the job's or the finisher's; `costUsd` is what this attempt is expected to
- * cost. The attempt reserves its own estimate, in place of what its job held
- * until then, so a fallback on a dearer model is priced as itself (U66); the
- * caller books each settled attempt's charge before the next one asks. The
- * hook publishes a snapshot, so spend made so far shows, and then resolves
- * only while the run is still running and the live budget covers what is
- * spent and reserved: a listener that pauses on that snapshot holds this
+ * cost. The attempt reserves the larger of its own estimate and the cost per
+ * job measured so far (U73), in place of what its job held until then, so a
+ * fallback on a dearer model is priced as itself (U66) and a cheap estimate
+ * never undercuts what chapters have cost; the caller books each settled
+ * attempt's charge before the next one asks. The hook publishes a snapshot,
+ * so spend made so far shows, and then resolves only while the run is still
+ * running and the live budget covers what is spent and reserved: a listener that pauses on that snapshot holds this
  * attempt too (U67). When the budget does not cover it, the run drains for
  * budget. While the run drains or is paused, the attempt is held until
  * resume (when it checks again) or stop (when it rejects with `RunHalted`),
@@ -103,7 +104,7 @@ export function createRunController<J extends Job>(
 	clock: RunClock = REAL_CLOCK,
 ): RunController & { dispatch: Dispatch } {
 	type Entry = { job: J; attempts: number; requeues: number };
-	// `attemptUsd`: the reserve of the attempt the job last dispatched; null before its first.
+	// `attemptUsd`: the estimate of the attempt the job last dispatched; null before its first.
 	type Flight = { entry: Entry; abort: AbortController; attemptUsd: number | null };
 
 	const queue: Entry[] = options.jobs.map((job) => ({ job, attempts: 0, requeues: 0 }));
@@ -143,8 +144,14 @@ export function createRunController<J extends Job>(
 	const expectedFor = (job: J) =>
 		job.estimateUsd === 0 ? 0 : Math.max(job.estimateUsd, avgCostUsd() ?? 0);
 	const reserveFor = (job: J) => RESERVE_FACTOR * expectedFor(job);
-	// What a job in flight holds: its attempt's reserve once it dispatched one, else its own.
-	const heldBy = (flight: Flight) => flight.attemptUsd ?? reserveFor(flight.entry.job);
+	// What a job in flight holds: before its first attempt, its own reserve; after, its attempt's
+	// estimate, never below the cost per job measured so far (U73), so a cheap estimate cannot
+	// free room the chapters already showed they need. A dearer fallback keeps its own (U66).
+	const heldBy = ({ entry, attemptUsd }: Flight) => {
+		if (attemptUsd === null) return reserveFor(entry.job);
+		const floor = entry.job.estimateUsd === 0 ? 0 : (avgCostUsd() ?? 0);
+		return RESERVE_FACTOR * Math.max(attemptUsd, floor);
+	};
 	const reservedUsd = () => [...flights].reduce((sum, f) => sum + heldBy(f), 0);
 
 	const snapshot = (): RunSnapshot => {
@@ -250,12 +257,13 @@ export function createRunController<J extends Job>(
 		// A launch runs its worker up to here inside `pump`; yield first, so this never re-enters
 		// it, and attempts start in the order their jobs were launched.
 		await Promise.resolve();
-		const attemptUsd = RESERVE_FACTOR * costUsd;
 		const flight = [...flights].find((f) => f.abort.signal === signal);
-		// A job's attempt replaces its job's reserve; the finisher runs alone, so it adds its own.
-		if (flight) flight.attemptUsd = attemptUsd;
+		// A job's attempt replaces its job's reserve (`heldBy`); the finisher runs alone, so it adds
+		// its own estimate's.
+		if (flight) flight.attemptUsd = costUsd;
+		const finisherUsd = flight ? 0 : RESERVE_FACTOR * costUsd;
 		const covered = () =>
-			budgetUsd === null || spentUsd() + reservedUsd() + (flight ? 0 : attemptUsd) <= budgetUsd;
+			budgetUsd === null || spentUsd() + reservedUsd() + finisherUsd <= budgetUsd;
 		for (;;) {
 			const stopped = state.kind === "stopping" || state.kind === "stopped";
 			if (signal.aborted || stopped || state.kind === "finished") throw new RunHalted();

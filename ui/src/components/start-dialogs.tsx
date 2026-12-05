@@ -479,7 +479,12 @@ function PlannedDialog({
 						void start(confirmedRequest(built.request, plan.plan))
 					}
 					pending={pending}
-					blocked={busy !== null || !("request" in built) || plan.kind !== "ready"}
+					blocked={
+						busy !== null ||
+						!("request" in built) ||
+						plan.kind !== "ready" ||
+						plan.plan.noEngine !== null
+					}
 				/>
 			}
 		>
@@ -616,7 +621,9 @@ function PlanSummary({ plan }: { plan: Plan }) {
 	return (
 		<>
 			<p className="tabular font-medium text-ink">{planText(plan)}</p>
-			{plan.jobs > 0 && <p className="text-ink-soft">Sent {routesText(plan.routes)}.</p>}
+			{plan.jobs > 0 && plan.noEngine === null && (
+				<p className="text-ink-soft">Sent {routesText(plan.routes)}.</p>
+			)}
 			{restampLines(plan).map((line) => (
 				<p key={line} className="tabular text-ink-soft">
 					{line}

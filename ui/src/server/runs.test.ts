@@ -12,7 +12,7 @@ import { isClean } from "../../../src/core/types.ts";
 import type { EngineProvider, EngineRequest } from "../../../src/engines/engine.ts";
 import { createFakeEngine, type FakeReply } from "../../../src/engines/fake.ts";
 import { STYLE_SCHEMA } from "../../../src/knowledge/index.ts";
-import { openWorkspace } from "../../../src/store/index.ts";
+import { openWorkspace, withManagedFiles } from "../../../src/store/index.ts";
 import {
 	fakeEngines,
 	makeFixtures,
@@ -394,6 +394,59 @@ describe("run manager", () => {
 		expect(translated(dir, 11)).toBe("done");
 		expect(lockStatus(dir)).toBeNull();
 		await expect(runs.start(NOVEL, translate())).rejects.toThrow("shutting down");
+	});
+
+	// Starts a pair check whose pairing withdraws files, held at that withdrawal (before its run
+	// attaches) until `release`; the novel's managed-file turn is taken first, as a writer would.
+	async function heldPairCheck(dir: string, runs: RunManager) {
+		const reader = openWorkspace(dir);
+		const gate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const holding = withManagedFiles(reader, async () => {
+			entered.resolve();
+			await gate.promise;
+		});
+		await entered.promise;
+		const override = { raw: { from: 2, to: 3 }, human: { from: 2, to: 2 } };
+		const starting = runs.start(NOVEL, { command: "align", overrides: [override], reset: false });
+		await Bun.sleep(20);
+		// Not attached yet: still withdrawing.
+		expect(runs.activity(NOVEL)).toBeNull();
+		return {
+			starting,
+			release: async () => {
+				gate.resolve();
+				await holding;
+				reader.close();
+			},
+		};
+	}
+
+	test("U76: a shutdown while a pair check withdraws, before its run attached, sends nothing", async () => {
+		const { fake, engines } = slowEngines();
+		const { dir, runs, events } = await setup(engines);
+		const held = await heldPairCheck(dir, runs);
+		const shutting = runs.shutdown("abort");
+		await held.release();
+		await shutting;
+		await held.starting;
+		expect(fake.calls).toHaveLength(0);
+		expect(ends(events)[0]?.outcome).toBe("stopped");
+		expect(lockStatus(dir)).toBeNull();
+	});
+
+	test("U76: Stop pressed while a run is starting is carried to its controller: nothing is sent", async () => {
+		const { fake, engines } = slowEngines();
+		const { dir, runs, events } = await setup(engines);
+		const held = await heldPairCheck(dir, runs);
+		runs.control(NOVEL, { kind: "run", runId: 0 }, { action: "stop" });
+		await held.release();
+		await held.starting;
+		const end = await nthEnd(events);
+		expect(end.outcome).toBe("stopped");
+		expect(fake.calls).toHaveLength(0);
+		// Only Stop is carried; the other buttons wait for the run.
+		expect(lockStatus(dir)).toBeNull();
 	});
 
 	test("a folder used with the fake engine refuses a real provider", async () => {

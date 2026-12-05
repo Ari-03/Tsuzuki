@@ -20,6 +20,7 @@ import {
 	novelPath,
 	ownerFileAt,
 	ownerFilesSentence,
+	refuseLinkedFolder,
 	removeManaged,
 	withManagedFiles,
 	writeStaged,
@@ -79,8 +80,15 @@ export type EpubState =
 /** What `exportBook` built. `epubPath` and `counts` are null when there was nothing to build. */
 export type ExportResult = { chapters: number; epubPath: string | null; counts: EpubCounts | null };
 
-/** Test seam: how the built file is renamed into place (`fs.rename` by default). */
-export type ExportHooks = { rename?: (from: string, to: string) => Promise<void> };
+/**
+ * `rename`: test seam, how the built file is renamed into place (`fs.rename`
+ * by default). `preflighted`: called once the build's checks pass, before it
+ * writes anything (`exportNovel` saves the choice there).
+ */
+export type ExportHooks = {
+	rename?: (from: string, to: string) => Promise<void>;
+	preflighted?: () => void;
+};
 
 // One meta row per EPUB path, so `export --epub` elsewhere never vouches for the default file.
 const buildKey = (path: string) => `epub_build:${resolve(path)}`;
@@ -291,10 +299,13 @@ function readBook(store: Store, withHuman: boolean): BookContents | null {
  * Writes a markdown file for every released `done` or `flagged` translation
  * (`writeChapterOutput`), runs `withdrawUnreleased`, and builds the EPUB from
  * `bookContents` through a recorded staging file (`writeStaged`, inside
- * `withManagedFiles`): the file is written, its manifest is saved, and then
- * it is renamed into place and recorded with its hash. Any
- * interleaving of two builds, or a crash between the two steps, leaves a file
- * and a manifest whose hashes differ, which `epubState` reads as invalid.
+ * `withManagedFiles`). The book is read again inside that turn, so a
+ * withdrawal that ran meanwhile is never undone (U64); when nothing is
+ * released by then, the build withdraws instead, as below. The file is
+ * written, its manifest is saved, and then it is renamed into place and
+ * recorded with its hash. Any interleaving of two builds, or a crash between
+ * the two steps, leaves a file and a manifest whose hashes differ, which
+ * `epubState` reads as invalid.
  * Builds nothing when no translate row is released; the manifests of the
  * target and the default EPUB are cleared first, so withdrawal removes them
  * when Tsuzuki wrote them. Refuses before writing anything when a file of
@@ -309,6 +320,7 @@ export async function exportBook(
 	const epubPath = options.epubPath ?? paths.epub;
 	const contents = bookContents(workspace, options.withHuman);
 	refuseOwnerFiles(workspace, contents, epubPath);
+	hooks.preflighted?.();
 	for (const chapter of contents?.chapters ?? []) {
 		if (chapter.item !== null && "raw" in chapter.item) {
 			await writeChapterOutput(workspace, chapter.index);
@@ -323,29 +335,42 @@ export async function exportBook(
 	await withdrawUnreleased(workspace);
 
 	const book = { title: config.book.title, author: config.book.author };
-	await withManagedFiles(workspace, () =>
-		writeStaged(
+	// The book is read again inside the turn that publishes it (U64): a withdrawal that ran
+	// after the read above cannot have its text put back.
+	const built = await withManagedFiles(workspace, async () => {
+		const now = bookContents(workspace, options.withHuman);
+		if (now === null) {
+			store.setMeta(buildKey(epubPath), "");
+			store.setMeta(buildKey(paths.epub), "");
+			await withdrawNow(workspace);
+			return null;
+		}
+		await writeStaged(
 			workspace,
 			epubPath,
 			{ kind: "epub", runId: null, rawIndex: null },
 			async (temp) => {
-				await writeEpub(temp, book, contents.chapters);
+				await writeEpub(temp, book, now.chapters);
 				const manifest: EpubManifest = {
 					sha256: sha256(await readFile(temp)),
 					withHuman: options.withHuman,
-					counts: contents.counts,
-					items: contents.items,
+					counts: now.counts,
+					items: now.items,
 				};
 				store.setMeta(buildKey(epubPath), JSON.stringify(manifest));
 			},
 			hooks.rename,
-		),
-	);
-	return { chapters: contents.chapters.length, epubPath, counts: contents.counts };
+		);
+		return now;
+	});
+	if (built === null) return { chapters: 0, epubPath: null, counts: null };
+	return { chapters: built.chapters.length, epubPath, counts: built.counts };
 }
 
 /**
- * Throws `ownerFilesSentence` naming every destination of this build that
+ * Throws, naming the folder, when a destination lies under a folder inside
+ * the novel that is a link (`refuseLinkedFolder`, U74). Throws
+ * `ownerFilesSentence` naming every destination of this build that
  * holds a file of the owner's (`ownerFileAt`, U62): a chapter file whose
  * bytes differ from the chapter's released text, or anything at the EPUB
  * path that Tsuzuki did not publish. Checked up front so a refused build
@@ -357,11 +382,13 @@ function refuseOwnerFiles(
 	epubPath: string,
 ): void {
 	if (contents === null) return;
+	refuseLinkedFolder(workspace, epubPath);
 	const records = workspace.store.managedFiles();
 	const blocked: string[] = [];
 	for (const chapter of contents.chapters) {
 		if (chapter.item === null || !("raw" in chapter.item)) continue;
 		const output = chapterOutput(workspace, chapter.index);
+		if (output !== null) refuseLinkedFolder(workspace, output.path);
 		if (output !== null && ownerFileAt(workspace, output.path, sha256(output.content), records)) {
 			blocked.push(output.path);
 		}
@@ -496,19 +523,26 @@ async function withdrawNow(workspace: Workspace): Promise<void> {
 export type ExportNovelOptions = { withHuman: boolean | null; epubPath: string | null };
 
 /**
- * Saves a changed `withHuman` choice to tsuzuki.json, then runs `exportBook` with the
- * choice now in force. Saving writes tsuzuki.json, so a caller passing a choice holds the lock.
+ * Runs `exportBook` with the `withHuman` choice (null: the one tsuzuki.json
+ * last saved), and saves a changed choice to tsuzuki.json once the build's
+ * checks pass, so a refused export leaves it as it was. Saving writes
+ * tsuzuki.json, so a caller passing a choice holds the lock.
  */
 export async function exportNovel(
 	workspace: Workspace,
 	options: ExportNovelOptions,
 ): Promise<ExportResult> {
 	const { config } = workspace;
-	if (options.withHuman !== null && options.withHuman !== config.export.withHuman) {
-		workspace.saveConfig({ ...config, export: { withHuman: options.withHuman } });
-	}
-	return exportBook(workspace, {
-		withHuman: workspace.config.export.withHuman,
-		epubPath: options.epubPath,
-	});
+	const withHuman = options.withHuman ?? config.export.withHuman;
+	return exportBook(
+		workspace,
+		{ withHuman, epubPath: options.epubPath },
+		{
+			preflighted: () => {
+				if (withHuman !== config.export.withHuman) {
+					workspace.saveConfig({ ...workspace.config, export: { withHuman } });
+				}
+			},
+		},
+	);
 }

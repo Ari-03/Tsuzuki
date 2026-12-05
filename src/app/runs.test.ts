@@ -20,6 +20,7 @@ import { createFakeEngine } from "../engines/fake.ts";
 import { NOTES_SCHEMA, SAME_SCHEMA, STYLE_SCHEMA, VOICES_SCHEMA } from "../knowledge/index.ts";
 import { openWorkspace } from "../store/index.ts";
 import type { JobOutcome } from "./drive.ts";
+import { FAKE_ENGINE_META_KEY } from "./engines.ts";
 import {
 	InvalidOverride,
 	PlanChanged,
@@ -126,10 +127,13 @@ describe("preconditions", () => {
 		expect(() => prepareRun(workspace, unavailable, { command: "prepass", range: null })).toThrow(
 			unavailableSentence,
 		);
+		// Translate and eval need only the engines their plan routes to; here none is usable (U69).
+		const noEngine =
+			/^No engine can be used: claude-api is unavailable \(no key in the test\) and openai-api/;
 		const translate = translateRequest({ budgetUsd: 50 });
-		expect(() => prepareRun(workspace, unavailable, translate)).toThrow(unavailableSentence);
+		expect(() => prepareRun(workspace, unavailable, translate)).toThrow(noEngine);
 		const evalRequest: RunRequest = { command: "eval", judge: false, run: {} };
-		expect(() => prepareRun(workspace, unavailable, evalRequest)).toThrow(unavailableSentence);
+		expect(() => prepareRun(workspace, unavailable, evalRequest)).toThrow(noEngine);
 		// A refused precondition saves no budget.
 		expect(workspace.config.budgetUsd).not.toBe(50);
 
@@ -913,6 +917,81 @@ describe("round 6", () => {
 		expect(summary).not.toContain(workspace.config.translate.model);
 	});
 
+	const withoutClaude =
+		(engines: EngineProvider): EngineProvider =>
+		(id) =>
+			id === "claude-api" ? unavailable(id) : engines(id);
+	const translateCalls = (fake: { calls: { purpose: string; model: string }[] }, gpt: boolean) =>
+		fake.calls.filter((c) => c.purpose === "translate" && c.model.startsWith("gpt-") === gpt)
+			.length;
+
+	test("U68: with only the fallback usable, Start sends what the plan names and needs no primary", async () => {
+		const workspace = open(await learnedNovel());
+		const { engines, fake } = fakeEngines("zh");
+		const { fallback } = workspace.config;
+		if (!fallback) throw new Error("no fallback");
+		const only = withoutClaude(engines);
+		const plan = planTranslate(workspace, only, translateRequest());
+		expect(plan.routes).toEqual([{ route: [fallback], chapters: RAW - HUMAN }]);
+		expect(plan.noEngine).toBeNull();
+		const { outcome } = await prepareRun(workspace, only, {
+			...translateRequest(),
+			confirmed: plan.revision,
+		}).run(quietHooks());
+		expect(outcome.kind).toBe("finished");
+		expect([translateCalls(fake, false), translateCalls(fake, true)]).toEqual([0, RAW - HUMAN]);
+	});
+
+	test("U68: a stop while the fallback waited, then the primary removed: a plain rerun calls the fallback once", async () => {
+		const held: { controller: RunController | null } = { controller: null };
+		const first = HUMAN + 1;
+		const { engines, fake } = fakeEngines("zh", (request) => {
+			const n = Number(/## Chapter to translate\n\n\D*(\d+)/.exec(request.body)?.[1] ?? 0);
+			if (request.purpose !== "translate" || n !== first) return reply("zh", request);
+			if (request.model.startsWith("gpt-")) return reply("zh", request);
+			held.controller?.stop();
+			return { kind: "refusal" };
+		});
+		const workspace = open(await learnedNovel());
+		const request = { ...translateRequest(), limit: 1 };
+		const stopped = await prepareRun(workspace, engines, request).run({
+			...quietHooks(),
+			attach: (controller) => {
+				held.controller = controller;
+				return () => {};
+			},
+		});
+		expect(stopped.outcome.kind).toBe("stopped");
+		expect([translateCalls(fake, false), translateCalls(fake, true)]).toEqual([1, 0]);
+
+		held.controller = null;
+		const only = withoutClaude(engines);
+		const plan = planTranslate(workspace, only, request);
+		const { outcome } = await prepareRun(workspace, only, {
+			...request,
+			confirmed: plan.revision,
+		}).run(quietHooks());
+		expect(outcome.kind).toBe("finished");
+		expect([translateCalls(fake, false), translateCalls(fake, true)]).toEqual([1, 1]);
+		expect(workspace.store.latestTranslation(first, "translate")?.status).toBe("done");
+	});
+
+	test("U69: with no usable engine, the plan and the dry run say so plainly, and Start refuses", async () => {
+		const novel = await learnedNovel();
+		const workspace = open(novel);
+		const plan = planTranslate(workspace, unavailable, translateRequest());
+		expect(plan.noEngine).toStartWith("No engine can be used: claude-api is unavailable");
+		expect(() => prepareRun(workspace, unavailable, translateRequest())).toThrow(
+			"No engine can be used:",
+		);
+		workspace.close();
+		const dry = await tsuzuki(["translate", "-C", novel, "--dry-run"], unavailable);
+		expect(dry.code).toBe(0);
+		expect(dry.stdout).toContain("No engine can be used: claude-api is unavailable");
+		expect(dry.stdout).not.toContain("sent to .");
+		expect(dry.stdout).not.toContain("$0.00");
+	});
+
 	test("U55: a translate or learn plan reads the learned files before its snapshot", async () => {
 		const workspace = open(await learnedNovel());
 		let inside = false;
@@ -986,9 +1065,68 @@ describe("round 6", () => {
 		const outside = "Override raw:999-999 is outside the";
 		expect(() => planAlign(workspace, bad)).toThrow(outside);
 		expect(() => prepareRun(workspace, engines, { ...bad, confirmed: "x" })).toThrow(outside);
-		await expect(prepareRun(workspace, engines, bad).run(quietHooks())).rejects.toThrow(outside);
+		// Checked before anything is written (U75): `prepareRun` itself refuses.
+		expect(() => prepareRun(workspace, engines, bad)).toThrow(outside);
 		expect(workspace.store.listRuns()).toHaveLength(runs);
 		expect(fake.calls).toHaveLength(0);
+	});
+
+	test("U75: every command refuses a fake-engine folder before it writes anything", async () => {
+		const { engines, fake } = fakeEngines("zh");
+		const novel = await learnedNovel();
+		const workspace = open(novel);
+		await prepareRun(workspace, engines, translateRequest()).run(quietHooks());
+		const file = join(workspace.paths.chaptersDir, `${String(HUMAN + 1).padStart(4, "0")}.md`);
+		expect(existsSync(file)).toBe(true);
+		workspace.store.setMeta(FAKE_ENGINE_META_KEY, new Date().toISOString());
+		const calls = fake.calls.length;
+		const runs = workspace.store.listRuns().length;
+		const generation = workspace.store.clearance();
+		const alignment = JSON.stringify(workspace.store.getAlignment());
+		const configPath = join(novel, "tsuzuki.json");
+		const config = readFileSync(configPath, "utf8");
+		const override = { raw: { from: 2, to: 3 }, human: { from: 2, to: 2 } };
+		const requests: RunRequest[] = [
+			{ ...pairCheck, overrides: [override] },
+			{
+				...pairCheck,
+				overrides: [override],
+				confirmed: planAlign(workspace, { ...pairCheck, overrides: [override] }).revision,
+			},
+			translateRequest({ budgetUsd: 42 }),
+			{ command: "eval", judge: true, run: { budgetUsd: 42 } },
+			{ command: "learn", holdout: HOLDOUT + 1 },
+			{ command: "prepass", range: null },
+		];
+		const saved = process.env.TSUZUKI_ENGINE;
+		delete process.env.TSUZUKI_ENGINE;
+		try {
+			for (const request of requests) {
+				await expect(
+					(async () => prepareRun(workspace, engines, request).run(quietHooks()))(),
+				).rejects.toThrow("This novel folder was used with TSUZUKI_ENGINE=fake");
+				// Nothing moved: no pairing, generation, withdrawal, setting, run or call.
+				expect({
+					command: request.command,
+					generation: workspace.store.clearance(),
+					alignment: JSON.stringify(workspace.store.getAlignment()),
+					file: existsSync(file),
+					config: readFileSync(configPath, "utf8"),
+					runs: workspace.store.listRuns().length,
+					calls: fake.calls.length,
+				}).toEqual({
+					command: request.command,
+					generation,
+					alignment,
+					file: true,
+					config,
+					runs,
+					calls,
+				});
+			}
+		} finally {
+			if (saved !== undefined) process.env.TSUZUKI_ENGINE = saved;
+		}
 	});
 
 	test("U65: a pair check paused for budget has already withdrawn what the new pairing set aside", async () => {

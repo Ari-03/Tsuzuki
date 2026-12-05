@@ -88,6 +88,41 @@ export function isManaged(workspace: Workspace, file: ManagedFile): boolean {
 }
 
 /**
+ * The first folder between the novel and `path` (relative to the novel) that
+ * is a link, or null when there is none, `path` lies outside the novel, or
+ * the walk reaches a folder that does not exist yet (the write creates it, a
+ * real folder). Writing through such a folder would publish a file where its
+ * record does not lead, and cleanup would then refuse to delete it (U74).
+ */
+function linkedFolder(workspace: Workspace, path: string): string | null {
+	const { root } = workspace.paths;
+	const at = novelPath(root, path);
+	if (at === null) return null;
+	const parts = dirname(at)
+		.split(sep)
+		.filter((part) => part !== "" && part !== ".");
+	for (let i = 1; i <= parts.length; i++) {
+		const folder = parts.slice(0, i).join(sep);
+		const stats = lstatSync(join(root, folder), { throwIfNoEntry: false });
+		if (stats === undefined) return null;
+		if (stats.isSymbolicLink()) return folder;
+	}
+	return null;
+}
+
+/**
+ * Throws, naming the folder, when a folder between the novel and `path` is a
+ * link (`linkedFolder`): every writer checks it before it creates anything.
+ */
+export function refuseLinkedFolder(workspace: Workspace, path: string): void {
+	const folder = linkedFolder(workspace, path);
+	if (folder === null) return;
+	throw new Error(
+		`"${folder}" in the novel folder is a link to another folder, so Tsuzuki will not write through it. Replace it with a real folder, then try again.`,
+	);
+}
+
+/**
  * True when a file at `path`, inside the novel, is the owner's, so Tsuzuki
  * may not write over it: something is there, it is not a recorded file
  * Tsuzuki still matches (`isManaged`), and its bytes are not `hash`, the
@@ -143,11 +178,13 @@ export function ownerFilesSentence(workspace: Workspace, paths: string[]): strin
  * `owner`'s with the hash of the bytes it published, and drops the staging
  * record. It refuses, with `ownerFilesSentence`, to publish over a file of
  * the owner's at `path` (`ownerFileAt`, U62): the staging file is removed and
- * nothing else changes. A write or rename that fails records no new path, removes the
- * staging file and drops its record; a crash leaves the staging record, so
- * cleanup removes the file. A path outside the novel folder (`export --epub`
- * elsewhere) is written the same way and recorded nowhere: cleanup never
- * deletes outside the novel.
+ * nothing else changes. It refuses, before creating anything, to write
+ * through a folder inside the novel that is a link (`refuseLinkedFolder`,
+ * U74), and checks again before the rename. A write or rename that fails
+ * records no new path, removes the staging file and drops its record; a
+ * crash leaves the staging record, so cleanup removes the file. A path
+ * outside the novel folder (`export --epub` elsewhere) is written the same
+ * way and recorded nowhere: cleanup never deletes outside the novel.
  */
 export async function writeStaged(
 	workspace: Workspace,
@@ -157,6 +194,7 @@ export async function writeStaged(
 	move: (from: string, to: string) => Promise<void> = rename,
 ): Promise<void> {
 	requireTurn(workspace, "writeStaged");
+	refuseLinkedFolder(workspace, path);
 	const { store, paths } = workspace;
 	const temp = `${path}.${randomUUID()}.tmp`;
 	const target = novelPath(paths.root, path);
@@ -175,6 +213,7 @@ export async function writeStaged(
 		await write(temp);
 		const hash = sha256(await readFile(temp));
 		// Checked inside the turn, just before the rename: no writer of this novel runs meanwhile.
+		refuseLinkedFolder(workspace, path);
 		if (ownerFileAt(workspace, path, hash)) throw new Error(ownerFilesSentence(workspace, [path]));
 		await move(temp, path);
 		if (target !== null) record(target, owner.kind, hash);

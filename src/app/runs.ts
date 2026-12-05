@@ -14,7 +14,6 @@ import type { EngineProvider } from "../engines/engine.ts";
 import {
 	type AlignOverride,
 	type AlignSummary,
-	align,
 	alignGroups,
 	currentLearned,
 	isClean,
@@ -39,7 +38,7 @@ import {
 	writeEvalReport,
 } from "../translate/index.ts";
 import { type DriveOptions, driveStep, type StepOutcome } from "./drive.ts";
-import { requireEngine } from "./engines.ts";
+import { guardFakeMarker, noEngineSentence, requireEngine } from "./engines.ts";
 import { exportBook, withdrawUnreleased } from "./export.ts";
 import { requireBothSides } from "./novel.ts";
 
@@ -122,6 +121,12 @@ export type TranslatePlan = {
 	 * called: a chapter the primary refused before goes to the fallback alone.
 	 */
 	routes: { route: ModelChoice[]; chapters: number }[];
+	/**
+	 * Set when a chapter or judge call the run would make has no usable engine
+	 * (none of the translate engine and the fallback is set up): the plain
+	 * sentence naming each engine and what to set up. A start refuses with it.
+	 */
+	noEngine: string | null;
 	/** The judge calls of an eval with `judge`, apart from the chapters; null when nothing is judged. */
 	judge: JudgePlan | null;
 	/** The first prompt the run would send, or null when it sends none. */
@@ -242,14 +247,17 @@ export function withLearnedRead(workspace: Workspace): Workspace {
 
 /**
  * Checks the command's preconditions, throwing the same plain sentences as the
- * CLI always has, and saves a new budget once they hold. Nothing is sent and
- * no run is recorded until `run` is called.
+ * CLI always has, and saves a new budget once they hold. Every check comes
+ * before any write, the fake-engine folder guard first, so a refused command
+ * changes nothing (U75): no setting, pairing, withdrawal or run. Nothing is
+ * sent and no run is recorded until `run` is called.
  */
 export function prepareRun(
 	workspace: Workspace,
 	engines: EngineProvider,
 	request: RunRequest,
 ): PreparedRun {
+	guardFakeMarker(workspace);
 	switch (request.command) {
 		case "align":
 			return prepareAlign(workspace, engines, request);
@@ -292,6 +300,20 @@ export function planTranslate(
 			if (seen) seen.chapters += 1;
 			else routes.set(key, { route, chapters: 1 });
 		}
+		const judge =
+			request.command === "eval" && request.judge
+				? planJudge(workspace, {
+						choice,
+						judge: judgeChoiceOf(workspace.config, engines, choice),
+						step,
+					})
+				: null;
+		// A job's route holds only usable engines, so an empty one has none (U69); so does a judge
+		// whose model's engine is not ready.
+		const stranded =
+			sent.some((job) => job.route.length === 0) ||
+			(judge !== null && judge.calls > 0 && engines(judge.choice.engine).kind !== "ready");
+		const { fallback } = workspace.config;
 		const plan = {
 			jobs: sent.length,
 			blocked: step.jobs.length - sent.length,
@@ -303,14 +325,10 @@ export function planTranslate(
 			needsPrepass: step.needsPrepass,
 			choice,
 			routes: [...routes.values()],
-			judge:
-				request.command === "eval" && request.judge
-					? planJudge(workspace, {
-							choice,
-							judge: judgeChoiceOf(workspace.config, engines, choice),
-							step,
-						})
-					: null,
+			noEngine: stranded
+				? noEngineSentence(engines, fallback ? [choice, fallback] : [choice])
+				: null,
+			judge,
 			prompt: firstPrompt(workspace, step, options),
 			restamped: step.restamped.length,
 			retranslated: step.retranslated.length,
@@ -507,11 +525,12 @@ function choiceWith(config: NovelConfig, run: RunOverrides): ModelChoice {
  * Pairs the chapters, then checks the weak pairs with the cheap model as a
  * run, so its jobs and cost show and pause, stop and the budget apply. With
  * `confirmed`, plans again first (`planAlign`) and throws `PlanChanged`
- * unless the revision is the same. The pairing is saved, and the files of
- * what it sets aside withdrawn, before the check starts, so they are gone
- * even while the check is paused; running it again checks only the pairs
- * not verified yet. The run's lines say how the alignment stands
- * (`alignLines`).
+ * unless the revision is the same. The pairing is computed here, so an
+ * invalid fix throws before anything is written (U75), and `run` saves
+ * exactly it. The pairing is saved, and the files of what it sets aside
+ * withdrawn, before the check starts, so they are gone even while the check
+ * is paused; running it again checks only the pairs not verified yet. The
+ * run's lines say how the alignment stands (`alignLines`).
  */
 function prepareAlign(
 	workspace: Workspace,
@@ -522,12 +541,13 @@ function prepareAlign(
 	requireBothSides(workspace);
 	requireEngine(engines, config.cheap, "cheap");
 	requireConfirmed(request.confirmed, () => planAlign(workspace, request).revision);
+	const groups = alignGroups(workspace, { overrides: request.overrides, reset: request.reset });
 	return {
 		command: "align",
 		choice: config.cheap,
 		concurrency: config.concurrency,
 		async run(hooks) {
-			align(workspace, { overrides: request.overrides, reset: request.reset });
+			workspace.store.saveAlignment(groups);
 			// A changed pairing raises the generation; a check paused for budget may wait long, so
 			// what it set aside leaves the owner's files now, not when the run ends (U65).
 			await withdrawUnreleased(workspace).catch((error: unknown) => {
@@ -684,9 +704,12 @@ function translateSetup(workspace: Workspace, request: TranslateRequest) {
 /**
  * Translate saves each chapter and rebuilds the EPUB as it goes; eval
  * translates the holdout blind, then writes its report in `finish`, with an
- * optional judge on the fallback model when that engine is ready. With
- * `confirmed`, plans again first and throws `PlanChanged` unless the revision
- * is the same; the caller holds the novel's lock, so nothing moves between
+ * optional judge on the fallback model when that engine is ready. Plans
+ * first (`planTranslate`): with `confirmed`, throws `PlanChanged` unless the
+ * revision is the same, and it requires exactly the engines the plan's
+ * routes name, so a run the plan sends to the fallback alone needs no
+ * primary; it refuses with `noEngine` when a call it would make has none
+ * (U68, U69). The caller holds the novel's lock, so nothing moves between
  * this check and the run.
  */
 function prepareTranslate(
@@ -696,8 +719,9 @@ function prepareTranslate(
 ): PreparedRun {
 	const { choice, options } = translateSetup(workspace, request);
 	const concurrency = request.run.concurrency ?? workspace.config.concurrency;
-	requireEngine(engines, choice, "translate");
-	requireConfirmed(request.confirmed, () => planTranslate(workspace, engines, request).revision);
+	const plan = planTranslate(workspace, engines, request);
+	requireConfirmed(request.confirmed, () => plan.revision);
+	if (plan.noEngine !== null) throw new Error(plan.noEngine);
 	const { budgetUsd } = request.run;
 	if (budgetUsd !== undefined) workspace.saveConfig({ ...workspace.config, budgetUsd });
 	const { command } = request;
@@ -706,7 +730,8 @@ function prepareTranslate(
 
 	return {
 		command,
-		choice,
+		// The model the run calls first, as the plan routes it: the fallback when only it is usable.
+		choice: plan.routes[0]?.route[0] ?? choice,
 		concurrency,
 		async run(hooks) {
 			const written: { reportPath: string | null } = { reportPath: null };
